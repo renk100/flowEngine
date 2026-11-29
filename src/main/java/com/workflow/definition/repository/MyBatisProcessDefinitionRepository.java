@@ -1,0 +1,71 @@
+/** 模块说明：基于 MyBatis Mapper 实现 DB 版 ProcessDefinition 仓库。 */
+package com.workflow.definition.repository;
+
+import com.workflow.persistence.entity.ProcessDefinitionEntity;
+import com.workflow.persistence.mapper.ProcessDefinitionMapper;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * DB-backed repository for ProcessDefinition.
+ */
+public class MyBatisProcessDefinitionRepository implements ProcessDefinitionRepository {
+    private final ProcessDefinitionMapper mapper;
+
+    public MyBatisProcessDefinitionRepository(ProcessDefinitionMapper mapper) {
+        if (mapper == null) {
+            throw new IllegalArgumentException("mapper is required");
+        }
+        this.mapper = mapper;
+    }
+
+    @Override
+    /** 方法说明：委托 Mapper 幂等保存流程定义实体。 */
+    public void save(ProcessDefinitionEntity entity) {
+        mapper.insertOrUpdate(entity);
+    }
+
+    @Override
+    /** 方法说明：按 ID 查询流程定义，不存在时返回 Optional.empty。 */
+    public Optional<ProcessDefinitionEntity> findById(Long id) {
+        return mapper.findById(id);
+    }
+
+    @Override
+    /** 方法说明：按 key/version 精确查询流程定义，避免使用错误版本执行。 */
+    public Optional<ProcessDefinitionEntity> findByKeyAndVersion(String keyName, int version) {
+        return mapper.findByKeyAndVersion(keyName, version);
+    }
+
+    @Override
+    /** 方法说明：按业务 key 查询最新已启用版本定义，供子流程静态 key 解析。 */
+    public Optional<ProcessDefinitionEntity> findLatestActiveByKey(String keyName) {
+        return mapper.findLatestActiveByKey(keyName);
+    }
+
+    @Override
+    /** 方法说明：委托 Mapper 将流程定义状态置为不可发布。 */
+    public boolean disable(Long id) {
+        return mapper.disable(id) > 0;
+    }
+
+    @Override
+    /** 方法说明：读取全部流程定义，供启动阶段逐条编译和注册。 */
+    public List<ProcessDefinitionEntity> findAll() {
+        return mapper.findAll();
+    }
+
+    @Override
+    /** 方法说明：列表轻量查询——不读取 definition_json，直读冗余摘要列。 */
+    public List<ProcessDefinitionEntity> findAllSummaries() {
+        return mapper.findAllSummaries();
+    }
+
+    @Override
+    /** 方法说明：根据数据库最大版本计算下一发布版本。 */
+    public int getNextVersion(String keyName) {
+        Integer max = mapper.findMaxVersionByKey(keyName);
+        return (max == null ? 0 : max) + 1;
+    }
+}

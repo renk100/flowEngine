@@ -1,0 +1,312 @@
+{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "flowEngine 请求处理流水线",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "intake",
+        "label": "接入与校验",
+        "focus": [
+          "http_req",
+          "to_cmd",
+          "idempotent",
+          "route"
+        ],
+        "note": "参数转换、幂等守卫、路由补全三关都通过后才会进入分片队列。"
+      },
+      {
+        "id": "execute",
+        "label": "调度与执行",
+        "focus": [
+          "shard_q",
+          "submit",
+          "kernel",
+          "runtime"
+        ],
+        "note": "同一实例在分片内串行，内核调度节点执行器并自动流转。"
+      },
+      {
+        "id": "commit",
+        "label": "提交与落库",
+        "focus": [
+          "changeset",
+          "wal",
+          "writebuffer"
+        ],
+        "note": "WAL fsync 是唯一 ACK 边界，业务表异步刷盘。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "access",
+      "label": "接入层"
+    },
+    {
+      "id": "command",
+      "label": "命令层"
+    },
+    {
+      "id": "dispatch",
+      "label": "分片调度"
+    },
+    {
+      "id": "kernel_lane",
+      "label": "内核入口"
+    },
+    {
+      "id": "engine",
+      "label": "内核与运行时"
+    },
+    {
+      "id": "commit_lane",
+      "label": "变更合并"
+    },
+    {
+      "id": "persist",
+      "label": "持久化"
+    },
+    {
+      "id": "async",
+      "label": "异步落库"
+    }
+  ],
+  "phases": [
+    {
+      "id": "intake",
+      "label": "接入与校验",
+      "fromCol": 0,
+      "toCol": 1
+    },
+    {
+      "id": "execute",
+      "label": "调度与执行",
+      "fromCol": 2,
+      "toCol": 3,
+      "variant": "emphasis"
+    },
+    {
+      "id": "commit",
+      "label": "提交与落库",
+      "fromCol": 4,
+      "toCol": 5,
+      "variant": "dashed"
+    }
+  ],
+  "mainPath": [
+    "http_req",
+    "to_cmd",
+    "idempotent",
+    "route",
+    "shard_q",
+    "submit",
+    "kernel",
+    "runtime",
+    "changeset",
+    "wal",
+    "writebuffer"
+  ],
+  "nodes": [
+    {
+      "id": "http_req",
+      "lane": "access",
+      "col": 0,
+      "type": "frontend",
+      "label": "HTTP 请求",
+      "sublabel": "参数校验",
+      "tag": "POST",
+      "width": 60
+    },
+    {
+      "id": "to_cmd",
+      "lane": "access",
+      "col": 1,
+      "type": "frontend",
+      "label": "转换参数",
+      "sublabel": "→ Command",
+      "tag": "DTO",
+      "width": 60
+    },
+    {
+      "id": "idempotent",
+      "lane": "command",
+      "col": 1,
+      "type": "security",
+      "label": "幂等守卫",
+      "sublabel": "commandId",
+      "tag": "只此一次",
+      "width": 60
+    },
+    {
+      "id": "route",
+      "lane": "dispatch",
+      "col": 2,
+      "type": "backend",
+      "label": "路由补全",
+      "sublabel": "taskId 反查",
+      "tag": "hydrate",
+      "width": 60
+    },
+    {
+      "id": "shard_q",
+      "lane": "dispatch",
+      "col": 3,
+      "type": "backend",
+      "label": "分片队列",
+      "sublabel": "哈希入队",
+      "tag": "4096 分片",
+      "width": 60
+    },
+    {
+      "id": "submit",
+      "lane": "kernel_lane",
+      "col": 3,
+      "type": "backend",
+      "label": "命令提交",
+      "sublabel": "加载+校验",
+      "tag": "单写者",
+      "width": 60
+    },
+    {
+      "id": "kernel",
+      "lane": "engine",
+      "col": 4,
+      "type": "backend",
+      "label": "内核调度",
+      "sublabel": "dispatch",
+      "tag": "Token 树",
+      "width": 60
+    },
+    {
+      "id": "runtime",
+      "lane": "engine",
+      "col": 5,
+      "type": "backend",
+      "label": "运行时",
+      "sublabel": "路由策略",
+      "tag": "可插拔",
+      "width": 60
+    },
+    {
+      "id": "changeset",
+      "lane": "commit_lane",
+      "col": 5,
+      "type": "messagebus",
+      "label": "ChangeSet",
+      "sublabel": "合并变更",
+      "tag": "原子单元",
+      "width": 60
+    },
+    {
+      "id": "wal",
+      "lane": "persist",
+      "col": 5,
+      "type": "database",
+      "label": "WAL 提交",
+      "sublabel": "fsync→ACK",
+      "tag": "唯一确认点",
+      "width": 60
+    },
+    {
+      "id": "writebuffer",
+      "lane": "async",
+      "col": 5,
+      "type": "messagebus",
+      "label": "缓冲落库",
+      "sublabel": "批量写库",
+      "tag": "异步",
+      "width": 60
+    }
+  ],
+  "edges": [
+    {
+      "id": "bind",
+      "from": "http_req",
+      "to": "to_cmd",
+      "label": "参数绑定"
+    },
+    {
+      "id": "to-command",
+      "from": "to_cmd",
+      "to": "idempotent"
+    },
+    {
+      "id": "guard-pass",
+      "from": "idempotent",
+      "to": "route"
+    },
+    {
+      "id": "hydrate",
+      "from": "route",
+      "to": "shard_q",
+      "label": "入队"
+    },
+    {
+      "id": "dequeue",
+      "from": "shard_q",
+      "to": "submit"
+    },
+    {
+      "id": "to-kernel",
+      "from": "submit",
+      "to": "kernel",
+      "variant": "emphasis"
+    },
+    {
+      "id": "dispatch",
+      "from": "kernel",
+      "to": "runtime",
+      "label": "dispatch",
+      "variant": "emphasis"
+    },
+    {
+      "id": "merge",
+      "from": "runtime",
+      "to": "changeset"
+    },
+    {
+      "id": "commit",
+      "from": "changeset",
+      "to": "wal",
+      "variant": "emphasis"
+    },
+    {
+      "id": "flush",
+      "from": "wal",
+      "to": "writebuffer",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "三道进入关卡",
+      "items": [
+        "参数校验：Command 必填 commandId",
+        "幂等守卫：commandId + payloadHash 去重",
+        "路由补全：taskId 反查实例与节点"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "单写者执行",
+      "items": [
+        "同实例命令在分片内 FIFO 串行",
+        "不同实例跨 Worker 并行",
+        "内核自动流转至人点或 END"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "确认与恢复",
+      "items": [
+        "WAL fsync 成功才返回 ACK",
+        "WriteBuffer 异步批量刷盘",
+        "崩溃后按 WAL 重放补落库"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1424 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>flowEngine 源码交互精讲 · startDirect() 全链路拆解</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('flowengine-walkthrough-theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0b1120;
+      --bg-elevated: #111827;
+      --bg-card: #151f32;
+      --bg-code: #0d1424;
+      --bg-code-toolbar: #162036;
+      --border: #25334d;
+      --border-soft: #1e293b;
+      --text: #e2e8f0;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --accent-border: rgba(59, 130, 246, 0.55);
+      --callsite-bg: rgba(245, 158, 11, 0.13);
+      --callsite-border: rgba(245, 158, 11, 0.65);
+      --flash-bg: rgba(16, 185, 129, 0.28);
+      --green: #10b981;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --cyan: #22d3ee;
+      --tok-kw: #c084fc;
+      --tok-type: #38bdf8;
+      --tok-str: #86efac;
+      --tok-cmt: #64748b;
+      --tok-ann: #fbbf24;
+      --tok-num: #fb923c;
+    }
+
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-elevated: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #fafcff;
+      --bg-code-toolbar: #f1f5f9;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.11);
+      --accent-border: rgba(37, 99, 235, 0.65);
+      --callsite-bg: rgba(217, 119, 6, 0.11);
+      --callsite-border: rgba(217, 119, 6, 0.65);
+      --flash-bg: rgba(16, 185, 129, 0.25);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.10);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.10);
+      --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.10);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.10);
+      --cyan: #0891b2;
+      --tok-kw: #7c3aed;
+      --tok-type: #0284c7;
+      --tok-str: #15803d;
+      --tok-cmt: #64748b;
+      --tok-ann: #b45309;
+      --tok-num: #c2410c;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    /* App Shell */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Top Fixed Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 16px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .file-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--bg-code-toolbar);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    /* Mode Switcher */
+    .mode-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .mode-pill {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .mode-pill:hover { color: var(--text); }
+    .mode-pill.active {
+      background: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+    }
+
+    /* Nav Controls */
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .step-counter {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: var(--bg-code-toolbar);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { filter: brightness(1.1); color: #ffffff; }
+    .btn-playing {
+      background: var(--amber);
+      border-color: var(--amber);
+      color: #111827;
+    }
+    .btn-playing:hover { color: #111827; filter: brightness(1.05); }
+
+    /* Compact Phase & Step Strip */
+    .timeline-strip {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      padding: 6px 16px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .step-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      border-radius: 6px;
+      padding: 4px 8px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      min-width: 96px;
+      max-width: 132px;
+      flex: 1 0 auto;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+    .step-chip:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .step-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .step-chip-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 10px;
+      font-weight: 700;
+      margin-bottom: 1px;
+    }
+    .step-chip-phase {
+      color: var(--text-dim);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .step-chip.active .step-chip-phase { color: var(--accent); }
+    .step-chip-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Two-Column Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: 56% 44%;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Left Pane: Verbatim Code */
+    .code-pane {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-code);
+      border-right: 1px solid var(--border);
+      min-height: 0;
+      overflow: hidden;
+    }
+    .code-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--bg-code-toolbar);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .code-toolbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .dot-live {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+    }
+    .code-toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tool-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tool-btn:hover, .tool-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .method-select {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-size: 11px;
+      max-width: 210px;
+      cursor: pointer;
+    }
+
+    .code-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      overflow-x: auto;
+      padding: 8px 0 40px 0;
+      scroll-behavior: smooth;
+    }
+    .code-row {
+      display: flex;
+      align-items: flex-start;
+      padding: 0 12px 0 0;
+      min-height: 20px;
+      line-height: 20px;
+      font-size: 12px;
+      border-left: 3px solid transparent;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+    }
+    .code-row:hover {
+      background: rgba(148, 163, 184, 0.08);
+    }
+    .code-row.primary-hl {
+      background: var(--accent-soft);
+      border-left-color: var(--accent);
+    }
+    .code-row.callsite-hl {
+      background: var(--callsite-bg);
+      border-left-color: var(--amber);
+    }
+    .code-row.flash-hl {
+      background: var(--flash-bg) !important;
+      border-left-color: var(--green) !important;
+    }
+    .code-row.comment-collapsed {
+      display: none;
+    }
+    .ln {
+      width: 48px;
+      padding-right: 10px;
+      text-align: right;
+      color: var(--text-dim);
+      user-select: none;
+      flex-shrink: 0;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .code-row.primary-hl .ln { color: var(--accent); font-weight: 700; }
+    .code-row.callsite-hl .ln { color: var(--amber); font-weight: 700; }
+    .src {
+      white-space: pre;
+      flex: 1 1 auto;
+    }
+    .callsite-pill {
+      display: inline-block;
+      margin-left: 10px;
+      padding: 0 6px;
+      font-size: 10px;
+      line-height: 16px;
+      border-radius: 4px;
+      background: var(--amber-soft);
+      border: 1px solid var(--callsite-border);
+      color: var(--amber);
+      font-weight: 700;
+      vertical-align: middle;
+    }
+    .fold-row {
+      margin: 6px 14px;
+      padding: 5px 12px;
+      border-radius: 6px;
+      background: var(--bg-code-toolbar);
+      border: 1px dashed var(--border);
+      color: var(--text-dim);
+      font-size: 11px;
+      text-align: center;
+      user-select: none;
+    }
+
+    /* Syntax Token Colors */
+    .tk-kw { color: var(--tok-kw); font-weight: 600; }
+    .tk-type { color: var(--tok-type); }
+    .tk-str { color: var(--tok-str); }
+    .tk-cmt { color: var(--tok-cmt); font-style: italic; }
+    .tk-ann { color: var(--tok-ann); }
+    .tk-num { color: var(--tok-num); }
+
+    /* Right Pane: Structured Analysis */
+    .analysis-pane {
+      overflow-y: auto;
+      padding: 14px 16px 36px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge-blue { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+    .badge-green { background: var(--green-soft); color: var(--green); border: 1px solid rgba(16,185,129,0.4); }
+    .badge-amber { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(245,158,11,0.4); }
+    .badge-purple { background: var(--purple-soft); color: var(--purple); border: 1px solid rgba(167,139,250,0.4); }
+
+    .step-title {
+      font-size: 16px;
+      font-weight: 800;
+      margin: 4px 0 6px 0;
+      color: var(--text);
+    }
+    .breadcrumb {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-bottom: 8px;
+      font-size: 11px;
+    }
+    .crumb-btn {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-muted);
+      padding: 2px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-size: 11px;
+    }
+    .crumb-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .tldr {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.55;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      border-left: 3px solid var(--accent);
+    }
+    .mode-note {
+      margin-top: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
+    }
+
+    /* Bullet List with Line Jump Chips */
+    .card-section-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .bullet-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .bullet-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text);
+    }
+    .line-chip {
+      flex-shrink: 0;
+      margin-top: 2px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .line-chip:hover {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* Live State Evolution Grid */
+    .state-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .state-cell {
+      background: var(--bg);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .state-cell-label {
+      font-size: 10px;
+      color: var(--text-dim);
+      font-weight: 700;
+      text-transform: uppercase;
+      margin-bottom: 2px;
+    }
+    .state-cell-val {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    /* Step Architecture Mini Diagrams */
+    .diagram-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 11.5px;
+    }
+    .diagram-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+    .flow-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .d-node {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .d-node.blue { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+    .d-node.green { border-color: rgba(16,185,129,0.5); background: var(--green-soft); color: var(--green); }
+    .d-node.amber { border-color: rgba(245,158,11,0.5); background: var(--amber-soft); color: var(--amber); }
+    .d-node.purple { border-color: rgba(167,139,250,0.5); background: var(--purple-soft); color: var(--purple); }
+    .d-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+    }
+    .d-table th, .d-table td {
+      border: 1px solid var(--border-soft);
+      padding: 4px 6px;
+      text-align: left;
+    }
+    .d-table th { background: var(--bg-card); color: var(--text-muted); font-weight: 700; }
+
+    /* Why & Pitfall */
+    .why-box {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      border: 1px solid rgba(59, 130, 246, 0.25);
+      margin-bottom: 8px;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    .pitfall-box {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    /* Quiz */
+    .quiz-q {
+      font-weight: 700;
+      font-size: 12.5px;
+      margin-bottom: 8px;
+      color: var(--text);
+    }
+    .quiz-a {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--green-soft);
+      border-left: 3px solid var(--green);
+      font-size: 12px;
+      line-height: 1.55;
+      display: none;
+    }
+    .quiz-a.open { display: block; }
+
+    /* Metric Bar */
+    .latency-bar {
+      display: flex;
+      height: 18px;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin: 6px 0;
+    }
+
+    @media (max-width: 1023px) {
+      .app-shell { height: auto; overflow: visible; }
+      .workspace { grid-template-columns: 1fr; overflow: visible; }
+      .code-pane { border-right: none; border-bottom: 1px solid var(--border); max-height: 55vh; }
+      .analysis-pane { overflow: visible; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Fixed Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">⚡</div>
+        <div>
+          <div class="brand-title">flowEngine 源码交互精讲 · startDirect() 全链路拆解</div>
+        </div>
+        <span class="file-badge mono">WorkflowInstanceService.java (L288–303, L357–987)</span>
+      </div>
+
+      <div class="mode-group" title="切换运行时依赖装配模式，实时观察阶段 4/5/6 执行分支差异">
+        <button class="mode-pill active" data-mode="A">模式 A · 生产管线 (DurableCommitter)</button>
+        <button class="mode-pill" data-mode="B">模式 B · 分离 WAL + WriteBuffer</button>
+        <button class="mode-pill" data-mode="C">模式 C · 轻量单测直写 (无WAL)</button>
+      </div>
+
+      <div class="controls">
+        <span id="step-counter" class="step-counter mono">Step 1 / 16</span>
+        <button id="btn-prev" class="btn" title="快捷键 ←">← 上一步</button>
+        <button id="btn-play" class="btn btn-primary">▶ 自动播放</button>
+        <button id="btn-next" class="btn" title="快捷键 →">下一步 →</button>
+        <button id="btn-theme" class="btn" title="切换明暗主题">☀️</button>
+      </div>
+    </header>
+
+    <!-- 16-Step Timeline Strip -->
+    <nav id="timeline-strip" class="timeline-strip" aria-label="16 步流程导航"></nav>
+
+    <!-- Split Workspace: Left Code (56%) | Right Analysis (44%) -->
+    <main class="workspace">
+      <!-- Left Code Pane -->
+      <section class="code-pane">
+        <div class="code-toolbar">
+          <div class="code-toolbar-left mono">
+            <span class="dot-live"></span>
+            <span>src/main/java/com/workflow/instance/WorkflowInstanceService.java</span>
+          </div>
+          <div class="code-toolbar-actions">
+            <button id="btn-loc-primary" class="tool-btn active">🎯 定位到当前实现</button>
+            <button id="btn-loc-callsite" class="tool-btn">🧭 定位到 startDirect 主干</button>
+            <button id="btn-toggle-comments" class="tool-btn">💬 折叠注释</button>
+            <select id="method-jump" class="method-select mono" title="快速跳转到指定方法">
+              <option value="">跳转到方法...</option>
+            </select>
+          </div>
+        </div>
+        <div id="code-scroll" class="code-scroll"></div>
+      </section>
+
+      <!-- Right Analysis Pane -->
+      <section id="analysis-pane" class="analysis-pane">
+        <!-- Card 1: Positioning & Call Stack -->
+        <div class="card">
+          <div class="card-header">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span id="r-phase" class="badge badge-blue">入口</span>
+              <span id="r-lines" class="badge badge-purple mono">L370–410</span>
+            </div>
+            <span id="r-mode-badge" class="badge badge-green">本模式执行</span>
+          </div>
+          <h2 id="r-title" class="step-title"></h2>
+          <div id="r-breadcrumb" class="breadcrumb"></div>
+          <div id="r-tldr" class="tldr"></div>
+          <div id="r-mode-note" class="mode-note"></div>
+        </div>
+
+        <!-- Card 2: Line-by-line Deep Dive -->
+        <div class="card">
+          <div class="card-section-title">🔍 核心逻辑逐行精讲 <span style="font-weight:400;font-size:11px;color:var(--text-dim);">（点击蓝色行号标签可联动定位左侧代码）</span></div>
+          <ul id="r-bullets" class="bullet-list"></ul>
+        </div>
+
+        <!-- Card 3: Live State Evolution & Mini Architecture Diagram -->
+        <div class="card">
+          <div class="card-section-title">📦 运行态数据演进 & 本步架构图解</div>
+          <div class="state-grid">
+            <div class="state-cell">
+              <div class="state-cell-label">CompiledDefinition 图纸</div>
+              <div id="s-def" class="state-cell-val mono"></div>
+            </div>
+            <div class="state-cell">
+              <div class="state-cell-label">ExecutionToken 光标树</div>
+              <div id="s-tokens" class="state-cell-val mono"></div>
+            </div>
+            <div class="state-cell">
+              <div class="state-cell-label">ChangeSet 原子信封</div>
+              <div id="s-changeset" class="state-cell-val mono"></div>
+            </div>
+            <div class="state-cell">
+              <div class="state-cell-label">WAL / 持久化 LSN</div>
+              <div id="s-lsn" class="state-cell-val mono"></div>
+            </div>
+            <div class="state-cell">
+              <div class="state-cell-label">MySQL 控制面表</div>
+              <div id="s-mysql" class="state-cell-val mono"></div>
+            </div>
+            <div class="state-cell">
+              <div class="state-cell-label">四大内存缓存</div>
+              <div id="s-caches" class="state-cell-val mono"></div>
+            </div>
+          </div>
+          <div id="r-diagram" class="diagram-box"></div>
+        </div>
+
+        <!-- Card 4: Design Intent & Pitfalls -->
+        <div class="card">
+          <div class="card-section-title">🧠 设计意图与高频踩坑（中级工程师视角）</div>
+          <div class="why-box">
+            <div style="font-weight:700;color:var(--accent);margin-bottom:3px;">💡 为什么要这样写？</div>
+            <div id="r-why"></div>
+          </div>
+          <div class="pitfall-box">
+            <div style="font-weight:700;color:var(--amber);margin-bottom:3px;">⚠️ 如果改坏了会出什么线上事故？</div>
+            <div id="r-pitfall"></div>
+          </div>
+        </div>
+
+        <!-- Card 5: Self-Check Quiz -->
+        <div class="card">
+          <div class="card-section-title">🎯 自测思考题</div>
+          <div id="r-quiz-q" class="quiz-q"></div>
+          <button id="btn-quiz-toggle" class="btn">查看解析答案</button>
+          <div id="r-quiz-a" class="quiz-a"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const CODE_SEGMENTS = [{"id": "seg-routing", "label": "分片路由判定 shouldUseShardWorkerForStart()", "lines": [{"line": 288, "text": "    /**"}, {"line": 289, "text": "     * 方法说明：仅当配置未启用安全绕过时才占用分片 Worker；实例启动 ID 尚未对外可见，保持顺序语义。"}, {"line": 290, "text": "     */"}, {"line": 291, "text": "    boolean shouldUseShardWorkerForStart() {"}, {"line": 292, "text": "        if (serialShardExecutor == null) {"}, {"line": 293, "text": "            return false;"}, {"line": 294, "text": "        }"}, {"line": 295, "text": "        // 多节点部署（nodeCount>1）：start 必须走归属 Worker——bypass 会让跨分片实例的"}, {"line": 296, "text": "        // 启动 ChangeSet 写进非归属节点的本地 WAL，该节点永久宕机时已 ACK 数据无人可恢复；"}, {"line": 297, "text": "        // 单节点部署才允许 bypass（省一次线程切换的性能优化）。"}, {"line": 298, "text": "        if (serialShardExecutor.ownership().nodeCount() > 1) {"}, {"line": 299, "text": "            return true;"}, {"line": 300, "text": "        }"}, {"line": 301, "text": "        return !(bypassWorkerForMySqlStart && durableCommitter instanceof MySqlGroupCommitter)"}, {"line": 302, "text": "                && !(bypassWorkerForAsyncStart && durableCommitter instanceof AsyncPipelineCommitter);"}, {"line": 303, "text": "    }"}]}, {"id": "fold-setters", "fold": true, "text": "··· L304–L356 依赖注入 setter 方法略（nodeStateContainerManager / subProcessCoordinator / commandSubmitter 等，共 53 行） ···"}, {"id": "seg-main", "label": "启动入口 start() / startSubProcessInstance() / startDirect() 与六阶段全部实现", "lines": [{"line": 357, "text": "    /**"}, {"line": 358, "text": "     * 发起流程实例。"}, {"line": 359, "text": "     * <p>"}, {"line": 360, "text": "     * 调用方只需提供流程定义 ID、版本、发起人和变量。"}, {"line": 361, "text": "     * 开始节点由引擎从 CompiledDefinition 自动解析，调用方不需要知道。"}, {"line": 362, "text": "     * <p>"}, {"line": 363, "text": "     * 流程："}, {"line": 364, "text": "     * 1. 从注册中心解析 startNodeKey"}, {"line": 365, "text": "     * 2. 创建 root Token 位于 start 节点"}, {"line": 366, "text": "     * 3. 调用 Kernel.schedule() 调度 start 节点 → 自动流转到首个审批节点"}, {"line": 367, "text": "     * 4. 将实例元数据、当前节点、流转记录和 Token 状态装入同一个启动 ChangeSet"}, {"line": 368, "text": "     * 5. ChangeSet 写入 WAL 后返回 ACK；业务控制面表由 WriteBuffer 异步刷盘"}, {"line": 369, "text": "     */"}, {"line": 370, "text": "    public WorkflowInstanceView start(StartWorkflowRequest request) {"}, {"line": 371, "text": "        if (permissionPolicy != null && !permissionPolicy.canExecute(request.startedBy(), ActionType.AUTO_ACTIVATE)) {"}, {"line": 372, "text": "            throw new SecurityException(\"操作人未被授权发起流程\");"}, {"line": 373, "text": "        }"}, {"line": 374, "text": "        long instanceId = instanceIdGenerator.getAsLong();"}, {"line": 375, "text": "        if (shouldUseShardWorkerForStart()) {"}, {"line": 376, "text": "            AtomicReference<WorkflowInstanceView> result = new AtomicReference<>();"}, {"line": 377, "text": "            Command command = new Command();"}, {"line": 378, "text": "            command.setInstanceId(instanceId);"}, {"line": 379, "text": "            command.setCommandId(\"start-\" + instanceId);"}, {"line": 380, "text": "            try {"}, {"line": 381, "text": "                serialShardExecutor.submit(command, () -> {"}, {"line": 382, "text": "                    result.set(startDirect(request, instanceId, null));"}, {"line": 383, "text": "                    return true;"}, {"line": 384, "text": "                }).orTimeout(Constants.COMMAND_WAIT_TIMEOUT_MS,"}, {"line": 385, "text": "                        TimeUnit.MILLISECONDS).join();"}, {"line": 386, "text": "            } catch (CompletionException error) {"}, {"line": 387, "text": "                Throwable cause = error.getCause() == null ? error : error.getCause();"}, {"line": 388, "text": "                if (cause instanceof RuntimeException runtimeException) {"}, {"line": 389, "text": "                    throw runtimeException;"}, {"line": 390, "text": "                }"}, {"line": 391, "text": "                throw error;"}, {"line": 392, "text": "            }"}, {"line": 393, "text": "            return result.get();"}, {"line": 394, "text": "        }"}, {"line": 395, "text": "        return startDirect(request, instanceId, null);"}, {"line": 396, "text": "    }"}, {"line": 397, "text": ""}, {"line": 398, "text": "    /**"}, {"line": 399, "text": "     * 方法说明：启动子流程实例（内部路径）：子流程是全新实例、无历史命令顺序依赖，"}, {"line": 400, "text": "     * 直接在当前线程执行启动闭环，不占用子流程分片 Worker（避免父 Worker 等待同分片死锁）。"}, {"line": 401, "text": "     * 实例 ID 由协调器预生成，父链路与嵌套深度随启动 ChangeSet 原子落库。"}, {"line": 402, "text": "     */"}, {"line": 403, "text": "    public WorkflowInstanceView startSubProcessInstance(StartSubProcessRequest request) {"}, {"line": 404, "text": "        if (permissionPolicy != null && !permissionPolicy.canExecute(0L, ActionType.AUTO_ACTIVATE)) {"}, {"line": 405, "text": "            throw new SecurityException(\"系统操作未被授权发起子流程\");"}, {"line": 406, "text": "        }"}, {"line": 407, "text": "        StartWorkflowRequest startRequest = new StartWorkflowRequest("}, {"line": 408, "text": "                request.processDefId(), request.definitionVersion(), request.startedBy(), request.variables());"}, {"line": 409, "text": "        return startDirect(startRequest, request.instanceId(), request);"}, {"line": 410, "text": "    }"}, {"line": 411, "text": ""}, {"line": 412, "text": "    /**"}, {"line": 413, "text": "     * 方法说明：执行流程实例启动的核心闭环（可在分片单写者线程或直连线程中运行）。"}, {"line": 414, "text": "     * <p>"}, {"line": 415, "text": "     * 【给开发者的核心设计导读】"}, {"line": 416, "text": "     * 为什么启动一个流程不像传统 CRUD 那样直接调几个 Mapper insert 数据库？"}, {"line": 417, "text": "     * 因为高并发下每个请求如果同步执行 7~8 条随机 SQL，数据库连接池和行锁会立刻成为瓶颈。"}, {"line": 418, "text": "     * 因此本方法采用「纯内存推演 -> 单次 WAL 顺序写确认 -> 异步批量落库 + 内存缓存兜底」架构，共分 6 步："}, {"line": 419, "text": "     * <p>"}, {"line": 420, "text": "     * 阶段 1 [查图纸] {@link #resolveCompiledDefinition}：从注册中心取出编译好的不可变流程定义图纸，定位起点 startNodeKey；"}, {"line": 421, "text": "     * 阶段 2 [推光标] {@link #runInitialKernelSchedule}：创建根光标 (Root Token)，让内核在内存中自动从起点推到首个需要停顿的节点（如第一个审批节点）；"}, {"line": 422, "text": "     * 阶段 3 [装信封] {@link #buildStartupPlan}：把内核产出的业务变更（待办任务/变量）与实例控制面数据（实例主表/当前节点/流转日志/启动事件）全部装入同一个 {@link ChangeSet} 原子信封；"}, {"line": 423, "text": "     * 阶段 4 [记账本] {@link #commitToDurableLog}：将 ChangeSet 刷入 WAL（或组提交管线）拿到 LSN 账单号——这是唯一向客户端承诺“数据绝不丢失”的 ACK 边界；父状态落盘后再安全拉起子流程；"}, {"line": 424, "text": "     * 阶段 5 [防双写] {@link #persistFallbackIfNoAsyncPipeline}：生产环境下控制面数据由 WriteBuffer 异步批量写库；仅在未配置 WAL/WriteBuffer 的轻量单测环境下才同步直写 Repository；"}, {"line": 425, "text": "     * 阶段 6 [刷缓存] {@link #publishToRuntimeCaches}：因为 MySQL 是异步落库的，为了保证“刚启动立刻查详情/立刻点审批”能读到最新状态（读己之写），将节点状态、路由索引、Token 和未刷盘变更同步刷入本机内存。"}, {"line": 426, "text": "     */"}, {"line": 427, "text": "    private WorkflowInstanceView startDirect(StartWorkflowRequest request, long instanceId,"}, {"line": 428, "text": "                                             StartSubProcessRequest subProcess) {"}, {"line": 429, "text": "        final long requestStartedNanos = System.nanoTime();"}, {"line": 430, "text": "        final LocalDateTime now = LocalDateTime.now();"}, {"line": 431, "text": ""}, {"line": 432, "text": "        // ==================== 阶段 1：查图纸（解析不可变流程定义） ===================="}, {"line": 433, "text": "        CompiledDefinition compiled = resolveCompiledDefinition(request);"}, {"line": 434, "text": "        String startNodeKey = compiled.startNodeKey();"}, {"line": 435, "text": "        log.info(\"发起流程实例 instanceId={} processDefId={} startNodeKey={}\","}, {"line": 436, "text": "                instanceId, request.processDefId(), startNodeKey);"}, {"line": 437, "text": ""}, {"line": 438, "text": "        // ==================== 阶段 2：推光标（创建根 Token 并执行内核首轮自动流转） ===================="}, {"line": 439, "text": "        long rootTokenId = tokenIdGenerator.getAsLong();"}, {"line": 440, "text": "        ExecutionToken rootToken = ExecutionToken.root("}, {"line": 441, "text": "                rootTokenId, startNodeKey, request.processDefId(), request.definitionVersion());"}, {"line": 442, "text": "        KernelResult kernelResult = runInitialKernelSchedule(instanceId, rootToken, request, compiled);"}, {"line": 443, "text": ""}, {"line": 444, "text": "        // ==================== 阶段 3：装信封（汇总控制面变更、启动事件与子流程准备） ===================="}, {"line": 445, "text": "        StartupPlan plan = buildStartupPlan("}, {"line": 446, "text": "                instanceId, rootToken, request, subProcess, compiled, kernelResult, now);"}, {"line": 447, "text": ""}, {"line": 448, "text": "        // ==================== 阶段 4：记账本（WAL/持久化确认 + 安全拉起子流程） ===================="}, {"line": 449, "text": "        final long beforeWalNanos = System.nanoTime();"}, {"line": 450, "text": "        long lsn = commitToDurableLog(plan.changeSet(), instanceId);"}, {"line": 451, "text": "        final long durableAckNanos = System.nanoTime();"}, {"line": 452, "text": "        // 注意顺序：必须等父流程的 WAITING 挂起状态在 WAL 落盘后，才能真正拉起子流程实例，避免崩溃产生孤儿实例"}, {"line": 453, "text": "        launchPendingSubProcesses(plan.pendingSubProcesses());"}, {"line": 454, "text": ""}, {"line": 455, "text": "        // ==================== 阶段 5：防双写（生产走异步批量刷盘，轻量单测走同步直写兜底） ===================="}, {"line": 456, "text": "        boolean controlPlaneDeferred = isControlPlaneHandledAsync(plan.changeSet());"}, {"line": 457, "text": "        if (!controlPlaneDeferred) {"}, {"line": 458, "text": "            persistFallbackIfNoAsyncPipeline(plan, startNodeKey, lsn, now);"}, {"line": 459, "text": "        }"}, {"line": 460, "text": ""}, {"line": 461, "text": "        // ==================== 阶段 6：刷缓存（发布内存运行态，保障读己之写与后续审批零查库） ===================="}, {"line": 462, "text": "        publishToRuntimeCaches(instanceId, lsn, compiled, plan, controlPlaneDeferred);"}, {"line": 463, "text": ""}, {"line": 464, "text": "        // 记录各阶段耗时指标，并在 ASYNC 模式下触发后续节点的后台异步推进"}, {"line": 465, "text": "        recordStartMetrics(instanceId, plan.changeSet(), requestStartedNanos, beforeWalNanos, durableAckNanos);"}, {"line": 466, "text": "        log.debug(\"流程实例发起完成 instanceId={} rootTokenId={} startNode={} -> currentNode={} lsn={}\","}, {"line": 467, "text": "                instanceId, rootTokenId, startNodeKey, plan.currentToken().currentNodeKey(), lsn);"}, {"line": 468, "text": "        triggerAsyncContinuationIfPresent(instanceId, plan.changeSet());"}, {"line": 469, "text": ""}, {"line": 470, "text": "        return plan.instanceView();"}, {"line": 471, "text": "    }"}, {"line": 472, "text": ""}, {"line": 473, "text": "    /**"}, {"line": 474, "text": "     * 阶段 1：从定义注册中心解析本次启动使用的编译蓝图 {@link CompiledDefinition}。"}, {"line": 475, "text": "     * <p>"}, {"line": 476, "text": "     * 为什么只查一次？"}, {"line": 477, "text": "     * 以前 startNodeKey、CompiledDefinition、NodeDefinitionProvider 分三次调注册中心，既浪费缓存查询，"}, {"line": 478, "text": "     * 又可能在并发发布新版本时读到不同数据。现在入口一次取出，后续阶段全部复用同一份不可变快照。"}, {"line": 479, "text": "     */"}, {"line": 480, "text": "    private CompiledDefinition resolveCompiledDefinition(StartWorkflowRequest request) {"}, {"line": 481, "text": "        if (processDefinitionRegistry == null) {"}, {"line": 482, "text": "            throw new IllegalArgumentException(\"ProcessDefinitionRegistry is required to resolve startNodeKey\");"}, {"line": 483, "text": "        }"}, {"line": 484, "text": "        CompiledDefinition compiled;"}, {"line": 485, "text": "        try {"}, {"line": 486, "text": "            // 优先命中本地 Caffeine 缓存，未命中时由 Registry 自动回源数据库加载并编译"}, {"line": 487, "text": "            compiled = processDefinitionRegistry.find(request.processDefId(), request.definitionVersion())"}, {"line": 488, "text": "                    .orElseThrow(() -> new IllegalArgumentException("}, {"line": 489, "text": "                            \"No compiled definition found for processDefId=\" + request.processDefId()"}, {"line": 490, "text": "                                    + \", version=\" + request.definitionVersion()));"}, {"line": 491, "text": "        } catch (IllegalArgumentException missingDefinition) {"}, {"line": 492, "text": "            // 定义不存在属于调用方传参错误，转换为 404 (WF-1404)，不能当成 500 内部异常报警"}, {"line": 493, "text": "            throw new WorkflowInstanceNotFoundException(request.processDefId());"}, {"line": 494, "text": "        }"}, {"line": 495, "text": ""}, {"line": 496, "text": "        // 校验流程图必须有合法的起点 key"}, {"line": 497, "text": "        String startNodeKey = compiled.startNodeKey();"}, {"line": 498, "text": "        if (startNodeKey == null || startNodeKey.isBlank()) {"}, {"line": 499, "text": "            throw new WorkflowInstanceNotFoundException(request.processDefId());"}, {"line": 500, "text": "        }"}, {"line": 501, "text": "        return compiled;"}, {"line": 502, "text": "    }"}, {"line": 503, "text": ""}, {"line": 504, "text": "    /**"}, {"line": 505, "text": "     * 阶段 2：将根光标放在 start 节点上，交由 Kernel 在内存中自动往前推进。"}, {"line": 506, "text": "     * <p>"}, {"line": 507, "text": "     * 内核干了什么？"}, {"line": 508, "text": "     * 1. 执行 start 节点，拿到 MOVE 信号走向下一个节点（比如经过排他网关、并行网关，最后停在首个审批节点）；"}, {"line": 509, "text": "     * 2. 激活首个审批节点并在内存中生成待办任务（NewTask），此时审批节点返回 NONE 信号，内核停止推进；"}, {"line": 510, "text": "     * 3. 把这一路产生的所有变更（任务、变量、节点状态）和最终停下的 Token 快照打包成 {@link KernelResult} 返回。"}, {"line": 511, "text": "     * （注：整个过程纯内存计算，零数据库 I/O）。"}, {"line": 512, "text": "     */"}, {"line": 513, "text": "    private KernelResult runInitialKernelSchedule(long instanceId, ExecutionToken rootToken,"}, {"line": 514, "text": "                                                  StartWorkflowRequest request, CompiledDefinition compiled) {"}, {"line": 515, "text": "        // 兼容轻量级单元测试：如果未注入 Kernel，则不执行图流转，仅停留在根 Token"}, {"line": 516, "text": "        if (kernel == null) {"}, {"line": 517, "text": "            return null;"}, {"line": 518, "text": "        }"}, {"line": 519, "text": ""}, {"line": 520, "text": "        String startNodeKey = compiled.startNodeKey();"}, {"line": 521, "text": "        // 构造节点定义查询器：直接从当前已锁定的 compiled 快照里按 nodeKey 取节点配置"}, {"line": 522, "text": "        NodeDefinitionProvider nodeDefinitionProvider = nodeDefKey -> compiled.graph().node(nodeDefKey)"}, {"line": 523, "text": "                .orElseThrow(() -> new IllegalArgumentException(\"Node definition not found: \" + nodeDefKey));"}, {"line": 524, "text": ""}, {"line": 525, "text": "        // 构造 start 节点的初始空白状态，连同根 Token、启动变量一起装入内核调度命令"}, {"line": 526, "text": "        NodeState startNodeState = NodeState.freshInit(instanceId, rootToken.tokenId(), startNodeKey, 1);"}, {"line": 527, "text": "        NodeExecutionCommand startCommand = new NodeExecutionCommand("}, {"line": 528, "text": "                rootToken, startNodeState, List.of(), request.variables(), compiled, nodeDefinitionProvider);"}, {"line": 529, "text": ""}, {"line": 530, "text": "        // 启动内核调度："}, {"line": 531, "text": "        // - SYNC 模式：沿着 MOVE 信号一路跑到底，直到遇见人工审批节点或等待点才停下；"}, {"line": 532, "text": "        // - ASYNC 模式：只跑完 start 节点决策，把下一步写成 ActivationIntent（激活意图），交由后台线程异步续跑。"}, {"line": 533, "text": "        KernelResult kernelResult = kernel.schedule(startCommand, compiled.transitionMode());"}, {"line": 534, "text": ""}, {"line": 535, "text": "        // 将本轮调度后的所有 Token 快照存入 ChangeSet，供 WAL 落盘以及崩溃恢复时原样重建 Token 树："}, {"line": 536, "text": "        // 1) 主线当前 Token；2) 若发生网关 Fork 或子流程，记录父 Token；3) 并行网关派生的所有子分支 Token。"}, {"line": 537, "text": "        ChangeSet startupChangeSet = kernelResult.changeSet();"}, {"line": 538, "text": "        startupChangeSet.setInstanceId(instanceId);"}, {"line": 539, "text": "        startupChangeSet.addTokenSnapshot(kernelResult.token());"}, {"line": 540, "text": "        if (kernelResult.parentToken() != null) {"}, {"line": 541, "text": "            startupChangeSet.addTokenSnapshot(kernelResult.parentToken());"}, {"line": 542, "text": "        }"}, {"line": 543, "text": "        kernelResult.forkedTokens().forEach(startupChangeSet::addTokenSnapshot);"}, {"line": 544, "text": ""}, {"line": 545, "text": "        log.debug(\"流程实例 Kernel 调度完成 instanceId={} startNode={} -> currentNode={}\","}, {"line": 546, "text": "                instanceId, startNodeKey, kernelResult.token().currentNodeKey());"}, {"line": 547, "text": "        return kernelResult;"}, {"line": 548, "text": "    }"}, {"line": 549, "text": ""}, {"line": 550, "text": "    /**"}, {"line": 551, "text": "     * 阶段 3：装配启动计划 {@link StartupPlan}（将业务变更与实例控制面变更装进同一个原子信封）。"}, {"line": 552, "text": "     * <p>"}, {"line": 553, "text": "     * 为什么要合成同一个 ChangeSet？"}, {"line": 554, "text": "     * 因为启动一个流程不仅有阶段 2 产生的“待办任务”，还要写“流程实例主表 (process_instance)”、"}, {"line": 555, "text": "     * “当前活动节点表 (current_nodes)”、“节点流转日志表 (node_transition_log)”和“启动领域事件 (event_outbox)”。"}, {"line": 556, "text": "     * 把它们塞进同一个 ChangeSet，才能在阶段 4 用一次 WAL 追加保证原子性（要么全成功，要么全失败）。"}, {"line": 557, "text": "     */"}, {"line": 558, "text": "    private StartupPlan buildStartupPlan(long instanceId, ExecutionToken rootToken,"}, {"line": 559, "text": "                                         StartWorkflowRequest request, StartSubProcessRequest subProcess,"}, {"line": 560, "text": "                                         CompiledDefinition compiled, KernelResult kernelResult,"}, {"line": 561, "text": "                                         LocalDateTime now) {"}, {"line": 562, "text": "        long rootTokenId = rootToken.tokenId();"}, {"line": 563, "text": "        // 如果有 Kernel 调度结果，取推进后的最新 Token 和 ChangeSet；否则（无 Kernel 测试）退回根 Token"}, {"line": 564, "text": "        ExecutionToken currentToken = (kernelResult != null) ? kernelResult.token() : rootToken;"}, {"line": 565, "text": "        ChangeSet startupChangeSet = (kernelResult != null) ? kernelResult.changeSet() : null;"}, {"line": 566, "text": ""}, {"line": 567, "text": "        // 提取父子流程关联信息（普通根流程启动时 subProcess 为 null，深度为 0）"}, {"line": 568, "text": "        Long parentInstanceId = (subProcess == null) ? null : subProcess.parentInstanceId();"}, {"line": 569, "text": "        Long parentActivityId = (subProcess == null) ? null : subProcess.parentActivityId();"}, {"line": 570, "text": "        int subProcessDepth = (subProcess == null) ? 0 : subProcess.subProcessDepth();"}, {"line": 571, "text": ""}, {"line": 572, "text": "        // 1. 构造返回给调用方的实例视图 DTO"}, {"line": 573, "text": "        WorkflowInstanceView instanceView = new WorkflowInstanceView("}, {"line": 574, "text": "                instanceId, request.processDefId(), request.definitionVersion(),"}, {"line": 575, "text": "                rootTokenId, \"RUNNING\", request.startedBy(), request.variables(),"}, {"line": 576, "text": "                now, null, parentInstanceId, parentActivityId, subProcessDepth);"}, {"line": 577, "text": ""}, {"line": 578, "text": "        // 2. 向 ChangeSet 信封中塞入控制面三件套 + PROCESS_STARTED 事件"}, {"line": 579, "text": "        if (startupChangeSet != null) {"}, {"line": 580, "text": "            // (a) 实例主表新增记录 (对应 process_instance 表)"}, {"line": 581, "text": "            startupChangeSet.setInstanceStartChange(new InstanceStartChange("}, {"line": 582, "text": "                    instanceId, request.processDefId(), request.definitionVersion(), request.startedBy(),"}, {"line": 583, "text": "                    \"RUNNING\", request.variables(), now, rootTokenId,"}, {"line": 584, "text": "                    parentInstanceId, parentActivityId, subProcessDepth));"}, {"line": 585, "text": "            // (b) 当前停留的活动节点记录 (对应 current_nodes 表)"}, {"line": 586, "text": "            startupChangeSet.setCurrentNodeChange(new CurrentNodeChange("}, {"line": 587, "text": "                    instanceId, rootTokenId, currentToken.currentNodeKey(), \"ACTIVE\", now));"}, {"line": 588, "text": "            // (c) 启动流转历史轨迹 (对应 node_transition_log 表)"}, {"line": 589, "text": "            startupChangeSet.addTransitionLogChange(new TransitionLogChange("}, {"line": 590, "text": "                    rootTokenId, instanceId, null, compiled.startNodeKey(), \"START\", now));"}, {"line": 591, "text": "            // (d) 流程已启动领域事件 (对应 event_outbox 表，供外部系统订阅)"}, {"line": 592, "text": "            startupChangeSet.addEventChange(new EventChange("}, {"line": 593, "text": "                    \"PROCESS_STARTED\", instanceId, null, List.of(rootTokenId),"}, {"line": 594, "text": "                    Map.of(\"processDefId\", request.processDefId(),"}, {"line": 595, "text": "                            \"definitionVersion\", request.definitionVersion(),"}, {"line": 596, "text": "                            \"startedBy\", request.startedBy())));"}, {"line": 597, "text": ""}, {"line": 598, "text": "            // 特殊边界 A：当前启动的是一个子流程实例，且定义极简（例如 start -> end，中间无任何人工节点），"}, {"line": 599, "text": "            // 启动当场就已经达到 COMPLETED 终态，则直接在同一个信封里补发“子流程已完成”事件通知父流程。"}, {"line": 600, "text": "            if (subProcess != null"}, {"line": 601, "text": "                    && currentToken.tokenState() == TokenState.COMPLETED"}, {"line": 602, "text": "                    && subProcessCoordinator != null) {"}, {"line": 603, "text": "                subProcessCoordinator.emitCompletionEvent("}, {"line": 604, "text": "                        instanceId, \"COMPLETED\", startupChangeSet,"}, {"line": 605, "text": "                        parentInstanceId, parentActivityId);"}, {"line": 606, "text": "            }"}, {"line": 607, "text": "        }"}, {"line": 608, "text": ""}, {"line": 609, "text": "        // 3. 特殊边界 B：父流程一启动就直接滑入了子流程节点（例如 start -> subProcessNode）。"}, {"line": 610, "text": "        // 此时在进 WAL 之前先由协调器做好准备（预生成子实例 ID、在 ChangeSet 登记父子关系、把父 Token 置为 WAITING），"}, {"line": 611, "text": "        // 但【绝不在这里立刻启动子流程】——必须等阶段 4 父流程 WAL 确认落盘后才真正启动子实例。"}, {"line": 612, "text": "        List<StartSubProcessRequest> pendingSubProcesses = List.of();"}, {"line": 613, "text": "        if (subProcessCoordinator != null && startupChangeSet != null"}, {"line": 614, "text": "                && !startupChangeSet.getSubProcessLaunches().isEmpty()) {"}, {"line": 615, "text": "            pendingSubProcesses = subProcessCoordinator.prepareLaunches("}, {"line": 616, "text": "                    startupChangeSet, currentToken, instanceView, request.variables());"}, {"line": 617, "text": "        }"}, {"line": 618, "text": ""}, {"line": 619, "text": "        return new StartupPlan(rootTokenId, currentToken, instanceView, startupChangeSet,"}, {"line": 620, "text": "                pendingSubProcesses, kernelResult);"}, {"line": 621, "text": "    }"}, {"line": 622, "text": ""}, {"line": 623, "text": "    /**"}, {"line": 624, "text": "     * 阶段 4：将启动 ChangeSet 提交至持久化日志（唯一 ACK 确认边界）。"}, {"line": 625, "text": "     * <p>"}, {"line": 626, "text": "     * 【三种运行装配模式说明】"}, {"line": 627, "text": "     * - 模式 A（生产默认，注入了 {@code durableCommitter}）：由统一提交器负责写 WAL（或 MySQL 组提交）并自动投递 WriteBuffer；"}, {"line": 628, "text": "     * - 模式 B（分离集成测试，仅注入了 {@code walDispatcher}）：先在此处写本地 WAL，稍后在阶段 6 手动投递 WriteBuffer；"}, {"line": 629, "text": "     * - 模式 C（纯内存/轻量单测，两者皆未注入）：跳过 WAL 返回 LSN=0，在阶段 5 直接调 Repository 写库。"}, {"line": 630, "text": "     */"}, {"line": 631, "text": "    private long commitToDurableLog(ChangeSet changeSet, long instanceId) {"}, {"line": 632, "text": "        if (changeSet == null) {"}, {"line": 633, "text": "            return 0L;"}, {"line": 634, "text": "        }"}, {"line": 635, "text": "        // 模式 A：走统一持久化管线 (AsyncPipelineCommitter 或 MySqlGroupCommitter)"}, {"line": 636, "text": "        if (durableCommitter != null) {"}, {"line": 637, "text": "            try {"}, {"line": 638, "text": "                long lsn = durableCommitter.submit(changeSet).join();"}, {"line": 639, "text": "                boolean mysqlCommitted = durableCommitter instanceof MySqlGroupCommitter;"}, {"line": 640, "text": "                log.debug(\"流程实例发起持久化确认 mode={} instanceId={} lsn={}\","}, {"line": 641, "text": "                        mysqlCommitted ? \"MYSQL\" : \"WAL\", instanceId, lsn);"}, {"line": 642, "text": "                return lsn;"}, {"line": 643, "text": "            } catch (Exception error) {"}, {"line": 644, "text": "                // 持久化失败必须立刻抛异常中断，绝不能向客户端返回 HTTP 200 ACK"}, {"line": 645, "text": "                log.error(\"流程实例发起持久化失败，拒绝返回 ACK instanceId={}\", instanceId, error);"}, {"line": 646, "text": "                throw new IllegalStateException(\"流程实例发起持久化失败 instanceId=\" + instanceId, error);"}, {"line": 647, "text": "            }"}, {"line": 648, "text": "        }"}, {"line": 649, "text": "        // 模式 B：仅配置了独立 WAL 分发器"}, {"line": 650, "text": "        if (walDispatcher != null) {"}, {"line": 651, "text": "            try {"}, {"line": 652, "text": "                long lsn = walDispatcher.submit(changeSet).join();"}, {"line": 653, "text": "                log.debug(\"流程实例发起 WAL 确认 instanceId={} lsn={}\", instanceId, lsn);"}, {"line": 654, "text": "                return lsn;"}, {"line": 655, "text": "            } catch (Exception error) {"}, {"line": 656, "text": "                log.error(\"流程实例发起 WAL 失败，拒绝返回 ACK instanceId={}\", instanceId, error);"}, {"line": 657, "text": "                throw new IllegalStateException(\"流程实例发起 WAL 失败 instanceId=\" + instanceId, error);"}, {"line": 658, "text": "            }"}, {"line": 659, "text": "        }"}, {"line": 660, "text": "        // 模式 C：无 WAL 的轻量测试环境"}, {"line": 661, "text": "        return 0L;"}, {"line": 662, "text": "    }"}, {"line": 663, "text": ""}, {"line": 664, "text": "    /**"}, {"line": 665, "text": "     * 阶段 4 补充：在父流程挂起状态已经通过 WAL 持久化之后，真正拉起子流程实例。"}, {"line": 666, "text": "     * 为什么必须在 WAL 之后？如果先拉起子流程，子流程瞬间跑完回调父流程时，父流程可能还没落库，就会造成状态丢失。"}, {"line": 667, "text": "     */"}, {"line": 668, "text": "    private void launchPendingSubProcesses(List<StartSubProcessRequest> pendingSubProcesses) {"}, {"line": 669, "text": "        if (subProcessCoordinator != null && !pendingSubProcesses.isEmpty()) {"}, {"line": 670, "text": "            subProcessCoordinator.launchChildren(pendingSubProcesses);"}, {"line": 671, "text": "        }"}, {"line": 672, "text": "    }"}, {"line": 673, "text": ""}, {"line": 674, "text": "    /**"}, {"line": 675, "text": "     * 判断实例控制面数据（实例主表、当前节点、流转日志）是否已交由异步管线（WriteBuffer）负责落库。"}, {"line": 676, "text": "     * 返回 true 表示生产异步管线已接管，阶段 5 无需再同步直写数据库，防止同一条记录插入两次（双写冲突）。"}, {"line": 677, "text": "     */"}, {"line": 678, "text": "    private boolean isControlPlaneHandledAsync(ChangeSet changeSet) {"}, {"line": 679, "text": "        if (changeSet == null) {"}, {"line": 680, "text": "            return false;"}, {"line": 681, "text": "        }"}, {"line": 682, "text": "        boolean handledByUnifiedCommitter = (durableCommitter != null);"}, {"line": 683, "text": "        boolean handledBySplitWalAndBuffer = (walDispatcher != null && writeBuffer != null);"}, {"line": 684, "text": "        return handledByUnifiedCommitter || handledBySplitWalAndBuffer;"}, {"line": 685, "text": "    }"}, {"line": 686, "text": ""}, {"line": 687, "text": "    /**"}, {"line": 688, "text": "     * 阶段 5（仅降级/单测模式执行）：当未启用异步持久化管线时，直接同步调用 Repository 写入控制面三张表。"}, {"line": 689, "text": "     * 生产环境下 {@link #isControlPlaneHandledAsync} 为 true，不会进入此方法。"}, {"line": 690, "text": "     */"}, {"line": 691, "text": "    private void persistFallbackIfNoAsyncPipeline(StartupPlan plan, String startNodeKey,"}, {"line": 692, "text": "                                                  long lsn, LocalDateTime now) {"}, {"line": 693, "text": "        long instanceId = plan.instanceView().instanceId();"}, {"line": 694, "text": "        long rootTokenId = plan.rootTokenId();"}, {"line": 695, "text": "        String currentNodeKey = plan.currentToken().currentNodeKey();"}, {"line": 696, "text": ""}, {"line": 697, "text": "        repository.saveInstance(plan.instanceView());"}, {"line": 698, "text": "        repository.saveCurrentNode(new CurrentNodeView("}, {"line": 699, "text": "                instanceId, rootTokenId, currentNodeKey, \"ACTIVE\", now));"}, {"line": 700, "text": "        repository.appendRecord(new WorkflowRecordView("}, {"line": 701, "text": "                rootTokenId, instanceId, startNodeKey, currentNodeKey, \"START\", lsn, now));"}, {"line": 702, "text": "    }"}, {"line": 703, "text": ""}, {"line": 704, "text": "    /**"}, {"line": 705, "text": "     * 阶段 6：WAL 已经确认后，将最新运行态刷入本机内存缓存与路由索引。"}, {"line": 706, "text": "     * <p>"}, {"line": 707, "text": "     * 【为什么需要这 6 个内存动作？】"}, {"line": 708, "text": "     * 因为生产环境下 WAL 确认后就立刻返回 HTTP 200 了，而真正的 MySQL 业务表还在 WriteBuffer 队列里排队等待异步批量刷盘（通常有几毫秒到几十毫秒延迟）。"}, {"line": 709, "text": "     * 如果用户拿到返回结果后立刻查详情、查待办，或者立刻发审批请求，直接查 MySQL 会查不到！"}, {"line": 710, "text": "     * 所以必须在这里把最新状态同步写进内存缓存，实现「读己之写强一致」和「后续审批免查库」："}, {"line": 711, "text": "     * 1. {@link #publishActiveNodeStates}：把首个人工节点的任务位图放进 NodeState 容器，下次审批直接改内存；"}, {"line": 712, "text": "     * 2. {@link #preRegisterReachableStates}：提前为往后 8 跳内的可达节点建好空白占位，省去后续流转查库水合；"}, {"line": 713, "text": "     * 3. {@link #publishTaskRouteIndex}：写入 taskId -> (instanceId, nodeId, tokenId) 路由，下次按 taskId 审批时直接定位分片和分支；"}, {"line": 714, "text": "     * 4. {@link #syncExecutionTokenCache}：把 Token 树放进 L1 缓存，下次推进免查 execution_token 表；"}, {"line": 715, "text": "     * 5. {@link #offerToWriteBufferIfSplitMode}：在分离式 WAL 模式下，把 ChangeSet 送进 WriteBuffer 队列异步刷 MySQL；"}, {"line": 716, "text": "     * 6. {@code pendingChangeStore.update}：把未刷盘的 ChangeSet 记入在途缓存，查询接口会用它叠加在 DB 数据之上。"}, {"line": 717, "text": "     */"}, {"line": 718, "text": "    private void publishToRuntimeCaches(long instanceId, long lsn, CompiledDefinition compiled,"}, {"line": 719, "text": "                                        StartupPlan plan, boolean controlPlaneDeferred) {"}, {"line": 720, "text": "        KernelResult kernelResult = plan.kernelResult();"}, {"line": 721, "text": "        ChangeSet changeSet = plan.changeSet();"}, {"line": 722, "text": "        ExecutionToken currentToken = plan.currentToken();"}, {"line": 723, "text": ""}, {"line": 724, "text": "        // 预先构建「当前活跃的所有分支 Token 列表」以及「nodeId -> 所属分支 Token」的速查表，供 6.1~6.3 复用"}, {"line": 725, "text": "        List<ExecutionToken> activeTokens = collectActiveTokens(kernelResult);"}, {"line": 726, "text": "        Map<Long, ExecutionToken> tokenByNodeId = mapActiveTokensByNodeId(activeTokens);"}, {"line": 727, "text": ""}, {"line": 728, "text": "        // 6.1 发布当前激活节点的 NodeState（含任务列表与乐观锁版本号）到内存容器"}, {"line": 729, "text": "        publishActiveNodeStates(instanceId, lsn, changeSet, currentToken, tokenByNodeId);"}, {"line": 730, "text": ""}, {"line": 731, "text": "        // 6.2 预注册当前各个分支 Token 往后 8 跳内可达节点的空白占位状态"}, {"line": 732, "text": "        preRegisterReachableStates(instanceId, activeTokens, compiled);"}, {"line": 733, "text": ""}, {"line": 734, "text": "        // 6.3 注册新任务的路由索引 (RouteIndex) 与审批人待办列表 (PendingTaskFeed)"}, {"line": 735, "text": "        publishTaskRouteIndex(instanceId, plan.rootTokenId(), changeSet, tokenByNodeId);"}, {"line": 736, "text": ""}, {"line": 737, "text": "        // 6.4 将 Token 快照写入 L1 缓存（若无异步落库管线则同步写 Token 仓库兜底）"}, {"line": 738, "text": "        syncExecutionTokenCache(instanceId, lsn, kernelResult, changeSet, currentToken, controlPlaneDeferred);"}, {"line": 739, "text": ""}, {"line": 740, "text": "        // 6.5 若处于分离式 WAL 模式（未配置统一 DurableCommitter），手动将 ChangeSet 投入 WriteBuffer 异步刷库"}, {"line": 741, "text": "        offerToWriteBufferIfSplitMode(instanceId, lsn, changeSet);"}, {"line": 742, "text": ""}, {"line": 743, "text": "        // 6.6 将未落库的 ChangeSet 写入在途存储，保障详情/流转记录查询的“读己之写”"}, {"line": 744, "text": "        if (pendingChangeStore != null && changeSet != null) {"}, {"line": 745, "text": "            changeSet.setLsn(lsn);"}, {"line": 746, "text": "            pendingChangeStore.update(instanceId, changeSet);"}, {"line": 747, "text": "        }"}, {"line": 748, "text": "    }"}, {"line": 749, "text": ""}, {"line": 750, "text": "    /**"}, {"line": 751, "text": "     * 6.1 将本次启动激活的待办任务按所属节点（nodeId）分组，构建 {@link NodeState} 并发布到内存容器。"}, {"line": 752, "text": "     * <p>"}, {"line": 753, "text": "     * 【为什么要按 task.nodeId 分组，不能塞进同一个 NodeState？】"}, {"line": 754, "text": "     * 假设流程定义是：start -> 并行网关 -> 同时激活「法务审批」和「财务审批」两个分支节点。"}, {"line": 755, "text": "     * 此时 ChangeSet 里会有法务和财务两批任务（它们有不同的 nodeId）。"}, {"line": 756, "text": "     * 如果不按 nodeId 分组而混进同一个 NodeState，会签策略会把财务的任务也算成法务节点的待办，导致两边都永远无法审批通过！"}, {"line": 757, "text": "     */"}, {"line": 758, "text": "    private void publishActiveNodeStates(long instanceId, long lsn, ChangeSet changeSet,"}, {"line": 759, "text": "                                         ExecutionToken currentToken,"}, {"line": 760, "text": "                                         Map<Long, ExecutionToken> tokenByNodeId) {"}, {"line": 761, "text": "        if (nodeStateContainerManager == null || changeSet == null || changeSet.getNewTasks().isEmpty()) {"}, {"line": 762, "text": "            return;"}, {"line": 763, "text": "        }"}, {"line": 764, "text": ""}, {"line": 765, "text": "        // 第 1 步：把本次新建的所有任务按它们所属的 nodeId 分组"}, {"line": 766, "text": "        Map<Long, List<NewTask>> tasksByNode = new LinkedHashMap<>();"}, {"line": 767, "text": "        for (NewTask task : changeSet.getNewTasks()) {"}, {"line": 768, "text": "            tasksByNode.computeIfAbsent(task.nodeId(), ignored -> new ArrayList<>()).add(task);"}, {"line": 769, "text": "        }"}, {"line": 770, "text": ""}, {"line": 771, "text": "        // 第 2 步：为每个激活的节点构建 NodeState 并发布到内存 Holder"}, {"line": 772, "text": "        String fallbackNodeKey = currentToken.currentNodeKey();"}, {"line": 773, "text": "        tasksByNode.forEach((nodeId, tasks) -> {"}, {"line": 774, "text": "            // 从速查表中找出停在该 nodeId 上的分支 Token，从而拿到该节点的定义标识 nodeDefKey"}, {"line": 775, "text": "            ExecutionToken ownerToken = tokenByNodeId.get(nodeId);"}, {"line": 776, "text": "            String nodeDefKey = (ownerToken != null && ownerToken.currentNodeKey() != null)"}, {"line": 777, "text": "                    ? ownerToken.currentNodeKey()"}, {"line": 778, "text": "                    : fallbackNodeKey;"}, {"line": 779, "text": ""}, {"line": 780, "text": "            // 初始化该节点的内存状态（注册该节点下的所有任务 ID，初始化 3-bit 任务状态位图）"}, {"line": 781, "text": "            NodeState activeState = NodeState.freshInit(instanceId, nodeId, nodeDefKey, tasks.size());"}, {"line": 782, "text": "            tasks.forEach(task -> activeState.registerTask(task.id()));"}, {"line": 783, "text": ""}, {"line": 784, "text": "            // 同步节点乐观锁版本号，确保后续内存 CAS 与数据库版本一致"}, {"line": 785, "text": "            changeSet.getNodeStatusChanges().forEach(status ->"}, {"line": 786, "text": "                    activeState.setVersion(Math.max(activeState.getVersion(), status.expectedVersion() + 1L)));"}, {"line": 787, "text": ""}, {"line": 788, "text": "            nodeStateContainerManager.publish(activeState, lsn);"}, {"line": 789, "text": "        });"}, {"line": 790, "text": ""}, {"line": 791, "text": "        // 标记该实例在内存容器中的整体状态为 RUNNING"}, {"line": 792, "text": "        nodeStateContainerManager.publishStatus(instanceId, \"RUNNING\");"}, {"line": 793, "text": "    }"}, {"line": 794, "text": ""}, {"line": 795, "text": "    /**"}, {"line": 796, "text": "     * 6.2 预注册当前所有活跃 Token 往后 8 跳内可达节点的空白占位状态。"}, {"line": 797, "text": "     * 作用：当后续用户点击“同意”或“跳审”推进到下一个节点时，直接命中内存占位，省去一次查库水合。"}, {"line": 798, "text": "     */"}, {"line": 799, "text": "    private void preRegisterReachableStates(long instanceId, List<ExecutionToken> activeTokens,"}, {"line": 800, "text": "                                            CompiledDefinition compiled) {"}, {"line": 801, "text": "        if (nodeStateContainerManager == null || activeTokens.isEmpty()) {"}, {"line": 802, "text": "            return;"}, {"line": 803, "text": "        }"}, {"line": 804, "text": "        for (ExecutionToken token : activeTokens) {"}, {"line": 805, "text": "            nodeStateContainerManager.preRegisterReachable("}, {"line": 806, "text": "                    instanceId, token.tokenId(), token.currentNodeKey(), compiled, 8);"}, {"line": 807, "text": "        }"}, {"line": 808, "text": "    }"}, {"line": 809, "text": ""}, {"line": 810, "text": "    /**"}, {"line": 811, "text": "     * 6.3 为本次生成的每个待办任务建立路由索引：{@code taskId -> RouteInfo(instanceId, nodeId, ownerTokenId)}。"}, {"line": 812, "text": "     * <p>"}, {"line": 813, "text": "     * 【为什么 ownerTokenId 必须精确指向分支 Token，不能一律填 rootTokenId？】"}, {"line": 814, "text": "     * 当流程经过并行网关 fork 后，根 Token (rootToken) 会作为父光标停留在网关上，真正走到审批节点的是子分支 Token。"}, {"line": 815, "text": "     * 当用户针对某个 taskId 发起审批请求时，引擎靠 RouteInfo 里的 ownerTokenId 找到对应的光标去推进；"}, {"line": 816, "text": "     * 如果误填了 rootTokenId，审批命令就会被错误分发到网关父 Token 上空转，导致审批无效！"}, {"line": 817, "text": "     */"}, {"line": 818, "text": "    private void publishTaskRouteIndex(long instanceId, long rootTokenId,"}, {"line": 819, "text": "                                       ChangeSet changeSet, Map<Long, ExecutionToken> tokenByNodeId) {"}, {"line": 820, "text": "        if (routeIndex == null || changeSet == null || changeSet.getNewTasks().isEmpty()) {"}, {"line": 821, "text": "            return;"}, {"line": 822, "text": "        }"}, {"line": 823, "text": "        for (NewTask task : changeSet.getNewTasks()) {"}, {"line": 824, "text": "            // 根据任务的 nodeId 反查它所属的分支 Token；仅在无分支匹配时才退回 rootTokenId"}, {"line": 825, "text": "            ExecutionToken ownerToken = tokenByNodeId.get(task.nodeId());"}, {"line": 826, "text": "            long ownerTokenId = (ownerToken != null) ? ownerToken.tokenId() : rootTokenId;"}, {"line": 827, "text": ""}, {"line": 828, "text": "            // 写入任务路由表（本地缓存 + Redis）与实例活跃节点集合"}, {"line": 829, "text": "            routeIndex.putTaskRoute(task.id(), new RouteInfo(instanceId, task.nodeId(), ownerTokenId));"}, {"line": 830, "text": "            routeIndex.putActiveNode(instanceId, task.nodeId());"}, {"line": 831, "text": ""}, {"line": 832, "text": "            // 同步登记到对应审批人的内存待办 Feed 流，让 GET /tasks/pending-feed 立即能查到"}, {"line": 833, "text": "            if (pendingTaskFeed != null) {"}, {"line": 834, "text": "                pendingTaskFeed.register(task.id(), instanceId, task.assigneeId());"}, {"line": 835, "text": "            }"}, {"line": 836, "text": "        }"}, {"line": 837, "text": "    }"}, {"line": 838, "text": ""}, {"line": 839, "text": "    /**"}, {"line": 840, "text": "     * 6.4 将本次产生的 Token 快照（当前 Token、父 Token、并行分支子 Token）同步到 L1 内存缓存。"}, {"line": 841, "text": "     * 若当前环境未开启异步持久化管线（或未配 L1 缓存），则同步调用 {@code executionTokenRepository.save} 写库兜底。"}, {"line": 842, "text": "     */"}, {"line": 843, "text": "    private void syncExecutionTokenCache(long instanceId, long lsn, KernelResult kernelResult,"}, {"line": 844, "text": "                                         ChangeSet changeSet, ExecutionToken currentToken,"}, {"line": 845, "text": "                                         boolean controlPlaneDeferred) {"}, {"line": 846, "text": "        boolean hasUnifiedCommitter = (durableCommitter != null && changeSet != null);"}, {"line": 847, "text": "        // 只要由统一提交器托管，或已走异步控制面且配有 L1 缓存，Token 表就由 WriteBuffer 异步批量落库，无需在此同步写库"}, {"line": 848, "text": "        boolean tokenPersistenceDeferred = hasUnifiedCommitter"}, {"line": 849, "text": "                || (controlPlaneDeferred && executionTokenCache != null);"}, {"line": 850, "text": ""}, {"line": 851, "text": "        // 1. 刷入 L1 Token 内存缓存，供后续审批命令直接读取"}, {"line": 852, "text": "        if (executionTokenCache != null) {"}, {"line": 853, "text": "            executionTokenCache.put(currentToken);"}, {"line": 854, "text": "            executionTokenCache.put(instanceId, currentToken);"}, {"line": 855, "text": "            if (kernelResult != null) {"}, {"line": 856, "text": "                if (kernelResult.parentToken() != null) {"}, {"line": 857, "text": "                    executionTokenCache.put(kernelResult.parentToken());"}, {"line": 858, "text": "                }"}, {"line": 859, "text": "                kernelResult.forkedTokens().forEach(executionTokenCache::put);"}, {"line": 860, "text": "            }"}, {"line": 861, "text": "        }"}, {"line": 862, "text": ""}, {"line": 863, "text": "        // 2. 降级/单测兜底：没有异步管线接管时，直接同步写入 Token 仓库"}, {"line": 864, "text": "        if (!tokenPersistenceDeferred && executionTokenRepository != null) {"}, {"line": 865, "text": "            executionTokenRepository.save(instanceId, lsn, currentToken);"}, {"line": 866, "text": "            if (kernelResult != null) {"}, {"line": 867, "text": "                if (kernelResult.parentToken() != null) {"}, {"line": 868, "text": "                    executionTokenRepository.save(instanceId, lsn, kernelResult.parentToken());"}, {"line": 869, "text": "                }"}, {"line": 870, "text": "                kernelResult.forkedTokens().forEach("}, {"line": 871, "text": "                        child -> executionTokenRepository.save(instanceId, lsn, child));"}, {"line": 872, "text": "            }"}, {"line": 873, "text": "        }"}, {"line": 874, "text": "    }"}, {"line": 875, "text": ""}, {"line": 876, "text": "    /**"}, {"line": 877, "text": "     * 6.5 在「分离式 WAL + WriteBuffer」模式（模式 B）下，将 ChangeSet 投入 WriteBuffer 异步落库队列。"}, {"line": 878, "text": "     * 注：若配置了 {@code durableCommitter}（模式 A），其 {@code submit()} 内部已自动入队 WriteBuffer，此处不重复投递。"}, {"line": 879, "text": "     */"}, {"line": 880, "text": "    private void offerToWriteBufferIfSplitMode(long instanceId, long lsn, ChangeSet changeSet) {"}, {"line": 881, "text": "        boolean hasUnifiedCommitter = (durableCommitter != null && changeSet != null);"}, {"line": 882, "text": "        if (!hasUnifiedCommitter && writeBuffer != null && changeSet != null) {"}, {"line": 883, "text": "            changeSet.setLsn(lsn);"}, {"line": 884, "text": "            WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);"}, {"line": 885, "text": "            if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {"}, {"line": 886, "text": "                // 队列满时绝不抛错回滚（因为客户端 ACK 所需的 WAL 已经落盘成功），由后台恢复任务按 WAL LSN 补刷入库"}, {"line": 887, "text": "                log.warn(\"流程启动 WriteBuffer 队列已满，ChangeSet 保留在 WAL 等待恢复重放 instanceId={} lsn={}\","}, {"line": 888, "text": "                        instanceId, lsn);"}, {"line": 889, "text": "            }"}, {"line": 890, "text": "        }"}, {"line": 891, "text": "    }"}, {"line": 892, "text": ""}, {"line": 893, "text": "    /**"}, {"line": 894, "text": "     * 收集本次内核调度后所有处于活跃状态的分支 Token（主线 Token + 并行 Fork 出的子 Token）。"}, {"line": 895, "text": "     */"}, {"line": 896, "text": "    private List<ExecutionToken> collectActiveTokens(KernelResult kernelResult) {"}, {"line": 897, "text": "        List<ExecutionToken> activeTokens = new ArrayList<>();"}, {"line": 898, "text": "        if (kernelResult != null) {"}, {"line": 899, "text": "            if (kernelResult.token() != null) {"}, {"line": 900, "text": "                activeTokens.add(kernelResult.token());"}, {"line": 901, "text": "            }"}, {"line": 902, "text": "            activeTokens.addAll(kernelResult.forkedTokens());"}, {"line": 903, "text": "        }"}, {"line": 904, "text": "        return activeTokens;"}, {"line": 905, "text": "    }"}, {"line": 906, "text": ""}, {"line": 907, "text": "    /**"}, {"line": 908, "text": "     * 建立「节点聚合 ID (nodeId) -> 停在该节点上的分支 Token」的 O(1) 速查映射表。"}, {"line": 909, "text": "     * <p>"}, {"line": 910, "text": "     * 【原理说明】"}, {"line": 911, "text": "     * ChangeSet 中的 NewTask 只有数字型的 {@code task.nodeId()}，没有直接保存字符串 {@code nodeDefKey} 和 {@code tokenId}。"}, {"line": 912, "text": "     * 而内核在激活节点时，{@code nodeId} 是通过 {@code nodeIdFor(tokenId, currentNodeKey)} 确定性算出来的。"}, {"line": 913, "text": "     * 因此这里把所有活跃 Token 的 {@code nodeId} 预先算好放入 Map，后续阶段 6.1 和 6.3 就能直接按 {@code task.nodeId()} 查出所属 Token。"}, {"line": 914, "text": "     */"}, {"line": 915, "text": "    private Map<Long, ExecutionToken> mapActiveTokensByNodeId(List<ExecutionToken> activeTokens) {"}, {"line": 916, "text": "        Map<Long, ExecutionToken> tokenByNodeId = new LinkedHashMap<>();"}, {"line": 917, "text": "        for (ExecutionToken token : activeTokens) {"}, {"line": 918, "text": "            if (token.currentNodeKey() != null) {"}, {"line": 919, "text": "                long computedNodeId = nodeIdFor(token.tokenId(), token.currentNodeKey());"}, {"line": 920, "text": "                tokenByNodeId.putIfAbsent(computedNodeId, token);"}, {"line": 921, "text": "            }"}, {"line": 922, "text": "        }"}, {"line": 923, "text": "        return tokenByNodeId;"}, {"line": 924, "text": "    }"}, {"line": 925, "text": ""}, {"line": 926, "text": "    /**"}, {"line": 927, "text": "     * 记录流程启动各阶段的分段耗时指标（WAL 前计算耗时、WAL 刷盘耗时、提交后缓存发布耗时、总耗时）。"}, {"line": 928, "text": "     * 仅在实际经过持久化管线时记录，避免纯内存单元测试污染监控指标。"}, {"line": 929, "text": "     */"}, {"line": 930, "text": "    private void recordStartMetrics(long instanceId, ChangeSet changeSet,"}, {"line": 931, "text": "                                    long requestStartedNanos, long beforeWalNanos, long durableAckNanos) {"}, {"line": 932, "text": "        if (changeSet == null) {"}, {"line": 933, "text": "            return;"}, {"line": 934, "text": "        }"}, {"line": 935, "text": "        long completedNanos = System.nanoTime();"}, {"line": 936, "text": "        if (log.isDebugEnabled()) {"}, {"line": 937, "text": "            log.debug(\"流程启动阶段耗时 instanceId={} preWalMs={} durableAckMs={} postWalMs={} totalMs={} \""}, {"line": 938, "text": "                            + \"tasks={} events={} variables={} snapshots={}\","}, {"line": 939, "text": "                    instanceId,"}, {"line": 940, "text": "                    (beforeWalNanos - requestStartedNanos) / 1_000_000.0,"}, {"line": 941, "text": "                    (durableAckNanos - beforeWalNanos) / 1_000_000.0,"}, {"line": 942, "text": "                    (completedNanos - durableAckNanos) / 1_000_000.0,"}, {"line": 943, "text": "                    (completedNanos - requestStartedNanos) / 1_000_000.0,"}, {"line": 944, "text": "                    changeSet.getNewTasks().size(), changeSet.getEventChanges().size(),"}, {"line": 945, "text": "                    changeSet.getFormVarChanges().size(), changeSet.getTokenSnapshots().size());"}, {"line": 946, "text": "        }"}, {"line": 947, "text": "        boolean durablePipelineSubmitted = (durableCommitter != null);"}, {"line": 948, "text": "        if (durablePipelineSubmitted || walDispatcher != null) {"}, {"line": 949, "text": "            metrics.requestPreWal(beforeWalNanos - requestStartedNanos);"}, {"line": 950, "text": "            metrics.requestDurableAck(durableAckNanos - beforeWalNanos);"}, {"line": 951, "text": "            metrics.requestPostWal(completedNanos - durableAckNanos);"}, {"line": 952, "text": "            metrics.commandLatency(instanceId,"}, {"line": 953, "text": "                    ShardHash.shardOf(instanceId, Constants.SHARD_COUNT),"}, {"line": 954, "text": "                    completedNanos - requestStartedNanos);"}, {"line": 955, "text": "        }"}, {"line": 956, "text": "    }"}, {"line": 957, "text": ""}, {"line": 958, "text": "    /**"}, {"line": 959, "text": "     * 当流程定义配置为 ASYNC（异步流转模式）时，阶段 2 只跑完了 start 节点并生成了 ActivationIntent（激活意图）；"}, {"line": 960, "text": "     * 此处在 WAL 提交完成后唤醒后台异步驱动器，在后台分片队列中继续推进后续节点（与当前发起请求解耦）。"}, {"line": 961, "text": "     */"}, {"line": 962, "text": "    private void triggerAsyncContinuationIfPresent(long instanceId, ChangeSet changeSet) {"}, {"line": 963, "text": "        if (changeSet != null && !changeSet.getActivationIntents().isEmpty() && commandSubmitter != null) {"}, {"line": 964, "text": "            commandSubmitter.triggerAsyncContinuation(instanceId);"}, {"line": 965, "text": "        }"}, {"line": 966, "text": "    }"}, {"line": 967, "text": ""}, {"line": 968, "text": "    /**"}, {"line": 969, "text": "     * 流程启动计划载体：汇总阶段 2~3 构建出的核心运行态对象，在后续持久化与缓存发布阶段之间清晰传递，"}, {"line": 970, "text": "     * 避免在多个方法之间散落传递七八个零散参数。"}, {"line": 971, "text": "     *"}, {"line": 972, "text": "     * @param rootTokenId          根光标 ID"}, {"line": 973, "text": "     * @param currentToken         内核首轮推进后停留的主光标（无 Kernel 时等于 rootToken）"}, {"line": 974, "text": "     * @param instanceView         返回给调用方的流程实例视图"}, {"line": 975, "text": "     * @param changeSet            包含控制面与业务变更的完整原子信封（无 Kernel 时为 null）"}, {"line": 976, "text": "     * @param pendingSubProcesses  等待在父流程 WAL 确认后拉起的子流程请求列表"}, {"line": 977, "text": "     * @param kernelResult         内核调度的原始结果（含父 Token 与并行派生子 Token）"}, {"line": 978, "text": "     */"}, {"line": 979, "text": "    private record StartupPlan("}, {"line": 980, "text": "            long rootTokenId,"}, {"line": 981, "text": "            ExecutionToken currentToken,"}, {"line": 982, "text": "            WorkflowInstanceView instanceView,"}, {"line": 983, "text": "            ChangeSet changeSet,"}, {"line": 984, "text": "            List<StartSubProcessRequest> pendingSubProcesses,"}, {"line": 985, "text": "            KernelResult kernelResult"}, {"line": 986, "text": "    ) {"}, {"line": 987, "text": "    }"}]}];
+    const STEPS = [{"id": 1, "phase": "入口", "shortTitle": "入口鉴权与分片路由", "title": "入口鉴权、ID 生成与分片路由决策", "methods": ["start()", "startSubProcessInstance()", "shouldUseShardWorkerForStart()"], "breadcrumb": [{"label": "Controller", "step": 1}, {"label": "start() / startSubProcessInstance()", "step": 1}, {"label": "startDirect()", "step": 2}], "primaryLines": [[291, 303], [370, 410]], "callSiteLines": [[382, 382], [395, 395], [409, 409]], "tldr": "先做操作人 AUTO_ACTIVATE 权限拦截与 Snowflake instanceId 生成，再判断本次启动走「分片单写者 Worker」还是「当前 HTTP 线程直连 startDirect」。", "modeStatus": {"A": {"type": "exec", "label": "可直连 Bypass (单节点)", "detail": "单节点且开启 bypassWorkerForAsyncStart 时直接在 HTTP 线程调用 startDirect；多节点强制进分片 Worker。"}, "B": {"type": "exec", "label": "走分片 Worker 排队", "detail": "未启用统一 durableCommitter 绕过，走 serialShardExecutor.submit() 后在 Worker 线程内调用 startDirect。"}, "C": {"type": "exec", "label": "直接执行 startDirect", "detail": "轻量单测中 serialShardExecutor 通常为 null，shouldUseShardWorkerForStart() 返回 false，直接调用 startDirect。"}}, "bullets": [{"lines": [371, 374], "text": "调用 permissionPolicy.canExecute(startedBy, AUTO_ACTIVATE) 检查发起权限；子流程内部路径使用系统身份 0L 鉴权，并生成全局唯一 instanceId。"}, {"lines": [291, 303], "text": "shouldUseShardWorkerForStart() 是单/多节点分支点：多节点部署 (nodeCount > 1) 必须返回 true，确保启动 WAL 写到 instanceId 真正归属的节点。"}, {"lines": [375, 395], "text": "若走分片 Worker，通过 serialShardExecutor.submit() 排队并 orTimeout(...).join() 阻塞等待；否则直接在当前线程直连 startDirect(request, instanceId, null)。"}, {"lines": [403, 410], "text": "startSubProcessInstance() 专为子流程设计：不在目标子分片上排队，直接在当前线程完成启动闭环，彻底避免「父 Worker 等待同分片子 Worker」的死锁。"}], "diagramKey": "entry_routing", "why": "新建实例刚生成全新 instanceId，不存在「同一个实例有两个并发命令」的历史竞争，因此单节点可以安全 bypass 省一次线程池切换（benchmark 实测约 3.5x 吞吐提升）。但多节点绝对不行——必须把启动 WAL 写进归属节点磁盘，否则该节点无法接管恢复。", "pitfall": "若把多节点下的 bypass 放开，实例的启动 WAL 会散落在随机节点的本地磁盘上，一旦重启或宕机，归属节点重放时根本找不到这条启动日志！", "quiz": {"q": "为什么 startSubProcessInstance() 注释中强调「不占用子流程分片 Worker，避免父 Worker 等待同分片死锁」？", "a": "如果父实例和预生成的子实例恰好哈希到同一个分片（1/4096 概率），而父命令正在该分片 Worker 线程上同步等待子流程启动完成，此时把子启动命令也丢进同一个 FIFO 分片队列就会自己等自己，发生永久死锁。"}, "state": {"def": "未加载", "tokens": "尚未创建", "changeset": "尚未创建", "lsn": "0", "mysql": "无写入", "caches": "无变化"}}, {"id": 2, "phase": "阶段1 查图纸", "shortTitle": "解析编译蓝图", "title": "单次查询锁定不可变编译蓝图 (CompiledDefinition)", "methods": ["resolveCompiledDefinition()"], "breadcrumb": [{"label": "start()", "step": 1}, {"label": "startDirect()", "step": 2}, {"label": "resolveCompiledDefinition()", "step": 2}], "primaryLines": [[480, 502]], "callSiteLines": [[427, 436]], "tldr": "用 (processDefId, definitionVersion) 一次查出不可变的 CompiledDefinition 蓝图并校验起点 startNodeKey，把缺失定义准确翻译为 404 (WF-1404)。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "命中 Caffeine 本地缓存或回源 DB 加载编译制品。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "命中 Caffeine 本地缓存或回源 DB 加载编译制品。"}, "C": {"type": "exec", "label": "本模式执行", "detail": "从内存注册表 InMemoryProcessDefinitionRegistry 查找已注册定义。"}}, "bullets": [{"lines": [429, 430], "text": "startDirect() 开篇记录 requestStartedNanos 和统一时间戳 now，保证整个启动链路内的创建时间字段一致且耗时统计精确。"}, {"lines": [481, 494], "text": "通过 processDefinitionRegistry.find(processDefId, version) 一次查齐执行图、路由表和起始节点。找不到时捕获 IllegalArgumentException 并转为 WorkflowInstanceNotFoundException。"}, {"lines": [497, 501], "text": "额外校验 compiled.startNodeKey() 非空非空白，防止损坏的流程定义跳过编译校验后进入运行时。"}], "diagramKey": "resolve_def", "why": "早期的实现把「查起点」「查编译定义」「查节点定义提供器」拆成 3 次调用，不仅多查 3 次缓存，更危险的是如果在两次查询之间刚好发了新版本，可能读串。现在入口一次锁定，后续 5 个阶段全部复用这个局部变量。", "pitfall": "若不把缺失定义转为 WorkflowInstanceNotFoundException，全局异常处理器会把调用方传错 ID 报成 HTTP 500 内部错误，污染告警平台并误导调用方不断重试。", "quiz": {"q": "为什么流程发起请求只需要传 processDefId 和 version，不用传从哪个节点开始？", "a": "起始节点已经在发布编译期确定并固化在不可变的 CompiledDefinition.startNodeKey() 中，由引擎自动解析，避免调用方传错起点破坏图拓扑。"}, "state": {"def": "已锁定 (processDefId, version, startNodeKey)", "tokens": "尚未创建", "changeset": "尚未创建", "lsn": "0", "mysql": "无写入", "caches": "Definition L1 命中"}}, {"id": 3, "phase": "阶段2 推光标", "shortTitle": "创建根Token并调度", "title": "创建 ROOT Token 并启动 Kernel 首轮自动调度", "methods": ["runInitialKernelSchedule()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "ExecutionToken.root()", "step": 3}, {"label": "runInitialKernelSchedule()", "step": 3}], "primaryLines": [[513, 533]], "callSiteLines": [[438, 442]], "tldr": "在内存中生成绑定了定义版本的 ROOT 光标，连同启动变量与初始空白节点状态装入 NodeExecutionCommand，交由 kernel.schedule() 自动推进。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行 (纯内存)", "detail": "kernel.schedule() 在内存中推进 Token，不碰任何 DB 或磁盘。"}, "B": {"type": "exec", "label": "本模式执行 (纯内存)", "detail": "kernel.schedule() 在内存中推进 Token，不碰任何 DB 或磁盘。"}, "C": {"type": "exec", "label": "本模式执行 / 可选", "detail": "注入了 kernel 则执行自动流转；纯仓储单测未注入 kernel 时返回 null，停在起点。"}}, "bullets": [{"lines": [439, 441], "text": "生成 rootTokenId，创建 ExecutionToken.root(...)：scopeType=ROOT、初始停在 startNodeKey、并把 processDefId + version 焊死在光标上。"}, {"lines": [516, 518], "text": "若 kernel == null（仅测仓储的极简测试），直接返回 null，不强依赖内核。"}, {"lines": [522, 528], "text": "构造只读 NodeDefinitionProvider 与起始节点空白状态 NodeState.freshInit(instanceId, rootTokenId, startNodeKey, 1)，装入 NodeExecutionCommand。"}, {"lines": [533, 533], "text": "按 compiled.transitionMode() 调度：SYNC 模式一路穿透自动节点直到首个审批/等待节点停下；ASYNC 模式只执行 start 节点决策并产生 ActivationIntent。"}], "diagramKey": "kernel_sync_async", "why": "为什么 NodeExecutionCommand 要自带 NodeDefinitionProvider 和 CompiledDefinition？因为节点执行器和 Kernel 严禁访问数据库，所有图结构和节点策略都必须随命令一次性送入内存，保证内核纯函数化。", "pitfall": "若 ROOT Token 没绑定 definitionVersion，后续审批跨越版本发布周期时就会读到新版流程定义的路由表，导致分支错乱甚至找不到目标节点。", "quiz": {"q": "transitionMode 为 SYNC 和 ASYNC 时，阶段 2 跑完停下的位置有什么本质区别？", "a": "SYNC 会在本次启动线程内沿 MOVE 信号连续穿透网关并激活首个审批节点、生成 NewTask；ASYNC 只跑完 start 节点决策，把下游激活写成 ActivationIntent，留待阶段 6 结束后交给后台分片线程续跑。"}, "state": {"def": "已锁定 (CompiledDefinition)", "tokens": "RootToken 创建 -> Kernel 推进中", "changeset": "Kernel 产出任务/节点状态/激活意图", "lsn": "0 (纯内存计算)", "mysql": "无写入", "caches": "无变化"}}, {"id": 4, "phase": "阶段2 推光标", "shortTitle": "收集Token树快照", "title": "将调度产出的全量 Token 树快照收进 ChangeSet", "methods": ["runInitialKernelSchedule()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "runInitialKernelSchedule()", "step": 3}, {"label": "收集 Token 快照", "step": 4}], "primaryLines": [[535, 548]], "callSiteLines": [[442, 442]], "tldr": "把 Kernel 推进后停下的主 Token、可能产生分叉的父 Token、以及并行/包容网关派生的全部子分支 Token 快照统一装进 startupChangeSet。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "快照随 ChangeSet 写入 WAL，保证崩溃恢复重建完整 Token 树。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "快照随 ChangeSet 写入 WAL，保证崩溃恢复重建完整 Token 树。"}, "C": {"type": "exec", "label": "kernel 非空时执行", "detail": "若测试注入了 kernel 则收集快照，否则跳过。"}}, "bullets": [{"lines": [537, 538], "text": "从 kernelResult 提取本次推进产生的 ChangeSet，并正式绑定 instanceId。"}, {"lines": [539, 543], "text": "分三类收入 TokenSnapshot：1) 当前主线 token；2) parentToken（发生网关 Fork 或子作用域时父光标已变更为 WAITING/父态）；3) forkedTokens 全部并行子分支。"}, {"lines": [545, 547], "text": "记录 debug 日志，观测 startNodeKey 到 currentToken.currentNodeKey() 的首跳流转结果。"}], "diagramKey": "token_snapshots", "why": "在并行网关场景（如 start → 并行网关 → 法务 + 财务）下，一次启动会瞬间产生 1 个父 Token + 2 个子 Token。如果只保存当前主 Token，一旦进程宕机，恢复器就丢失了另一条并行分支与父子关联，汇聚网关永远等不齐。", "pitfall": "遗漏 parentToken 或 forkedTokens 快照会导致崩溃恢复后 Token 树断裂：子分支丢失导致 Join 永久卡死，或父 Token 状态未更新导致实例提前错误结束。", "quiz": {"q": "为什么 parentToken 只有在某些场景下才不为 null，仍必须专门判空收集？", "a": "单线串行流转时只有 rootToken 自己在移动（parentToken 为 null）；一旦首轮自动流转经过了 Fork 网关或内联子流程，原光标变成等待/父节点，会产生新子光标，必须同时持久化父子两代快照。"}, "state": {"def": "已锁定 (CompiledDefinition)", "tokens": "主Token + 父Token + Fork子Token 已快照", "changeset": "含业务变更 + 完整 TokenSnapshots", "lsn": "0 (内存中)", "mysql": "无写入", "caches": "无变化"}}, {"id": 5, "phase": "阶段3 装信封", "shortTitle": "装配控制面三件套", "title": "构造返回视图，向同一 ChangeSet 补齐控制面三件套与启动事件", "methods": ["buildStartupPlan()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "buildStartupPlan()", "step": 5}], "primaryLines": [[558, 597]], "callSiteLines": [[444, 446]], "tldr": "构建对外返回的 WorkflowInstanceView，并将实例主表新增、当前活动节点、START 流转日志、PROCESS_STARTED 领域事件全部封进同一个 ChangeSet。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "控制面三件套与业务任务同封打包，后续一次 WAL + 一次批量落库原子生效。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "控制面三件套与业务任务同封打包，确保 WAL 重放时可完整补建实例表。"}, "C": {"type": "exec", "label": "部分降级", "detail": "构造 WorkflowInstanceView；若无 kernel 则 startupChangeSet 为 null，控制面留给阶段 5 直写。"}}, "bullets": [{"lines": [562, 576], "text": "确定 currentToken 与 startupChangeSet，提取父子流程元数据（普通实例 depth=0），构造不可变的响应 DTO WorkflowInstanceView。"}, {"lines": [579, 584], "text": "补入 InstanceStartChange：对应 process_instance 控制面主表，包含定义版本、发起人、变量与父链路绑定。"}, {"lines": [585, 591], "text": "补入 CurrentNodeChange (ACTIVE) 与 TransitionLogChange (from=null, to=startNodeKey, type=START)，完整记录起点轨迹。"}, {"lines": [592, 596], "text": "补入 EventChange(\"PROCESS_STARTED\")，落入 event_outbox 表实现事务性发件箱，绝不在提交前同步通知外部系统。"}], "diagramKey": "changeset_envelope", "why": "启动一个流程在数据库层面涉及 process_instance、current_nodes、node_transition_log、task_instance、execution_runtime、event_outbox 六七张表。把它们塞进同一个 ChangeSet 原子信封，是消除分布式局部脏状态的唯一手段。", "pitfall": "若把 InstanceStartChange 和 NewTask 拆成两次持久化，一旦第一次成功第二次失败，系统就会出现「待办任务存在但查实例报 404」或「实例存在但没有起点日志」的永久孤儿脏数据。", "quiz": {"q": "为什么 PROCESS_STARTED 事件要装进 ChangeSet 而不是在这里直接发 MQ / 调 webhook？", "a": "此时 WAL 还未落盘！如果先发 MQ 而随后 WAL 失败，外部系统就会收到一个实际从未创建成功的虚假流程通知；装进 ChangeSet 后随业务表同批写入 event_outbox，由 EventDispatcher 保证持久化后才投递。"}, "state": {"def": "已锁定 (CompiledDefinition)", "tokens": "主Token + 衍生Token 快照已封装", "changeset": "业务变更 + 控制面三件套 + PROCESS_STARTED", "lsn": "0 (信封即将封口)", "mysql": "无写入", "caches": "无变化"}}, {"id": 6, "phase": "阶段3 装信封", "shortTitle": "子流程双向边界处理", "title": "处理子流程两大特殊边界并封装不可变 StartupPlan", "methods": ["buildStartupPlan()", "StartupPlan"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "buildStartupPlan()", "step": 5}, {"label": "子流程边界 & StartupPlan", "step": 6}], "primaryLines": [[598, 621], [979, 987]], "callSiteLines": [[445, 446]], "tldr": "兜底「极简子流程启动即完成」与「父流程启动直入子流程节点」两种边界，最后把全部启动产物收口进轻量载体 StartupPlan。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "当涉及子流程时触发边界处理；普通流程仅构造并返回 StartupPlan。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "当涉及子流程时触发边界处理；普通流程仅构造并返回 StartupPlan。"}, "C": {"type": "exec", "label": "按需执行", "detail": "依赖 subProcessCoordinator 是否注入，未注入则直接返回空 pendingSubProcesses。"}}, "bullets": [{"lines": [598, 606], "text": "边界 A（我是子流程且启动秒完）：若当前实例本身是子流程 (subProcess != null) 且首轮调度直接到达 END (TokenState.COMPLETED)，立刻在同一信封补发 SUB_PROCESS_COMPLETED 事件。"}, {"lines": [609, 617], "text": "边界 B（我一启动就触发了子流程）：若首轮流转滑入子流程节点 (getSubProcessLaunches() 非空)，调用 prepareLaunches 预生成子实例 ID 并记录父子关系与父 Token 挂起状态，暂不真正拉起。"}, {"lines": [619, 620], "text": "将 rootTokenId、currentToken、instanceView、startupChangeSet、pendingSubProcesses 和 kernelResult 收口进 StartupPlan record。"}, {"lines": [979, 987], "text": "用单一 record StartupPlan 替代多个游离局部变量，在阶段 3 与阶段 4~6 之间清晰传递，消除冗余参数列表。"}], "diagramKey": "subprocess_order", "why": "为什么边界 B 只 prepare 不 launch？因为父流程此刻还没有写 WAL！如果现在就启动子流程，子流程可能毫秒级跑完并异步回调父流程，而父流程此时如果崩溃或 WAL 还没确认，父实例就成了找不到的幽灵。", "pitfall": "忘记处理边界 A（start -> end 极简子流程）会导致父流程发出子流程后永远等不到完成回调而死锁；把边界 B 的 launch 提前到 WAL 之前则会产生竞态孤儿窗口。", "quiz": {"q": "prepareLaunches() 在阶段 3 干了哪些事，把哪件事留给了阶段 4 之后？", "a": "阶段 3 只在父 ChangeSet 里登记父子关系 (CREATED) 并把父 Token 置为 WAITING 挂起；真正调用 startSubProcessInstance() 启动子流程必须等到阶段 4 父流程 WAL 落盘之后。"}, "state": {"def": "已锁定 (CompiledDefinition)", "tokens": "已确定 (含子流程挂起态/完成态)", "changeset": "已封口 (含子流程关系/完成事件)", "lsn": "0 (等待刷盘)", "mysql": "无写入", "caches": "无变化"}}, {"id": 7, "phase": "阶段4 记账本", "shortTitle": "WAL先行持久化ACK", "title": "WAL / 组提交先行持久化（唯一 ACK 确认边界）", "methods": ["commitToDurableLog()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "commitToDurableLog()", "step": 7}], "primaryLines": [[631, 662]], "callSiteLines": [[448, 451]], "tldr": "将密封好的 ChangeSet 提交给持久化管线并同步等待 fsync 确认（.join()），拿到递增 LSN 账单号；任何失败都立刻抛异常拒绝返回 200。", "modeStatus": {"A": {"type": "exec", "label": "走模式 A · durableCommitter", "detail": "命中 L636-647：调用 durableCommitter.submit(changeSet).join()（AsyncPipeline 或 MySqlGroupCommitter），一次提交兼顾 WAL 确认与后续入队 WriteBuffer。"}, "B": {"type": "exec", "label": "走模式 B · walDispatcher", "detail": "命中 L650-659：durableCommitter 为 null，调用 walDispatcher.submit(changeSet).join() 写入本地 WAL 并 fsync，拿到 LSN。"}, "C": {"type": "skip", "label": "走模式 C · 跳过并返回 0", "detail": "durableCommitter 与 walDispatcher 均为 null（或 changeSet 为 null），直接返回 LSN=0，由阶段 5 同步写库。"}}, "bullets": [{"lines": [449, 451], "text": "在调用 commitToDurableLog 前后记录 beforeWalNanos 与 durableAckNanos，精确切分出「WAL 刷盘」在全链路延迟中的占比。"}, {"lines": [636, 648], "text": "模式 A（生产默认）：durableCommitter 统一封装了 AsyncPipelineCommitter（WAL fsync + 自动推入 WriteBuffer）或 MySqlGroupCommitter（强一致批量事务提交）。"}, {"lines": [650, 659], "text": "模式 B（分离配置）：未配统一提交器时退回 walDispatcher.submit().join() 写本地 WAL，后续在阶段 6.5 再手工投入 WriteBuffer。"}, {"lines": [643, 647], "text": "Fail-Closed 铁律：一旦持久化抛异常，绝对禁止吞掉异常或返回成功，必须抛出 IllegalStateException 让客户端得知请求未生效并可携带原参数重试。"}], "diagramKey": "three_modes", "why": "这是整个引擎高吞吐与不丢数据的核心折中点：一次请求只需要同步等待一次顺序 WAL fsync（或组提交攒批），就能向客户端做出“收到 200 绝不丢数”的承诺，把 7 张业务表的随机写推迟到后台异步攒批完成。", "pitfall": "若把 .join() 改成纯异步不等待结果就返回 200，一旦磁盘满或 fsync 失败，客户端以为发起成功了，实际重启后数据永久丢失。", "quiz": {"q": "为什么拿到 LSN 就敢给前端返回 HTTP 200，而不用等 MySQL 业务表写入完成？", "a": "因为 ChangeSet 已经包含所有业务和控制面变更并完成了 WAL 磁盘 fsync（已持久化）。即使下一毫秒 JVM 宕机，重启时 RecoveryOrchestrator 会比对 shard_flush_offset 自动重放这条 LSN 补写 MySQL。"}, "state": {"def": "已锁定", "tokens": "已写入 WAL 快照", "changeset": "已刻盘 (Mode A/B) / 待降级写 (Mode C)", "lsn": "Mode A/B: > 0 (FSYNC ACK!) · Mode C: 0", "mysql": "Mode A(MySQL模式): 已提交 · 否则待刷盘", "caches": "即将发布"}}, {"id": 8, "phase": "阶段4 记账本", "shortTitle": "安全拉起子流程", "title": "父状态 WAL 落盘后安全拉起待创建子流程", "methods": ["launchPendingSubProcesses()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "commitToDurableLog()", "step": 7}, {"label": "launchPendingSubProcesses()", "step": 8}], "primaryLines": [[668, 672]], "callSiteLines": [[452, 453]], "tldr": "确认父流程的挂起状态和父子关系已在 WAL 持久化之后，再调用 subProcessCoordinator.launchChildren() 真正启动子流程实例。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行 (有待起子流程时)", "detail": "父流程 WAL 已确认，安全调用 launchChildren 拉起子实例。"}, "B": {"type": "exec", "label": "本模式执行 (有待起子流程时)", "detail": "父流程 WAL 已确认，安全调用 launchChildren 拉起子实例。"}, "C": {"type": "skip", "label": "按需执行", "detail": "未配置 subProcessCoordinator 或无子流程触发时直接跳过。"}}, "bullets": [{"lines": [452, 453], "text": "紧接在 commitToDurableLog() 返回之后调用，绝不越过阶段 4 提前执行。"}, {"lines": [668, 672], "text": "仅当 subProcessCoordinator 非空且 pendingSubProcesses 非空时批量拉起子流程，每条子实例内部再走 startSubProcessInstance() 闭环。"}], "diagramKey": "subprocess_order", "why": "先后顺序是并发安全的生命线：1) 阶段 3 登记关系 + 父挂起 -> 2) 阶段 4 父 WAL 落盘 -> 3) 阶段 4 后拉起子流程。这样即使子流程刚启动就瞬间崩了或秒完，父流程和关联行都已经在账本里有据可查，启动恢复也能精确扫出并兜底补起。", "pitfall": "若把 launchPendingSubProcesses 提前到 commitToDurableLog 之前，一旦父流程 WAL 写入失败，子流程却已经启动并独立运行了，系统里就凭空多出一个没有父流程认领的“孤儿子流程”。", "quiz": {"q": "如果在 commitToDurableLog 成功之后、launchPendingSubProcesses 执行到一半时服务器断电了，子流程会丢吗？", "a": "不会！因为父子关系 (CREATED) 已经在阶段 3 写进了父流程的 ChangeSet 并在阶段 4 落盘 WAL，系统重启恢复后协调器的对账扫描 (reconcileOrphans) 会发现父记录已存在但子实例缺失，自动补拉起。"}, "state": {"def": "已锁定", "tokens": "父 Token WAITING (已持久化)", "changeset": "WAL 已确认", "lsn": "已确认 LSN", "mysql": "待 WriteBuffer 异步落库", "caches": "即将发布"}}, {"id": 9, "phase": "阶段5 防双写", "shortTitle": "异步接管判定与直写兜底", "title": "判断是否由异步管线接管控制面，防止同步异步双写冲突", "methods": ["isControlPlaneHandledAsync()", "persistFallbackIfNoAsyncPipeline()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "isControlPlaneHandledAsync()", "step": 9}, {"label": "persistFallbackIfNoAsyncPipeline()", "step": 9}], "primaryLines": [[678, 702]], "callSiteLines": [[455, 459]], "tldr": "生产环境（模式 A/B）下控制面三张表已通过 ChangeSet 交由 WriteBuffer 异步落库，这里直接跳过；仅在没有异步管线的轻量单测（模式 C）下同步直写 Repository。", "modeStatus": {"A": {"type": "skip", "label": "本模式跳过直写 (防双写)", "detail": "durableCommitter != null -> controlPlaneDeferred=true，跳过 persistFallback，避免与异步落库冲突。"}, "B": {"type": "skip", "label": "本模式跳过直写 (防双写)", "detail": "walDispatcher != null && writeBuffer != null -> controlPlaneDeferred=true，跳过 persistFallback。"}, "C": {"type": "exec", "label": "走模式 C · 同步直写 DB", "detail": "controlPlaneDeferred=false，执行 persistFallbackIfNoAsyncPipeline()，直接调用 repository 写入三张控制面表。"}}, "bullets": [{"lines": [678, 685], "text": "isControlPlaneHandledAsync() 精确判定异步接管条件：changeSet 非空的前提下，只要存在 durableCommitter（模式 A）或同时存在 walDispatcher + writeBuffer（模式 B），即返回 true。"}, {"lines": [456, 459], "text": "只有 !controlPlaneDeferred 时才进入降级兜底，确保同一份控制面数据在任何装配模式下都「有且只有一条落库路径」。"}, {"lines": [691, 702], "text": "persistFallbackIfNoAsyncPipeline() 同步调用 repository.saveInstance()、saveCurrentNode()、appendRecord()，保证无 WAL 单元测试也能立即查到实例。"}], "diagramKey": "three_modes", "why": "新看代码的工程师最容易困惑“为啥既有 ChangeSet 又有 repository.saveInstance”。答案就是代码把「生产高吞吐异步管线」和「轻量级 POJO 单元测试」解耦了——两者互斥执行，绝不重复。", "pitfall": "如果漏掉 isControlPlaneHandledAsync 判断直接调 repository.saveInstance()，生产环境请求线程会同步写 MySQL 拖垮连接池，并且随后 WriteBuffer 异步批量写同一条主键会立刻触发主键冲突或乐观锁覆盖！", "quiz": {"q": "如果一个集成测试只注入了 walDispatcher，但故意把 writeBuffer 设为 null，阶段 5 会执行直写吗？", "a": "会执行！因为只有 WAL 没有 WriteBuffer 时 ChangeSet 无人异步刷盘，所以 handledBySplitWalAndBuffer 为 false，系统自动切到阶段 5 直写控制面表作为兜底。"}, "state": {"def": "已锁定", "tokens": "已确认", "changeset": "Mode A/B: 异步刷库 · Mode C: 已忽略/无", "lsn": "Mode A/B: >0 · Mode C: 0", "mysql": "Mode A/B: 异步排队 · Mode C: 已同步直写3表", "caches": "即将发布"}}, {"id": 10, "phase": "阶段6 刷缓存", "shortTitle": "构建nodeId→Token速查表", "title": "收集活跃分支 Token 并预建 O(1) nodeId → Token 映射表", "methods": ["publishToRuntimeCaches()", "collectActiveTokens()", "mapActiveTokensByNodeId()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "mapActiveTokensByNodeId()", "step": 10}], "primaryLines": [[718, 727], [896, 924]], "callSiteLines": [[461, 462]], "tldr": "WAL 确认后进入阶段 6 内存发布总控：先一次收集所有活跃分支 Token，预先算出每个分支的 nodeId 构建 O(1) 速查 Map，彻底替代原先多处重复的 Stream 过滤。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "构建 activeTokens 与 tokenByNodeId，供给 6.1~6.3 零开销复用。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "构建 activeTokens 与 tokenByNodeId，供给 6.1~6.3 零开销复用。"}, "C": {"type": "exec", "label": "kernel 非空时构建", "detail": "若 kernelResult 为 null 则返回空列表和空 Map，后续子步骤平滑跳过。"}}, "bullets": [{"lines": [896, 905], "text": "collectActiveTokens(kernelResult) 将主线 token 与所有并行 forkedTokens 合并为一个活跃分支集合。"}, {"lines": [915, 924], "text": "mapActiveTokensByNodeId() 遍历活跃 Token，复用与内核完全一致的确定性算法 nodeIdFor(tokenId, currentNodeKey) 计算聚合 ID，写入 LinkedHashMap。"}, {"lines": [725, 726], "text": "在 publishToRuntimeCaches() 开头统一计算一次，传给后续 publishActiveNodeStates 和 publishTaskRouteIndex，消除重复遍历与复杂嵌套 Lambda。"}], "diagramKey": "node_token_map", "why": "ChangeSet 里的 NewTask 对象只有数字型的 nodeId，没有存字符型 nodeDefKey，也没有存 tokenId。当启动链路包含并行网关 Fork 时，必须通过 nodeId 反推「这个任务属于哪条并行分支的光标」。提前建好 Map 后，下面两步查表一眼就懂。", "pitfall": "若这里不用 nodeIdFor(tokenId, currentNodeKey) 与内核保持同源算法，或者直接丢弃 forkedTokens，后续并行节点的状态和任务路由就会全部匹配错误。", "quiz": {"q": "mapActiveTokensByNodeId 中为什么使用 putIfAbsent 而不是直接 put？", "a": "正常情况下每个分支 Token 的 (tokenId, currentNodeKey) 哈希出的 nodeId 唯一；使用 putIfAbsent 是防御性编码，保证同一 nodeId 优先保留主线或先加入的分支 Token。"}, "state": {"def": "已锁定", "tokens": "activeTokens 集合已提取", "changeset": "已持久化", "lsn": "已确认", "mysql": "异步刷盘中 / 或已直写", "caches": "tokenByNodeId 速查表就绪"}}, {"id": 11, "phase": "阶段6 刷缓存", "shortTitle": "发布活跃NodeState", "title": "按 nodeId 分组发布活跃节点状态 (NodeState) 到内存容器", "methods": ["publishActiveNodeStates()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "publishActiveNodeStates()", "step": 11}], "primaryLines": [[758, 793]], "callSiteLines": [[462, 462], [728, 729]], "tldr": "将本次激活的所有 NewTask 严格按 task.nodeId 分组，为每个活跃审批节点创建独立 NodeState 并注册任务位图、同步版本号，发布进 NodeStateContainerManager。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "发布 NodeState 到本机内存 Holder，后续审批命令免 DB 水合直接改内存。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "发布 NodeState 到本机内存 Holder，后续审批命令免 DB 水合直接改内存。"}, "C": {"type": "exec", "label": "按需执行", "detail": "配置了 nodeStateContainerManager 且存在新任务时发布。"}}, "bullets": [{"lines": [761, 763], "text": "防御性早退：若容器管理器未注入或本次启动未生成新任务（例如 start -> end 秒完），直接返回。"}, {"lines": [766, 769], "text": "核心分组：将 changeSet.getNewTasks() 按 task.nodeId() 拆进 Map<nodeId, List<NewTask>>，确保不同并行分支的任务严格隔离。"}, {"lines": [775, 782], "text": "通过 tokenByNodeId.get(nodeId) O(1) 取出该节点真实对应的 nodeDefKey（兜底取 currentToken），创建 NodeState.freshInit 并注册所有 taskId 到状态位图。"}, {"lines": [785, 792], "text": "将乐观锁版本号同步到 status.expectedVersion() + 1L，发布 NodeState 与 LSN，并标记实例内存状态为 RUNNING。"}], "diagramKey": "node_token_map", "why": "假设并行网关同时激活「法务会签(2人)」和「财务审批(1人)」两个节点。如果把 3 个任务塞进同一个 NodeState，法务的会签计数就会变成 3，财务点同意也算进法务，导致两边永远凑不齐终态！按 nodeId 分组发布是并行审批正确性的铁律。", "pitfall": "若不同步 expectedVersion + 1L，内存里的 NodeState 版本号停留在 0，与 MySQL 写入的新版本号错位，后续审批或写库就会误触发乐观锁冲突。", "quiz": {"q": "为什么说发布 NodeState 后，审批人点击同意时不用去查 MySQL 的 task_instance 表？", "a": "NodeState 内部用 3-bit 位图压缩保存了该节点下所有任务的当前状态与序号；在单写者分片架构下，KernelCommandSubmitter 直接命中 NodeStateContainerManager 内存中的 NodeState 就能完成策略推演。"}, "state": {"def": "已锁定", "tokens": "activeTokens 已收集", "changeset": "已持久化", "lsn": "已确认", "mysql": "异步刷盘中", "caches": "✅ NodeStateHolder 已发布 (RUNNING)"}}, {"id": 12, "phase": "阶段6 刷缓存", "shortTitle": "预注册8跳可达节点", "title": "预注册往后 8 跳可达节点的空白占位状态", "methods": ["preRegisterReachableStates()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "preRegisterReachableStates()", "step": 12}], "primaryLines": [[799, 808]], "callSiteLines": [[462, 462], [731, 732]], "tldr": "顺着当前每个活跃分支 Token 所在的位置，沿编译图提前向后探查最多 8 跳，把未来可能激活的下游节点预先注册成空白占位状态。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "提前预热后继节点占位，下次 approve 自动推到下一节点时 0 DB SELECT。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "提前预热后继节点占位，下次 approve 自动推到下一节点时 0 DB SELECT。"}, "C": {"type": "exec", "label": "按需执行", "detail": "若注入了 nodeStateContainerManager 则执行预注册。"}}, "bullets": [{"lines": [801, 803], "text": "判空保护：未配置容器管理器或无活跃 Token 时跳过。"}, {"lines": [804, 807], "text": "对每条活跃分支 Token 调用 nodeStateContainerManager.preRegisterReachable(..., compiled, 8)，从当前节点起预热 8 层后继图节点。"}], "diagramKey": "preregister_8hops", "why": "当下一个审批人审批通过并流转到下一节点 B 时，引擎通常需要判断节点 B 之前有没有激活过，往往要去数据库 SELECT 一把 node_aggregate 看是否存在记录。提前在启动期就往内存里登记「节点 B 尚未激活的占位」，下次直接命中缓存，彻底省掉这次多余的 SELECT！", "pitfall": "若删掉预注册，功能不会错，但每次审批推进到新节点时都会被迫回源查询 MySQL node_aggregate，在高并发压测下会平白多出大量 DB 读请求拖高 P99。", "quiz": {"q": "预注册深度为什么限制为 8 跳，而不是把整张图几百个节点全注册进去？", "a": "限制为 8 跳可以在覆盖绝大多数审批路径的同时控制单实例的内存占用，并且防止遇到含循环环路的超大流程定义时无限遍历。"}, "state": {"def": "已锁定", "tokens": "activeTokens 已遍历", "changeset": "已持久化", "lsn": "已确认", "mysql": "异步刷盘中", "caches": "✅ Holder 已发布 + 下游8跳预热"}}, {"id": 13, "phase": "阶段6 刷缓存", "shortTitle": "发布路由与待办Feed", "title": "建立任务路由索引 (RouteIndex) 与审批人待办 Feed", "methods": ["publishTaskRouteIndex()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "publishTaskRouteIndex()", "step": 13}], "primaryLines": [[818, 837]], "callSiteLines": [[462, 462], [734, 735]], "tldr": "为每个新生成的 taskId 写入 (instanceId, nodeId, ownerTokenId) 路由记录与活跃节点标记，并同步登记到对应处理人的待办 Feed。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "本地路由 LRU 同步写入 + Redis 异步刷新，审批命令凭 taskId 毫秒级直达分片。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "本地路由 LRU 同步写入 + Redis 异步刷新。"}, "C": {"type": "exec", "label": "按需执行", "detail": "若测试注入了 routeIndex / pendingTaskFeed 则注册。"}}, "bullets": [{"lines": [820, 822], "text": "判空早退：无路由索引或无新增任务时直接返回。"}, {"lines": [823, 826], "text": "用 tokenByNodeId.get(task.nodeId()) 精准查出该任务所属的分支 Token ID（仅单链兜底用 rootTokenId）。"}, {"lines": [829, 830], "text": "调用 routeIndex.putTaskRoute() 和 putActiveNode()，让后续只传 taskId 的审批请求不需要查 task_instance 表就能瞬间知道属于哪个实例和哪枚光标。"}, {"lines": [833, 835], "text": "若启用 pendingTaskFeed，按 assigneeId 注册待办，支撑高并发 /tasks/pending-feed 内存流查询。"}], "diagramKey": "node_token_map", "why": "前端调用 POST /tasks/{taskId}/approve 时，入参里通常只有 taskId，没有 instanceId 和 tokenId。DefaultCommandResolver 靠 RouteIndex 就能在 O(1) 时间内反查出完整路由，从而精准投递进 4096 分片队列。", "pitfall": "看代码注释特别强调的坑：Fork 后 rootToken 停留在网关上。如果 ownerTokenId 偷懒填成 rootTokenId，审批命令就会被调度到网关节点上并被当成无效信号丢弃（产出空 ChangeSet），任务永远审不过！", "quiz": {"q": "为什么路由索引在阶段 6 刚写完就能立刻命中，不需要等 Redis 更新完成？", "a": "AsyncRouteIndex 采用「本地 Caffeine 缓存优先 + 单写者异步刷 Redis」机制，putTaskRoute 会同步写入本机内存，本节点随后的审批直接命中本地缓存。"}, "state": {"def": "已锁定", "tokens": "分支 ownerTokenId 已映射", "changeset": "已持久化", "lsn": "已确认", "mysql": "异步刷盘中", "caches": "✅ Holder + ✅ RouteIndex + PendingFeed"}}, {"id": 14, "phase": "阶段6 刷缓存", "shortTitle": "同步Token缓存与兜底", "title": "同步 L1 ExecutionToken 缓存，并在无异步管线时直写仓库兜底", "methods": ["syncExecutionTokenCache()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "syncExecutionTokenCache()", "step": 14}], "primaryLines": [[843, 874]], "callSiteLines": [[462, 462], [737, 738]], "tldr": "把当前 Token、父 Token 与派生子 Token 全部刷入 L1 缓存；仅当没有异步落库管线接管（或缺少 L1 缓存）时，才同步写 executionTokenRepository 兜底。", "modeStatus": {"A": {"type": "exec", "label": "仅刷 L1 缓存 (跳过同步写库)", "detail": "hasUnifiedCommitter=true -> tokenPersistenceDeferred=true，Token 由 WriteBuffer 异步落库，此处只写 L1 缓存。"}, "B": {"type": "exec", "label": "仅刷 L1 缓存 (有 L1 时)", "detail": "controlPlaneDeferred=true 且配了 executionTokenCache 时只写缓存；若没配 L1 缓存则降级同步写 Token 仓库。"}, "C": {"type": "exec", "label": "写缓存 + 同步写 Token 仓库", "detail": "tokenPersistenceDeferred=false，同步调用 executionTokenRepository.save() 确保单测可从仓库读出 Token。"}}, "bullets": [{"lines": [846, 849], "text": "判定 tokenPersistenceDeferred：只要走统一提交器 (模式 A)，或控制面已异步托管且存在 L1 缓存，execution_runtime 表就交给 WriteBuffer 批量落库。"}, {"lines": [852, 861], "text": "若存在 executionTokenCache，将 currentToken (含按 tokenId 和按 instanceId 双索引)、parentToken、forkedTokens 全数写入 L1 缓存。"}, {"lines": [864, 873], "text": "若未延迟持久化且仓库非空，同步保存这一组 Token 到 executionTokenRepository，确保纯仓储测试中能立即查到 Token。"}], "diagramKey": "token_cache_sync", "why": "与阶段 5 原理相通：如果不判断 tokenPersistenceDeferred，高并发启动时每条流程都会在请求线程额外发 1~3 次 execution_runtime 的同步 INSERT，把前面 WAL + 批量写优化掉的随机写压力又加回来了。", "pitfall": "若忘了同时把 parentToken 和 forkedTokens 放入 executionTokenCache，随后子流程恢复或并行分支审批时读缓存就会 Cache Miss 并回源查尚未刷盘的 MySQL，引发 404 或旧状态读取。", "quiz": {"q": "为什么 executionTokenCache.put() 既要 put(currentToken) 又要 put(instanceId, currentToken)？", "a": "前者建立 tokenId -> ExecutionToken 主键索引（供精准路由审批使用），后者建立 instanceId -> 根/主 Token 索引（供未指定 tokenId 的实例级操作与查询使用）。"}, "state": {"def": "已锁定", "tokens": "全部 Token 已入 L1 缓存", "changeset": "已持久化", "lsn": "已确认", "mysql": "Mode C: Token表已同步写", "caches": "✅ Holder + ✅ RouteIndex + ✅ L1TokenCache"}}, {"id": 15, "phase": "阶段6 刷缓存", "shortTitle": "投递Buffer与读己之写", "title": "分离模式投递 WriteBuffer + 更新 PendingChangeStore 实现读己之写", "methods": ["offerToWriteBufferIfSplitMode()", "publishToRuntimeCaches()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "publishToRuntimeCaches()", "step": 10}, {"label": "WriteBuffer & PendingChangeStore", "step": 15}], "primaryLines": [[740, 748], [880, 891]], "callSiteLines": [[462, 462]], "tldr": "分离 WAL 模式下把 ChangeSet 投入 WriteBuffer 队列（队列满只打告警不抛错）；最后刷新 PendingChangeStore 填平落库前的查询一致性窗口。", "modeStatus": {"A": {"type": "exec", "label": "跳过重复入队 + 刷新 PendingStore", "detail": "durableCommitter 已负责投递 WriteBuffer，offerToWriteBuffer 自动跳过；只执行 pendingChangeStore.update()。"}, "B": {"type": "exec", "label": "投递 WriteBuffer + 刷新 PendingStore", "detail": "hasUnifiedCommitter=false，将 ChangeSet 投入 WriteBuffer 队列，并刷新 PendingChangeStore。"}, "C": {"type": "skip", "label": "按需刷新 PendingStore", "detail": "若无 writeBuffer 则跳过投递；若注入了 pendingChangeStore 则仍更新在途状态。"}}, "bullets": [{"lines": [880, 891], "text": "offerToWriteBufferIfSplitMode()：仅在未配置 durableCommitter（非模式 A）且 writeBuffer 非空时投递。若返回 REJECTED_FULL，仅打 WARN 日志绝不抛错回滚。"}, {"lines": [743, 747], "text": "给 changeSet 绑定最终确认的 lsn，调用 pendingChangeStore.update(instanceId, changeSet) 记入在途增量存储。"}, {"lines": [744, 747], "text": "查询接口 (如 service.records(instanceId)) 会把 PendingChangeStore 中的未落库流转记录叠加在 DB 结果上，等到 WriteBuffer 刷盘完成后再按 flushedLsn 自动淘汰 (evict)。"}], "diagramKey": "read_your_writes", "why": "为什么 WriteBuffer 队列满了居然不用报错？因为阶段 4 的 WAL 已经落盘了！WAL 才是数据的唯一真实底账，WriteBuffer 只是“后台搬运工”。哪怕搬运队列暂满丢弃了这次内存投递，重启恢复器都会按 checkpoint 从 WAL 重新搬进 MySQL，数据一丝一毫不丢。", "pitfall": "如果不更新 pendingChangeStore（或者漏传 setLsn），刚发起流程后紧接着调 records(instanceId) 查询轨迹，因为 MySQL 还没刷盘，会直接报 404 WorkflowInstanceNotFoundException！", "quiz": {"q": "PendingChangeStore 里的数据什么时候会被清理，如果一直不清理会 OOM 吗？", "a": "WriteBuffer 成功将一批 ChangeSet 批量写入 MySQL 并推进分片 checkpoint 后，会调用 pendingChangeStore.evict(instanceId, flushedLsn) 清理掉所有不新于 flushedLsn 的记录，避免内存泄漏。"}, "state": {"def": "已锁定", "tokens": "L1 已缓存", "changeset": "已入队 WriteBuffer + 在途存储已登记", "lsn": "已绑定到 ChangeSet", "mysql": "异步攒批等待刷库", "caches": "✅ 4 大缓存全部就绪 (强一致可读!)"}}, {"id": 16, "phase": "收尾", "shortTitle": "监控指标与异步续跑", "title": "记录三段耗时指标、触发 ASYNC 后台续跑并返回实例视图", "methods": ["recordStartMetrics()", "triggerAsyncContinuationIfPresent()"], "breadcrumb": [{"label": "startDirect()", "step": 2}, {"label": "recordStartMetrics()", "step": 16}, {"label": "triggerAsyncContinuationIfPresent()", "step": 16}], "primaryLines": [[930, 966]], "callSiteLines": [[464, 471]], "tldr": "精确上报 preWal / durableAck / postWal 三段延迟与分片总耗时；若是 ASYNC 异步流转定义，唤醒后台续跑器后返回 RUNNING 实例视图。", "modeStatus": {"A": {"type": "exec", "label": "本模式执行", "detail": "记录完整三段性能耗时，若存在激活意图则触发后台续跑。"}, "B": {"type": "exec", "label": "本模式执行", "detail": "记录完整三段性能耗时，若存在激活意图则触发后台续跑。"}, "C": {"type": "exec", "label": "仅 Debug 日志", "detail": "无持久化管线时不向 metrics 上报延迟，防止单测噪声污染监控基线。"}}, "bullets": [{"lines": [935, 946], "text": "计算 completedNanos，开启 debug 时打印全阶段耗时与变更数量汇总（preWalMs, durableAckMs, postWalMs, tasks, events...）。"}, {"lines": [947, 955], "text": "仅当真正走过持久化管线（durableCommitter 或 walDispatcher 非空）时，向 EngineMetrics 上报三段指标与分片维度延迟。"}, {"lines": [962, 966], "text": "若 ChangeSet 带有激活意图（ASYNC 模式在阶段 2 留下的未激活下游），调用 commandSubmitter.triggerAsyncContinuation(instanceId) 投入本实例分片队列异步续跑。"}, {"lines": [470, 470], "text": "返回 plan.instanceView()，调用方立刻拿到 RUNNING 状态的 instanceId、rootTokenId 与启动时间。"}], "diagramKey": "metrics_breakdown", "why": "把单次启动拆成 preWal（纯内存编排）、durableAck（磁盘 fsync 耗时）、postWal（内存缓存发布）三段指标后，线上遇到 P99 飙升时能一眼定位究竟是 CPU 计算慢、磁盘 IOPS 抖动还是缓存锁竞争。", "pitfall": "在 ASYNC 模式下，如果把 triggerAsyncContinuation 放在 WAL 持久化之前调用，后台续跑线程读不到 WAL 也读不到激活意图，就会导致后续审批节点永远无法被激活（流程卡死在起点）！", "quiz": {"q": "为什么 triggerAsyncContinuationIfPresent() 必须放在整段流程的最末尾才触发？", "a": "后台续跑是异步投入本实例分片队列的内部命令：必须保证 WAL 已持久化、且阶段 6 的 L1 Token 缓存与 PendingChangeStore 都已经发布就绪后，后台线程一接手就能立刻读到最新状态无缝续跑。"}, "state": {"def": "已锁定", "tokens": "L1 已就绪", "changeset": "已持久化 + 异步落库中", "lsn": "已确认并返回", "mysql": "WriteBuffer 后台落库中", "caches": "✅ 全就绪 · 指标已上报 · 续跑已触发"}}];
+    const METHOD_INDEX = [
+      { label: "L291 · shouldUseShardWorkerForStart()", line: 291, step: 1 },
+      { label: "L370 · start()", line: 370, step: 1 },
+      { label: "L403 · startSubProcessInstance()", line: 403, step: 1 },
+      { label: "L427 · startDirect() [主编排]", line: 427, step: 2 },
+      { label: "L480 · resolveCompiledDefinition() [阶段1]", line: 480, step: 2 },
+      { label: "L513 · runInitialKernelSchedule() [阶段2]", line: 513, step: 3 },
+      { label: "L558 · buildStartupPlan() [阶段3]", line: 558, step: 5 },
+      { label: "L631 · commitToDurableLog() [阶段4]", line: 631, step: 7 },
+      { label: "L668 · launchPendingSubProcesses() [阶段4]", line: 668, step: 8 },
+      { label: "L678 · isControlPlaneHandledAsync() [阶段5]", line: 678, step: 9 },
+      { label: "L691 · persistFallbackIfNoAsyncPipeline() [阶段5]", line: 691, step: 9 },
+      { label: "L718 · publishToRuntimeCaches() [阶段6]", line: 718, step: 10 },
+      { label: "L758 · publishActiveNodeStates() [6.1]", line: 758, step: 11 },
+      { label: "L799 · preRegisterReachableStates() [6.2]", line: 799, step: 12 },
+      { label: "L818 · publishTaskRouteIndex() [6.3]", line: 818, step: 13 },
+      { label: "L843 · syncExecutionTokenCache() [6.4]", line: 843, step: 14 },
+      { label: "L880 · offerToWriteBufferIfSplitMode() [6.5]", line: 880, step: 15 },
+      { label: "L896 · collectActiveTokens() [工具]", line: 896, step: 10 },
+      { label: "L915 · mapActiveTokensByNodeId() [工具]", line: 915, step: 10 },
+      { label: "L930 · recordStartMetrics() [收尾]", line: 930, step: 16 },
+      { label: "L962 · triggerAsyncContinuationIfPresent() [收尾]", line: 962, step: 16 },
+      { label: "L979 · StartupPlan (record)", line: 979, step: 6 }
+    ];
+
+    const DIAGRAMS = {
+      entry_routing: `
+        <div class="diagram-title">分片路由决策：单节点 Bypass vs 多节点/开启队列</div>
+        <div class="flow-row" style="margin-bottom:6px;">
+          <span class="d-node blue">start() / 权限校验</span>
+          <span>→</span>
+          <span class="d-node purple">nodeCount &gt; 1 ?</span>
+          <span>—(是)→</span>
+          <span class="d-node amber">SerialShardExecutor (归属分片队列)</span>
+          <span>→</span>
+          <span class="d-node green">startDirect()</span>
+        </div>
+        <div class="flow-row">
+          <span class="d-node" style="opacity:0;">占位对齐</span>
+          <span style="margin-left:110px;">└─(单节点且开启 bypass)─→</span>
+          <span class="d-node green">HTTP 线程直连 startDirect() (省1次线程切换)</span>
+        </div>`,
+      resolve_def: `
+        <div class="diagram-title">定义查找合并：从 3 次查询收敛为 1 次不可变锁定</div>
+        <div class="flow-row">
+          <span class="d-node blue">(processDefId, version)</span>
+          <span>→</span>
+          <span class="d-node green">Caffeine L1 缓存 / DB 编译</span>
+          <span>→</span>
+          <span class="d-node purple">唯一 CompiledDefinition</span>
+          <span>→</span>
+          <span class="d-node">startNodeKey + ExecutionGraph + TransitionMode</span>
+        </div>`,
+      kernel_sync_async: `
+        <div class="diagram-title">内核调度双模式对比：SYNC 同步穿透 vs ASYNC 决策切分</div>
+        <table class="d-table">
+          <tr><th>模式</th><th>阶段 2 执行边界</th><th>产物特征</th></tr>
+          <tr><td><b>SYNC</b> (默认)</td><td>START → 网关 → 首个审批节点建任务停下</td><td>ChangeSet 含 NewTask，无 ActivationIntent</td></tr>
+          <tr><td><b>ASYNC</b></td><td>仅执行 START 决策，生成下游激活意图即停</td><td>ChangeSet 含 ActivationIntent，阶段 6 唤醒异步续跑</td></tr>
+        </table>`,
+      token_snapshots: `
+        <div class="diagram-title">并行网关 Fork 场景下的 Token 树快照集合</div>
+        <div class="flow-row">
+          <span class="d-node amber">parentToken (网关等待态)</span>
+          <span>──┬──▶</span>
+          <span class="d-node blue">currentToken (主线分支·法务节点)</span>
+        </div>
+        <div class="flow-row" style="margin-top:4px;padding-left:172px;">
+          <span>└──▶</span>
+          <span class="d-node purple">forkedTokens (子分支·财务节点)</span>
+        </div>`,
+      changeset_envelope: `
+        <div class="diagram-title">ChangeSet 单一原子信封：业务变更 + 控制面三件套 + Outbox</div>
+        <div class="flow-row">
+          <span class="d-node purple">NewTask + NodeState</span>
+          <span>+</span>
+          <span class="d-node blue">InstanceStartChange</span>
+          <span>+</span>
+          <span class="d-node blue">CurrentNodeChange</span>
+          <span>+</span>
+          <span class="d-node blue">TransitionLog(START)</span>
+          <span>+</span>
+          <span class="d-node green">Event(PROCESS_STARTED)</span>
+        </div>`,
+      subprocess_order: `
+        <div class="diagram-title">父子流程防孤儿时序：WAL 前 prepare · WAL 后 launch</div>
+        <div class="flow-row">
+          <span class="d-node blue">1. 阶段3 prepareLaunches</span>
+          <span>→</span>
+          <span class="d-node green">2. 阶段4 WAL fsync (父 WAITING 落盘)</span>
+          <span>→</span>
+          <span class="d-node purple">3. launchChildren (拉起子实例)</span>
+        </div>`,
+      three_modes: `
+        <div class="diagram-title">三种运行装配模式（A / B / C）持久化路径对比（绝对不会双写）</div>
+        <table class="d-table">
+          <tr><th>装配模式</th><th>阶段 4 写 WAL</th><th>阶段 5 直写 DB</th><th>阶段 6.5 投递 WriteBuffer</th></tr>
+          <tr><td><b>模式 A (生产)</b></td><td>✅ durableCommitter.submit()</td><td>❌ 跳过 (deferred=true)</td><td>❌ Committer 内部已投递</td></tr>
+          <tr><td><b>模式 B (分离)</b></td><td>✅ walDispatcher.submit()</td><td>❌ 跳过 (deferred=true)</td><td>✅ offerToWriteBuffer()</td></tr>
+          <tr><td><b>模式 C (单测)</b></td><td>❌ 返回 LSN=0</td><td>✅ repository.save*()</td><td>❌ 无 WriteBuffer</td></tr>
+        </table>`,
+      node_token_map: `
+        <div class="diagram-title">并行分支下任务归属反查：NewTask.nodeId → tokenByNodeId → 分支 Token</div>
+        <div class="flow-row">
+          <span class="d-node amber">NewTask(nodeId=8801)</span>
+          <span>──查表──▶</span>
+          <span class="d-node blue">tokenByNodeId.get(8801)</span>
+          <span>──命中──▶</span>
+          <span class="d-node green">分支 Token-A (非网关 root)</span>
+        </div>`,
+      preregister_8hops: `
+        <div class="diagram-title">8 跳可达占位预注册：提前占坑，后续审批流转免 DB SELECT</div>
+        <div class="flow-row">
+          <span class="d-node blue">当前审批节点</span>
+          <span>→</span>
+          <span class="d-node">节点 +1</span>
+          <span>→</span>
+          <span class="d-node">网关 +2</span>
+          <span>→</span>
+          <span class="d-node">节点 +3 ... (+8跳内)</span>
+          <span>⇒</span>
+          <span class="d-node green">全部预写入 Holder 空白占位</span>
+        </div>`,
+      token_cache_sync: `
+        <div class="diagram-title">Token 快照同步策略：生产仅写 L1 缓存，单测写仓库兜底</div>
+        <div class="flow-row">
+          <span class="d-node blue">Token 快照 (主+父+子)</span>
+          <span>──▶</span>
+          <span class="d-node green">L1 ExecutionTokenCache (双索引)</span>
+          <span>──(!deferred)──▶</span>
+          <span class="d-node amber">executionTokenRepository.save()</span>
+        </div>`,
+      read_your_writes: `
+        <div class="diagram-title">读己之写时间窗口：PendingChangeStore 填平 WAL ACK 到 MySQL 落库延迟</div>
+        <div class="flow-row">
+          <span class="d-node green">T0: WAL ACK 返回 200</span>
+          <span>→</span>
+          <span class="d-node blue">T1: 写 PendingChangeStore (内存)</span>
+          <span>→</span>
+          <span class="d-node purple">T2: 立即查询 = DB 基线 + 内存增量</span>
+          <span>→</span>
+          <span class="d-node">T3: WriteBuffer 刷库后 evict(lsn)</span>
+        </div>`,
+      metrics_breakdown: `
+        <div class="diagram-title">startDirect 三段耗时剖析（preWalMs + durableAckMs + postWalMs）</div>
+        <div class="latency-bar">
+          <div style="width:22%;background:var(--accent);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;">preWal</div>
+          <div style="width:62%;background:var(--green);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;">durableAck (WAL fsync 主耗时)</div>
+          <div style="width:16%;background:var(--purple);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;">postWal</div>
+        </div>
+        <div style="font-size:10.5px;color:var(--text-muted);">若启用 ASYNC 模式，末尾触发 triggerAsyncContinuation(instanceId) 在分片队列异步续跑。</div>`,
+    };
+
+    let currentStep = 1;
+    let currentMode = "A";
+    let commentsCollapsed = false;
+    let playTimer = null;
+
+    // Single-pass Java syntax highlighter (maintains multi-line block comment state across lines)
+    const JAVA_KEYWORDS = new Set([
+      "private", "public", "protected", "boolean", "long", "int", "void",
+      "if", "else", "for", "return", "try", "catch", "throw", "new",
+      "final", "record", "null", "true", "false", "instanceof", "class",
+      "static", "import", "package", "switch", "case", "break", "continue"
+    ]);
+    const TOKEN_RE = /(\/\*[\s\S]*?\*\/|\/\*[\s\S]*$|\/\/.*$|"(?:\\.|[^"\\])*"|@[A-Za-z_]\w*|\b[A-Za-z_]\w*\b|\b\d+(?:_\d+)*L?\b)/g;
+
+    function esc(s) {
+      return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function highlightJavaLine(rawLine, state) {
+      if (state.inBlockComment) {
+        const endIdx = rawLine.indexOf("*/");
+        if (endIdx === -1) {
+          return { html: `<span class="tk-cmt">${esc(rawLine)}</span>`, isCommentOnly: true };
+        }
+        const cmtPart = rawLine.slice(0, endIdx + 2);
+        const restPart = rawLine.slice(endIdx + 2);
+        state.inBlockComment = false;
+        const restRes = highlightJavaLine(restPart, state);
+        return {
+          html: `<span class="tk-cmt">${esc(cmtPart)}</span>` + restRes.html,
+          isCommentOnly: restPart.trim().length === 0,
+        };
+      }
+
+      let out = "";
+      let lastIndex = 0;
+      TOKEN_RE.lastIndex = 0;
+      let match;
+      let hasCodeToken = false;
+
+      while ((match = TOKEN_RE.exec(rawLine)) !== null) {
+        if (match.index > lastIndex) {
+          const between = rawLine.slice(lastIndex, match.index);
+          if (between.trim().length > 0) hasCodeToken = true;
+          out += esc(between);
+        }
+        const tok = match[0];
+        if (tok.startsWith("/*")) {
+          if (!tok.endsWith("*/")) {
+            state.inBlockComment = true;
+          }
+          out += `<span class="tk-cmt">${esc(tok)}</span>`;
+        } else if (tok.startsWith("//")) {
+          out += `<span class="tk-cmt">${esc(tok)}</span>`;
+        } else if (tok.startsWith('"')) {
+          hasCodeToken = true;
+          out += `<span class="tk-str">${esc(tok)}</span>`;
+        } else if (tok.startsWith("@")) {
+          hasCodeToken = true;
+          out += `<span class="tk-ann">${esc(tok)}</span>`;
+        } else if (/^\d/.test(tok)) {
+          hasCodeToken = true;
+          out += `<span class="tk-num">${esc(tok)}</span>`;
+        } else if (JAVA_KEYWORDS.has(tok)) {
+          hasCodeToken = true;
+          out += `<span class="tk-kw">${esc(tok)}</span>`;
+        } else if (/^[A-Z]/.test(tok)) {
+          hasCodeToken = true;
+          out += `<span class="tk-type">${esc(tok)}</span>`;
+        } else {
+          hasCodeToken = true;
+          out += esc(tok);
+        }
+        lastIndex = TOKEN_RE.lastIndex;
+      }
+      if (lastIndex < rawLine.length) {
+        const tail = rawLine.slice(lastIndex);
+        if (tail.trim().length > 0) hasCodeToken = true;
+        out += esc(tail);
+      }
+      const isCommentOnly = !hasCodeToken && rawLine.trim().length > 0;
+      return { html: out, isCommentOnly };
+    }
+
+    function lineInRanges(line, ranges) {
+      if (!ranges) return false;
+      for (const [s, e] of ranges) {
+        if (line >= s && line <= e) return true;
+      }
+      return false;
+    }
+
+    function findStepForLine(line) {
+      for (const step of STEPS) {
+        if (lineInRanges(line, step.primaryLines)) return step.id;
+      }
+      for (const step of STEPS) {
+        if (lineInRanges(line, step.callSiteLines)) return step.id;
+      }
+      return null;
+    }
+
+    function buildCodePane() {
+      const container = document.getElementById("code-scroll");
+      const frag = document.createDocumentFragment();
+      const hlState = { inBlockComment: false };
+
+      for (const seg of CODE_SEGMENTS) {
+        if (seg.fold) {
+          const foldEl = document.createElement("div");
+          foldEl.className = "fold-row mono";
+          foldEl.textContent = seg.text;
+          frag.appendChild(foldEl);
+          hlState.inBlockComment = false;
+          continue;
+        }
+        for (const item of seg.lines) {
+          const res = highlightJavaLine(item.text, hlState);
+          const row = document.createElement("div");
+          row.className = "code-row" + (res.isCommentOnly ? " is-comment-line" : "");
+          row.id = "code-line-" + item.line;
+          row.dataset.line = String(item.line);
+
+          const lnSpan = document.createElement("span");
+          lnSpan.className = "ln mono";
+          lnSpan.textContent = String(item.line);
+
+          const srcSpan = document.createElement("span");
+          srcSpan.className = "src mono";
+          srcSpan.innerHTML = res.html || " ";
+
+          row.appendChild(lnSpan);
+          row.appendChild(srcSpan);
+          row.addEventListener("click", () => {
+            const targetStep = findStepForLine(item.line);
+            if (targetStep !== null) {
+              stopAutoPlay();
+              renderStep(targetStep, false);
+            }
+          });
+          frag.appendChild(row);
+        }
+      }
+      container.innerHTML = "";
+      container.appendChild(frag);
+    }
+
+    function buildTimelineAndSelect() {
+      const strip = document.getElementById("timeline-strip");
+      strip.innerHTML = STEPS.map(s => `
+        <button class="step-chip" data-step="${s.id}" id="chip-step-${s.id}">
+          <div class="step-chip-top">
+            <span class="step-chip-phase">${s.phase}</span>
+            <span class="mono">${String(s.id).padStart(2, "0")}</span>
+          </div>
+          <div class="step-chip-title">${s.shortTitle}</div>
+        </button>
+      `).join("");
+      strip.querySelectorAll(".step-chip").forEach(el => {
+        el.addEventListener("click", () => {
+          stopAutoPlay();
+          renderStep(parseInt(el.dataset.step, 10), true);
+        });
+      });
+
+      const sel = document.getElementById("method-jump");
+      for (const m of METHOD_INDEX) {
+        const opt = document.createElement("option");
+        opt.value = String(m.line);
+        opt.dataset.step = String(m.step);
+        opt.textContent = m.label;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => {
+        if (!sel.value) return;
+        const opt = sel.options[sel.selectedIndex];
+        const line = parseInt(sel.value, 10);
+        const stepId = parseInt(opt.dataset.step, 10);
+        stopAutoPlay();
+        renderStep(stepId, false);
+        scrollToLine(line, true);
+        sel.value = "";
+      });
+    }
+
+    function scrollToLine(lineNum, flash = false) {
+      const el = document.getElementById("code-line-" + lineNum);
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (flash) {
+        el.classList.add("flash-hl");
+        setTimeout(() => el.classList.remove("flash-hl"), 1200);
+      }
+    }
+
+    function flashRange(start, end) {
+      const firstEl = document.getElementById("code-line-" + start);
+      if (firstEl) {
+        firstEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      for (let l = start; l <= end; l++) {
+        const el = document.getElementById("code-line-" + l);
+        if (el) {
+          el.classList.add("flash-hl");
+          setTimeout(() => el.classList.remove("flash-hl"), 1200);
+        }
+      }
+    }
+
+    function applyCodeHighlights(step, autoScroll) {
+      document.querySelectorAll(".callsite-pill").forEach(p => p.remove());
+      let firstPrimaryLine = null;
+      let firstCallsiteAnnotated = false;
+
+      document.querySelectorAll(".code-row").forEach(row => {
+        const line = parseInt(row.dataset.line, 10);
+        const isPrimary = lineInRanges(line, step.primaryLines);
+        const isCallSite = !isPrimary && lineInRanges(line, step.callSiteLines);
+
+        row.classList.toggle("primary-hl", isPrimary);
+        row.classList.toggle("callsite-hl", isCallSite);
+
+        if (isPrimary && firstPrimaryLine === null) {
+          firstPrimaryLine = line;
+        }
+        if (isCallSite && !firstCallsiteAnnotated) {
+          const src = row.querySelector(".src");
+          if (src && row.textContent.trim().length > 0) {
+            const pill = document.createElement("span");
+            pill.className = "callsite-pill";
+            pill.textContent = "主干调用点";
+            src.appendChild(pill);
+            firstCallsiteAnnotated = true;
+          }
+        }
+      });
+
+      if (autoScroll && firstPrimaryLine !== null) {
+        scrollToLine(firstPrimaryLine, false);
+      }
+    }
+
+    function formatRangeText(ranges) {
+      return ranges.map(([s, e]) => s === e ? `L${s}` : `L${s}–${e}`).join(", ");
+    }
+
+    function renderStep(stepId, autoScroll = true) {
+      currentStep = stepId;
+      const step = STEPS.find(s => s.id === stepId);
+      if (!step) return;
+
+      document.getElementById("step-counter").textContent = `Step ${step.id} / ${STEPS.length}`;
+      document.querySelectorAll(".step-chip").forEach(c => {
+        c.classList.toggle("active", parseInt(c.dataset.step, 10) === stepId);
+      });
+      const activeChip = document.getElementById("chip-step-" + stepId);
+      if (activeChip) {
+        activeChip.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+      }
+
+      // Card 1
+      document.getElementById("r-phase").textContent = step.phase;
+      document.getElementById("r-lines").textContent = formatRangeText(step.primaryLines);
+      document.getElementById("r-title").textContent = step.title;
+      document.getElementById("r-tldr").textContent = step.tldr;
+
+      const modeInfo = step.modeStatus[currentMode];
+      const modeBadge = document.getElementById("r-mode-badge");
+      modeBadge.textContent = modeInfo.label;
+      modeBadge.className = "badge " + (modeInfo.type === "skip" ? "badge-amber" : "badge-green");
+      document.getElementById("r-mode-note").textContent = `当前模式 (${currentMode}) 行为：${modeInfo.detail}`;
+
+      const bc = document.getElementById("r-breadcrumb");
+      bc.innerHTML = step.breadcrumb.map((item, idx) => {
+        const arrow = idx > 0 ? `<span style="color:var(--text-dim);">→</span>` : "";
+        return `${arrow}<button class="crumb-btn mono" data-step="${item.step}">${esc(item.label)}</button>`;
+      }).join("");
+      bc.querySelectorAll(".crumb-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          stopAutoPlay();
+          renderStep(parseInt(btn.dataset.step, 10), true);
+        });
+      });
+
+      // Card 2: Bullets with clickable line chips
+      const bulletsEl = document.getElementById("r-bullets");
+      bulletsEl.innerHTML = step.bullets.map(b => {
+        const [s, e] = b.lines;
+        const tag = s === e ? `L${s}` : `L${s}–${e}`;
+        return `<li class="bullet-item">
+          <button class="line-chip mono" data-start="${s}" data-end="${e}">${tag}</button>
+          <span>${esc(b.text)}</span>
+        </li>`;
+      }).join("");
+      bulletsEl.querySelectorAll(".line-chip").forEach(chip => {
+        chip.addEventListener("click", () => {
+          flashRange(parseInt(chip.dataset.start, 10), parseInt(chip.dataset.end, 10));
+        });
+      });
+
+      // Card 3: State & Diagram
+      document.getElementById("s-def").textContent = step.state.def;
+      document.getElementById("s-tokens").textContent = step.state.tokens;
+      document.getElementById("s-changeset").textContent = step.state.changeset;
+      document.getElementById("s-lsn").textContent = step.state.lsn;
+      document.getElementById("s-mysql").textContent = step.state.mysql;
+      document.getElementById("s-caches").textContent = step.state.caches;
+      document.getElementById("r-diagram").innerHTML = DIAGRAMS[step.diagramKey] || "";
+
+      // Card 4: Why & Pitfall
+      document.getElementById("r-why").textContent = step.why;
+      document.getElementById("r-pitfall").textContent = step.pitfall;
+
+      // Card 5: Quiz
+      document.getElementById("r-quiz-q").textContent = step.quiz.q;
+      const quizA = document.getElementById("r-quiz-a");
+      quizA.textContent = step.quiz.a;
+      quizA.classList.remove("open");
+      document.getElementById("btn-quiz-toggle").textContent = "查看解析答案";
+
+      applyCodeHighlights(step, autoScroll);
+      document.getElementById("analysis-pane").scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function stopAutoPlay() {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+        const btn = document.getElementById("btn-play");
+        btn.textContent = "▶ 自动播放";
+        btn.className = "btn btn-primary";
+      }
+    }
+
+    function initEvents() {
+      document.getElementById("btn-prev").addEventListener("click", () => {
+        stopAutoPlay();
+        renderStep(currentStep <= 1 ? STEPS.length : currentStep - 1, true);
+      });
+      document.getElementById("btn-next").addEventListener("click", () => {
+        stopAutoPlay();
+        renderStep(currentStep >= STEPS.length ? 1 : currentStep + 1, true);
+      });
+      document.getElementById("btn-play").addEventListener("click", () => {
+        if (playTimer) {
+          stopAutoPlay();
+          return;
+        }
+        const btn = document.getElementById("btn-play");
+        btn.textContent = "⏸ 暂停";
+        btn.className = "btn btn-playing";
+        playTimer = setInterval(() => {
+          renderStep(currentStep >= STEPS.length ? 1 : currentStep + 1, true);
+        }, 3200);
+      });
+
+      // Mode pills
+      document.querySelectorAll(".mode-pill").forEach(pill => {
+        pill.addEventListener("click", () => {
+          currentMode = pill.dataset.mode;
+          document.querySelectorAll(".mode-pill").forEach(p => p.classList.toggle("active", p === pill));
+          renderStep(currentStep, false);
+        });
+      });
+
+      // Theme toggle
+      const themeBtn = document.getElementById("btn-theme");
+      function syncThemeBtn() {
+        const t = document.documentElement.getAttribute("data-theme") || "dark";
+        themeBtn.textContent = t === "dark" ? "☀️" : "🌙";
+      }
+      syncThemeBtn();
+      themeBtn.addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        const next = cur === "dark" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", next);
+        try { localStorage.setItem("flowengine-walkthrough-theme", next); } catch (_) {}
+        syncThemeBtn();
+      });
+
+      // Code toolbar actions
+      document.getElementById("btn-loc-primary").addEventListener("click", () => {
+        const step = STEPS.find(s => s.id === currentStep);
+        if (step && step.primaryLines.length) {
+          const [s, e] = step.primaryLines[0];
+          flashRange(s, e);
+        }
+      });
+      document.getElementById("btn-loc-callsite").addEventListener("click", () => {
+        const step = STEPS.find(s => s.id === currentStep);
+        if (step && step.callSiteLines.length) {
+          const [s, e] = step.callSiteLines[0];
+          flashRange(s, e);
+        } else {
+          scrollToLine(427, true);
+        }
+      });
+      const cmtBtn = document.getElementById("btn-toggle-comments");
+      cmtBtn.addEventListener("click", () => {
+        commentsCollapsed = !commentsCollapsed;
+        cmtBtn.classList.toggle("active", commentsCollapsed);
+        cmtBtn.textContent = commentsCollapsed ? "💬 展开注释" : "💬 折叠注释";
+        document.querySelectorAll(".is-comment-line").forEach(row => {
+          row.classList.toggle("comment-collapsed", commentsCollapsed);
+        });
+      });
+
+      // Quiz toggle
+      const qBtn = document.getElementById("btn-quiz-toggle");
+      qBtn.addEventListener("click", () => {
+        const a = document.getElementById("r-quiz-a");
+        const open = a.classList.toggle("open");
+        qBtn.textContent = open ? "收起解析" : "查看解析答案";
+      });
+
+      // Keyboard navigation
+      document.addEventListener("keydown", (e) => {
+        if (e.target && (e.target.tagName === "SELECT" || e.target.tagName === "INPUT")) return;
+        if (e.key === "ArrowLeft") {
+          stopAutoPlay();
+          renderStep(currentStep <= 1 ? STEPS.length : currentStep - 1, true);
+        } else if (e.key === "ArrowRight") {
+          stopAutoPlay();
+          renderStep(currentStep >= STEPS.length ? 1 : currentStep + 1, true);
+        }
+      });
+    }
+
+    buildCodePane();
+    buildTimelineAndSelect();
+    initEvents();
+    renderStep(1, true);
+  </script>
+</body>
+</html>

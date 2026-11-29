@@ -1,0 +1,958 @@
+/** 模块说明：子流程（独立实例模式）生命周期协调器，负责启动编排、完成回调、条件判定与变量回写。 */
+package com.workflow.runtime.subprocess;
+
+import com.workflow.api.dto.Command;
+import com.workflow.changeset.ChangeSet;
+import com.workflow.changeset.EventChange;
+import com.workflow.changeset.SubProcessRelationChange;
+import com.workflow.common.enums.ActionType;
+import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.SubProcessCompletionCondition;
+import com.workflow.common.enums.SubProcessErrorPolicy;
+import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.SubProcessNodeConfig;
+import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.definition.repository.ProcessDefinitionRepository;
+import com.workflow.instance.StartSubProcessRequest;
+import com.workflow.instance.WorkflowInstanceRepository;
+import com.workflow.instance.WorkflowInstanceService;
+import com.workflow.instance.WorkflowInstanceView;
+import com.workflow.persistence.entity.ProcessDefinitionEntity;
+import com.workflow.persistence.entity.SubProcessRelationEntity;
+import com.workflow.persistence.mapper.FormVariableMapper;
+import com.workflow.persistence.mapper.SubProcessRelationMapper;
+import com.workflow.runtime.node.RouteTableReader;
+import com.workflow.runtime.model.ExecutionToken;
+import com.workflow.runtime.model.TokenState;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.LongSupplier;
+import com.workflow.resolver.CommandResolver;
+import com.workflow.changeset.SubProcessLaunchChange;
+import com.workflow.common.VariableCodec;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Set;
+import com.workflow.common.NodeIdCodec;
+import java.util.concurrent.ScheduledExecutorService;
+import com.workflow.runtime.ownership.ShardOwnership;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+
+/**
+ * 子流程生命周期协调器：SubProcessNodeExecutor 保持纯净，所有 I/O 编排集中在本类，
+ * 沿父流程 ChangeSet 边界完成以下动作：
+ *
+ * 1. 启动编排（prepareLaunches / launchChildren）：
+ *    - 父流程到达子流程节点后，解析目标流程 key（静态配置或 SubProcessResolver SPI）；
+ *    - 深度超限/解析失败在 WAL 之前抛错，拒绝父命令，不产生孤儿挂起；
+ *    - 子流程实例 ID 预生成，父子关系随父流程 ChangeSet 同批落库；
+ *    - WAL 确认后逐个启动子流程实例（新实例无顺序依赖，直跑不占父分片 Worker）。
+ * 2. 完成回调（prepareResume）：子流程终态经事件 Outbox 转成 SUB_PROCESS_RESUME 命令，
+ *    按完成条件（ALL/ANY/M_OF_N）与异常策略（WAIT/CONTINUE/TERMINATE_PARENT）计算
+ *    父流程去向，并叠加变量回写；
+ * 3. 终态事件（maybeEmitCompletionEvent）：子流程实例进入终态时发出 SUB_PROCESS_COMPLETED
+ *    事件（与终态 ChangeSet 同批落库，事件 Outbox 保证重启后不丢）；
+ * 4. 启动恢复（reconcileOrphans）：扫描"关系已落库但子实例未创建"的孤儿记录并补启动。
+ */
+public class SubProcessCoordinator implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(SubProcessCoordinator.class);
+
+    /** 子流程完成回调事件类型，随子流程终态 ChangeSet 写入事件 Outbox。 */
+    public static final String EVENT_SUB_PROCESS_COMPLETED = "SUB_PROCESS_COMPLETED";
+    /** SUB_PROCESS_RESUME 命令 extra 中携带的子流程实例 ID。 */
+    public static final String EXTRA_CHILD_INSTANCE_ID = "childInstanceId";
+    /** SUB_PROCESS_RESUME 命令 extra 中携带的子流程终态（COMPLETED/TERMINATED/FAILED）。 */
+    public static final String EXTRA_CHILD_STATUS = "childStatus";
+    /** SUB_PROCESS_RESUME 命令 extra 中携带的触发事件 LSN（用于撤回复活后拦截陈旧回调）。 */
+    public static final String EXTRA_CHILD_TRIGGER_LSN = "subProcessTriggerLsn";
+    /** 协调器预置：条件满足后父流程应移动到的下一节点 key。 */
+    public static final String EXTRA_MOVE_TO = "subProcessMoveTo";
+    /** 协调器预置：异常策略要求父流程整体终止。 */
+    public static final String EXTRA_TERMINATE_PARENT = "subProcessTerminateParent";
+    /** 子流程退回/跳转到主流程：子实例终态事件携带、恢复命令透传的"父流程目标节点 key"。
+     *  存在时父 Token 直接移动到该节点（显式控制流，不受完成条件影响）。 */
+    public static final String EXTRA_PARENT_RETURN_TARGET = "parentTargetNodeKey";
+
+    private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {
+    };
+
+    /** 子流程恢复重试：关系未落库（异步刷盘窗口）导致首次恢复找不到父子关系时，
+     *  按退避间隔重新投递恢复命令，最多 MAX_RESUME_RETRIES 次；超限才放弃并记 ERROR。 */
+    private static final int MAX_RESUME_RETRIES = 20;
+    private static final long RESUME_RETRY_BASE_DELAY_MS = 150L;
+    /** 恢复扫描每页大小与最大页数：键集分页遍历全表，页数上限防止异常数据下无限循环。 */
+    private static final int RECONCILE_PAGE_SIZE = 200;
+    private static final int MAX_RECONCILE_PAGES = 100;
+
+    private final ProcessDefinitionRepository definitionRepository;
+    private final ProcessDefinitionRegistry registry;
+    private final SubProcessResolverRegistry resolverRegistry;
+    private final SubProcessRelationMapper relationMapper;
+    private final WorkflowInstanceRepository instanceRepository;
+    private final FormVariableMapper formVariableMapper;
+    private final LongSupplier instanceIdGenerator;
+    private final int maxDepth;
+    private final ObjectMapper objectMapper;
+    private final ScheduledExecutorService resumeRetryScheduler;
+    private WorkflowInstanceService workflowInstanceService;
+    private CommandResolver commandResolver;
+    /** 分片归属（可选注入）：多节点部署时恢复扫描只处理本节点归属的父实例，
+     * 避免多节点同时补启动同一孤儿（重复建任务）；未注入（单节点/测试）时处理全部。 */
+    private volatile ShardOwnership shardOwnership;
+
+    /** 子流程实例 ID 集：终态判定"是否属于子流程"时先查内存，未命中才回退 DB。
+     * 无子流程的业务（绝大多数实例）终态命令不再每命令一次 instance 查询。
+     * Caffeine 有界 + 淘汰回退 DB（关系表为事实源，重建正确）。 */
+    private final Cache<Long, Boolean> childInstances =
+            Caffeine.newBuilder()
+                    .maximumSize(100_000)
+                    .build();
+
+    /** 已被撤回复活的“完成 WAL LSN”抑制窗：防止子流程刚撤回时，在途异步 SUB_PROCESS_COMPLETED 误唤醒父流程。 */
+    private final Cache<Long, Long> suppressedCompletionLsn =
+            Caffeine.newBuilder()
+                    .maximumSize(100_000)
+                    .expireAfterWrite(java.time.Duration.ofMinutes(30))
+                    .build();
+    /** 已被撤回、尚未再次到达终态的子流程实例标记（无 WAL LSN 场景或再次完成前兜底阻断旧回调）。 */
+    private final Cache<Long, Boolean> revivedChildrenPendingCompletion =
+            Caffeine.newBuilder()
+                    .maximumSize(100_000)
+                    .expireAfterWrite(java.time.Duration.ofMinutes(30))
+                    .build();
+    private volatile com.workflow.runtime.cache.NodeStateContainerManager nodeStateContainerManager;
+    private volatile com.workflow.runtime.cache.PendingChangeStore pendingChangeStore;
+    private volatile com.workflow.runtime.recall.RecallRecordStore recallRecordStore;
+
+    /** 方法说明：注入协调器全部只读依赖，实例服务通过 setter 注入避免循环构造。 */
+    public SubProcessCoordinator(
+            ProcessDefinitionRepository definitionRepository,
+            ProcessDefinitionRegistry registry,
+            SubProcessResolverRegistry resolverRegistry,
+            SubProcessRelationMapper relationMapper,
+            WorkflowInstanceRepository instanceRepository,
+            FormVariableMapper formVariableMapper,
+            LongSupplier instanceIdGenerator,
+            int maxDepth,
+            ObjectMapper objectMapper) {
+        this.definitionRepository = definitionRepository;
+        this.registry = registry;
+        this.resolverRegistry = resolverRegistry;
+        this.relationMapper = relationMapper;
+        this.instanceRepository = instanceRepository;
+        this.formVariableMapper = formVariableMapper;
+        this.instanceIdGenerator = instanceIdGenerator;
+        this.maxDepth = Math.max(1, maxDepth);
+        this.objectMapper = objectMapper == null ? new ObjectMapper() : objectMapper;
+        // 恢复重试调度器：daemon 单线程，仅用于"关系未落库"的重试投递，不阻塞分片 Worker
+        this.resumeRetryScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "subprocess-resume-retry");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    /** 方法说明：优雅关闭恢复重试调度器（应用停机时调用；daemon 线程不阻塞 JVM，但显式关闭更干净）。 */
+    @Override
+    public void close() {
+        resumeRetryScheduler.shutdownNow();
+        log.info("子流程恢复重试调度器已关闭");
+    }
+
+    /** 方法说明：注入流程实例服务，用于启动子流程实例（setter 注入打破循环依赖）。 */
+    public void setWorkflowInstanceService(WorkflowInstanceService workflowInstanceService) {
+        this.workflowInstanceService = workflowInstanceService;
+    }
+
+    /** 方法说明：注入分片归属；绑定后恢复扫描只处理本节点归属的父实例（多节点防重复补启动）。 */
+    public void setShardOwnership(ShardOwnership shardOwnership) {
+        this.shardOwnership = shardOwnership;
+    }
+
+    /** 方法说明：注入命令解析器，用于把恢复命令投递到父流程分片 Worker（setter 注入打破循环依赖）。 */
+    public void setCommandResolver(CommandResolver commandResolver) {
+        this.commandResolver = commandResolver;
+    }
+
+    /** 方法说明：注入内存节点状态管理器，用于撤回复活时识别陈旧异步完成回调。 */
+    public void setNodeStateContainerManager(com.workflow.runtime.cache.NodeStateContainerManager manager) {
+        this.nodeStateContainerManager = manager;
+    }
+
+    /** 方法说明：注入未刷盘变更缓存，用于异步窗口内判断子流程是否已被撤回复活。 */
+    public void setPendingChangeStore(com.workflow.runtime.cache.PendingChangeStore pendingChangeStore) {
+        this.pendingChangeStore = pendingChangeStore;
+    }
+
+    /** 方法说明：注入撤回台账存储，供进程重启或 Caffeine 淘汰后识别已被撤回的旧完成事件 LSN。 */
+    public void setRecallRecordStore(com.workflow.runtime.recall.RecallRecordStore recallRecordStore) {
+        this.recallRecordStore = recallRecordStore;
+    }
+
+    /** 方法说明：登记已启动或被撤回复活的子流程实例，保证后续再次完成时正确发出回调。 */
+    public void registerChildInstance(long childInstanceId) {
+        childInstances.put(childInstanceId, Boolean.TRUE);
+    }
+
+    /** 方法说明：登记子流程被撤回复活：保留子流程标记、抑制旧 LSN 回调并在再次终态前阻断陈旧恢复。 */
+    public void markChildRevived(long childInstanceId, long completedLsn) {
+        childInstances.put(childInstanceId, Boolean.TRUE);
+        revivedChildrenPendingCompletion.put(childInstanceId, Boolean.TRUE);
+        if (completedLsn > 0) {
+            suppressedCompletionLsn.put(childInstanceId, completedLsn);
+        }
+        log.debug("登记子流程已撤回复活 childInstanceId={} suppressedLsn={}", childInstanceId, completedLsn);
+    }
+
+    /** 方法说明：登记被撤回复活的子流程旧完成 WAL LSN，阻断陈旧完成事件误唤醒父流程。 */
+    public void suppressCompletion(long childInstanceId, long completedLsn) {
+        revivedChildrenPendingCompletion.put(childInstanceId, Boolean.TRUE);
+        if (completedLsn > 0) {
+            suppressedCompletionLsn.put(childInstanceId, completedLsn);
+        }
+        log.debug("登记子流程旧终态完成回调抑制 childInstanceId={} suppressedLsn={}", childInstanceId, completedLsn);
+    }
+
+    /** 方法说明：失败回滚时清理登记的抑制 LSN，避免误伤后续正常完成回调。 */
+    public void clearSuppressedCompletion(long childInstanceId, long completedLsn) {
+        revivedChildrenPendingCompletion.invalidate(childInstanceId);
+        suppressedCompletionLsn.asMap().remove(childInstanceId, completedLsn);
+    }
+
+    private boolean isCompletionSuppressed(Long childInstanceId, Long triggerLsn) {
+        if (revivedChildrenPendingCompletion.getIfPresent(childInstanceId) != null) {
+            return true;
+        }
+        Long suppressed = suppressedCompletionLsn.getIfPresent(childInstanceId);
+        if (suppressed != null && suppressed > 0 && triggerLsn != null && triggerLsn <= suppressed) {
+            return true;
+        }
+        if (isChildCurrentlyCanceled(childInstanceId)) {
+            return true;
+        }
+        // 跨进程重启/Caffeine 淘汰兜底：回源撤回台账校验该 triggerLsn 是否属于已撤回的旧完成周期
+        return recallRecordStore != null
+                && triggerLsn != null
+                && triggerLsn > 0
+                && recallRecordStore.isCompletionLsnRecalled(childInstanceId, triggerLsn);
+    }
+
+    private boolean isChildCurrentlyCanceled(Long childInstanceId) {
+        if (childInstanceId == null) {
+            return false;
+        }
+        if (nodeStateContainerManager != null) {
+            Optional<String> holderStatus = nodeStateContainerManager.status(childInstanceId);
+            if (holderStatus.isPresent()) {
+                return "CANCELED".equalsIgnoreCase(holderStatus.get());
+            }
+        }
+        if (pendingChangeStore != null) {
+            List<ChangeSet> pending = pendingChangeStore.getAll(childInstanceId);
+            for (int i = pending.size() - 1; i >= 0; i--) {
+                var sc = pending.get(i).getInstanceStatusChange();
+                if (sc != null && sc.newStatus() != null) {
+                    return "CANCELED".equalsIgnoreCase(sc.newStatus());
+                }
+            }
+        }
+        if (instanceRepository != null) {
+            return instanceRepository.findById(childInstanceId)
+                    .map(WorkflowInstanceView::status)
+                    .map("CANCELED"::equalsIgnoreCase)
+                    .orElse(false);
+        }
+        return false;
+    }
+
+    // ==================== 启动编排 ====================
+
+    /**
+     * 方法说明：父流程 ChangeSet 持久化前落实子流程启动意图：
+     * 解析目标 key、校验深度、预生成子实例 ID、登记 CREATED 关系并把父 Token 置为挂起。
+     *
+     * @return 待 WAL 确认后逐个启动的子流程发起请求；解析结果为空（动态解析器返回 0 个 key）
+     *         时按"本次不启动，父流程直接继续"处理，由 launchChildren 提交推进命令。
+     */
+    public List<StartSubProcessRequest> prepareLaunches(
+            ChangeSet changeSet, ExecutionToken parentToken, WorkflowInstanceView parentView,
+            Map<String, Object> parentVariables) {
+        List<StartSubProcessRequest> pending = new ArrayList<>();
+        Map<Long, ExecutionToken> tokenById = new LinkedHashMap<>();
+        if (parentToken != null) {
+            tokenById.put(parentToken.tokenId(), parentToken);
+        }
+        for (ExecutionToken snapshot : changeSet.getTokenSnapshots()) {
+            if (snapshot != null) {
+                tokenById.put(snapshot.tokenId(), snapshot);
+            }
+        }
+        Set<Long> waitingTokenIds = new LinkedHashSet<>();
+        for (SubProcessLaunchChange launch : changeSet.getSubProcessLaunches()) {
+            ExecutionToken targetToken = resolveLaunchToken(launch, tokenById, parentToken);
+            if (targetToken == null) {
+                throw new IllegalStateException("无法定位子流程所属 Token nodeKey=" + launch.nodeDefKey());
+            }
+            long targetTokenId = targetToken.tokenId();
+            long targetNodeId = nodeIdFor(targetTokenId, launch.nodeDefKey());
+            CompiledDefinition definition = resolveDefinition(parentView);
+            if (definition == null) {
+                throw new IllegalStateException("父流程定义未注册 processDefId=" + parentView.processDefId());
+            }
+            SubProcessNodeConfig config = definition.graph().node(launch.nodeDefKey())
+                    .map(node -> node.subProcessConfig())
+                    .orElse(null);
+            if (config == null || !config.isInstanceMode()) {
+                throw new IllegalStateException(
+                        "子流程节点未配置独立实例模式 nodeKey=" + launch.nodeDefKey());
+            }
+            List<String> keys = resolveKeys(config, launch.nodeDefKey(), parentView, parentVariables);
+            int childDepth = parentView.subProcessDepth() + 1;
+            if (childDepth > maxDepth) {
+                throw new IllegalArgumentException("子流程嵌套深度超过上限 maxDepth=" + maxDepth
+                        + " nodeKey=" + launch.nodeDefKey());
+            }
+            for (String key : keys) {
+                ProcessDefinitionEntity target = resolveTargetDefinition(key);
+                long childInstanceId = instanceIdGenerator.getAsLong();
+                changeSet.addSubProcessRelationChange(SubProcessRelationChange.created(
+                        childInstanceId,
+                        parentView.instanceId(),
+                        targetTokenId,
+                        targetNodeId,
+                        launch.nodeDefKey(),
+                        target.getId(),
+                        target.getVersion(),
+                        key,
+                        config.completionCondition(),
+                        config.requiredCount(),
+                        config.onErrorPolicy(),
+                        config.writebackVariables()));
+                pending.add(new StartSubProcessRequest(
+                        childInstanceId, target.getId(), target.getVersion(), parentView.startedBy(),
+                        parentVariables, parentView.instanceId(), targetTokenId,
+                        targetNodeId,
+                        launch.nodeDefKey(), childDepth));
+            }
+            if (!keys.isEmpty()) {
+                waitingTokenIds.add(targetTokenId);
+            }
+        }
+        // 只将真正进入 SUBPROCESS 节点的分支 Token 置 WAITING；绝不误伤同一批并行的审批分支
+        for (Long waitingTokenId : waitingTokenIds) {
+            ExecutionToken token = tokenById.get(waitingTokenId);
+            if (token != null) {
+                changeSet.addTokenSnapshot(token.withTokenState(TokenState.WAITING));
+            }
+        }
+        return pending;
+    }
+
+    /** 按启动意图携带的 tokenId 精确定位触发子流程的分支 Token；兼容旧 2 参意图按当前节点 key 回退匹配。 */
+    private static ExecutionToken resolveLaunchToken(
+            SubProcessLaunchChange launch, Map<Long, ExecutionToken> tokenById, ExecutionToken fallback) {
+        if (launch.tokenId() != null) {
+            ExecutionToken exact = tokenById.get(launch.tokenId());
+            if (exact != null) {
+                return exact;
+            }
+        }
+        ExecutionToken leafMatch = null;
+        ExecutionToken anyMatch = null;
+        for (ExecutionToken candidate : tokenById.values()) {
+            if (launch.nodeDefKey().equals(candidate.currentNodeKey())) {
+                if (anyMatch == null) {
+                    anyMatch = candidate;
+                }
+                if (candidate.childTokenIds() == null || candidate.childTokenIds().isEmpty()) {
+                    leafMatch = candidate;
+                    break;
+                }
+            }
+        }
+        return leafMatch != null ? leafMatch : (anyMatch != null ? anyMatch : fallback);
+    }
+
+    /**
+     * 方法说明：父流程 WAL 确认后启动全部子流程实例；单个子实例启动失败时把关系置 FAILED
+     * 并立即通知父流程按异常策略处理，避免父流程永久挂起。
+     */
+    public void launchChildren(List<StartSubProcessRequest> pending) {
+        for (StartSubProcessRequest request : pending) {
+            childInstances.put(request.instanceId(), Boolean.TRUE);
+            try {
+                if (workflowInstanceService == null) {
+                    throw new IllegalStateException("WorkflowInstanceService 未注入，无法启动子流程");
+                }
+                workflowInstanceService.startSubProcessInstance(request);
+                log.info("子流程实例启动完成 childInstanceId={} parentInstanceId={} processDefId={}",
+                        request.instanceId(), request.parentInstanceId(), request.processDefId());
+            } catch (RuntimeException error) {
+                log.error("子流程实例启动失败 childInstanceId={} parentInstanceId={} processDefId={}",
+                        request.instanceId(), request.parentInstanceId(), request.processDefId(), error);
+                markFailedAndNotifyParent(request, error.getMessage());
+            }
+        }
+    }
+
+    /** 方法说明：子实例启动失败时直接置关系 FAILED（补偿动作，不阻塞父流程）并回调父流程。 */
+    private void markFailedAndNotifyParent(StartSubProcessRequest request, String reason) {
+        try {
+            relationMapper.markTerminal(request.instanceId(), "FAILED", LocalDateTime.now());
+            Command resume = new Command();
+            resume.setAction(ActionType.SUB_PROCESS_RESUME);
+            resume.setInstanceId(request.parentInstanceId());
+            resume.setNodeId(request.parentActivityId());
+            resume.setTokenId(request.parentTokenId());
+            resume.setCommandId("sub-resume-failed-" + request.instanceId());
+            resume.getExtra().put(EXTRA_CHILD_INSTANCE_ID, request.instanceId());
+            resume.getExtra().put(EXTRA_CHILD_STATUS, "FAILED");
+            resume.getExtra().put("subProcessFailureReason", reason);
+            submitResume(resume);
+        } catch (RuntimeException notifyError) {
+            log.error("子流程启动失败后的回调父流程动作失败 childInstanceId={} parentInstanceId={}",
+                    request.instanceId(), request.parentInstanceId(), notifyError);
+        }
+    }
+
+    /** 方法说明：把恢复命令提交到父流程分片 Worker（内部命令，路由信息已齐全）。 */
+    public void submitResume(Command resume) {
+        if (commandResolver == null) {
+            log.warn("协调器未注入命令解析器，跳过恢复命令提交 commandId={}", resume.getCommandId());
+            return;
+        }
+        commandResolver.resolve(resume);
+    }
+
+    /** 恢复命令 extra 中的重试计数字段（内部约定）。 */
+    private static final String RETRY_COUNT_KEY = "subProcessResumeRetryCount";
+
+    /** 方法说明：读取恢复命令当前重试次数（缺省 0）。 */
+    private int retryAttempt(Command command) {
+        Object raw = command.getExtra().get(RETRY_COUNT_KEY);
+        return raw instanceof Number number ? number.intValue() : 0;
+    }
+
+    /** 方法说明：关系未落库时安排延迟重试——重建恢复命令（新 commandId 避开幂等守卫），
+     *  按退避间隔投递到父流程分片；超限记录 ERROR（父流程保持 WAITING，可人工介入）。 */
+    private void scheduleResumeRetry(Command original, int attempt) {
+        if (attempt >= MAX_RESUME_RETRIES) {
+            log.error("子流程恢复重试耗尽，父流程保持等待需人工处理 childInstanceId={} parentInstanceId={}",
+                    original.getExtra().get(EXTRA_CHILD_INSTANCE_ID), original.getInstanceId());
+            return;
+        }
+        long delay = RESUME_RETRY_BASE_DELAY_MS * (attempt + 1);
+        resumeRetryScheduler.schedule(() -> {
+            try {
+                Command retry = new Command();
+                retry.setAction(ActionType.SUB_PROCESS_RESUME);
+                retry.setInstanceId(original.getInstanceId());
+                retry.setNodeId(original.getNodeId());
+                retry.setTokenId(original.getTokenId());
+                retry.setCommandId("sub-resume-retry-" + original.getInstanceId() + "-" + (attempt + 1));
+                retry.getExtra().putAll(original.getExtra());
+                retry.getExtra().put(RETRY_COUNT_KEY, attempt + 1);
+                submitResume(retry);
+            } catch (RuntimeException error) {
+                log.error("子流程恢复重试投递失败 childInstanceId={} attempt={}",
+                        original.getExtra().get(EXTRA_CHILD_INSTANCE_ID), attempt + 1, error);
+            }
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    // ==================== 完成回调 ====================
+
+    /** 恢复决策：条件是否满足、父流程去向、待持久化的关系终态与变量回写。 */
+    public record ResumeDecision(
+            SubProcessRelationChange terminalRelation,
+            String moveTo,
+            boolean terminateParent,
+            Map<String, Object> writebackVariables) {
+        public boolean keepWaiting() {
+            return terminalRelation != null && (moveTo == null || moveTo.isBlank()) && !terminateParent;
+        }
+    }
+
+    /**
+     * 方法说明：判定"子流程任务退回/跳转到主流程"——目标节点不在子定义、但存在于父定义时，
+     * 返回父流程目标节点 key（子实例将以终态结束并把控制权交回父流程）；否则返回 null（子流程内普通跳转）。
+     */
+    public String resolveParentReturnTarget(Long childInstanceId, String targetNodeKey,
+                                            CompiledDefinition childDefinition) {
+        if (childInstanceId == null || targetNodeKey == null || targetNodeKey.isBlank()) {
+            return null;
+        }
+        // 目标在子定义内 → 子流程内部跳转，与主流程无关
+        if (childDefinition != null && childDefinition.graph().node(targetNodeKey).isPresent()) {
+            return null;
+        }
+        SubProcessRelationEntity relation = relationMapper.findByChildInstance(childInstanceId);
+        if (relation == null || relation.getParentInstanceId() == null) {
+            return null;
+        }
+        WorkflowInstanceView parentView = instanceRepository.findById(relation.getParentInstanceId()).orElse(null);
+        if (parentView == null || parentView.processDefId() == null) {
+            return null;
+        }
+        // 目标必须在父定义中存在，否则视为非法目标（保持原有报错路径，避免把子流程移动进未知节点）
+        return registry.find(parentView.processDefId(), parentView.definitionVersion())
+                .filter(parentDefinition -> parentDefinition.graph().node(targetNodeKey).isPresent())
+                .map(parentDefinition -> targetNodeKey)
+                .orElse(null);
+    }
+
+    /**
+     * 方法说明：SUB_PROCESS_RESUME 命令调度前计算父流程去向（只读，不做任何持久化）：
+     * 把完成子流程置为终态 → 按完成条件与异常策略判定 → 解析父流程下一节点 → 读取回写变量。
+     */
+    public ResumeDecision prepareResume(Command command, WorkflowInstanceView parentView) {
+        Long childInstanceId = asLong(command.getExtra().get(EXTRA_CHILD_INSTANCE_ID));
+        Long triggerLsn = asLong(command.getExtra().get(EXTRA_CHILD_TRIGGER_LSN));
+        if (childInstanceId != null && isCompletionSuppressed(childInstanceId, triggerLsn)) {
+            log.debug("忽略已被撤回复活的子流程旧完成回调 childInstanceId={} triggerLsn={}",
+                    childInstanceId, triggerLsn);
+            return new ResumeDecision(null, "", false, Map.of());
+        }
+        String childStatus = String.valueOf(command.getExtra().getOrDefault(EXTRA_CHILD_STATUS, "COMPLETED"));
+        SubProcessRelationEntity relation = childInstanceId == null ? null
+                : relationMapper.findByChildInstance(childInstanceId);
+        if (relation == null) {
+            // 关系尚未落库（父侧启动 ChangeSet 的异步刷盘窗口，子流程极快完成时出现）：
+            // 不能永久放弃——父 Token 已在 launch 时置 WAITING，这里只安排延迟重试投递恢复命令，
+            // 关系一旦落库重试即命中；本次返回空决策（父 Token 保持等待）。
+            scheduleResumeRetry(command, retryAttempt(command));
+            log.warn("子流程恢复命令暂未定位父子关系（安排重试） childInstanceId={} parentInstanceId={} attempt={}",
+                    childInstanceId, parentView == null ? null : parentView.instanceId(), retryAttempt(command));
+            return new ResumeDecision(null, "", false, Map.of());
+        }
+        if ("RECALLED".equalsIgnoreCase(relation.getStatus())) {
+            log.debug("子流程关系已被标记为 RECALLED，忽略完成恢复命令 childInstanceId={} parentInstanceId={}",
+                    childInstanceId, relation.getParentInstanceId());
+            return new ResumeDecision(null, "", false, Map.of());
+        }
+        LocalDateTime now = LocalDateTime.now();
+        SubProcessRelationChange terminal = new SubProcessRelationChange(
+                relation.getId(), relation.getParentInstanceId(), relation.getParentTokenId(),
+                relation.getParentNodeId(), relation.getParentNodeDefKey(), relation.getChildInstanceId(),
+                relation.getChildProcessDefId(), relation.getChildProcessDefVersion(),
+                relation.getChildProcessKey(),
+                parseCondition(relation.getCompletionCondition()),
+                relation.getRequiredCount() == null ? 1 : relation.getRequiredCount(),
+                parsePolicy(relation.getOnErrorPolicy()),
+                parseStringList(relation.getWritebackVariablesJson()),
+                normalizeChildStatus(childStatus), now, now);
+
+        // 当前关系状态基线 + 本次终态合并后判定（已撤回 RECALLED 的历史子流程不再计入本次汇聚配额）
+        Map<Long, String> statuses = new HashMap<>();
+        relationMapper.findByParentNode(relation.getParentInstanceId(), relation.getParentNodeId())
+                .forEach(row -> {
+                    if (!"RECALLED".equals(row.getStatus())) {
+                        statuses.put(row.getChildInstanceId(), row.getStatus());
+                    }
+                });
+        statuses.put(terminal.childInstanceId(), terminal.status());
+
+        boolean terminateParent = evaluate(terminal, statuses);
+        if (terminateParent) {
+            return new ResumeDecision(terminal, "", true, Map.of());
+        }
+        // 显式退回/跳转到主流程：父目标节点优先于完成条件（控制权交回父流程是命令语义本身）
+        String parentReturnTarget = String.valueOf(
+                command.getExtra().getOrDefault(EXTRA_PARENT_RETURN_TARGET, ""));
+        String moveTo;
+        if (!parentReturnTarget.isBlank()) {
+            moveTo = parentReturnTarget;
+        } else {
+            moveTo = evaluateConditionSatisfied(terminal, statuses)
+                    ? resolveNextNode(parentView, relation.getParentNodeDefKey())
+                    : "";
+        }
+        Map<String, Object> writeback = resolveWriteback(terminal, parentView);
+        return new ResumeDecision(terminal, moveTo, false, writeback);
+    }
+
+    /** 方法说明：异常策略判定——任一子流程 TERMINATED/FAILED 且策略为 TERMINATE_PARENT 时终止父流程。 */
+    private boolean evaluate(SubProcessRelationChange terminal, Map<Long, String> statuses) {
+        if (terminal.onErrorPolicy() != SubProcessErrorPolicy.TERMINATE_PARENT) {
+            return false;
+        }
+        return statuses.values().stream().anyMatch(status -> "TERMINATED".equals(status) || "FAILED".equals(status));
+    }
+
+    /** 方法说明：完成条件判定——按策略把子流程状态折算为完成个数并与条件比较。 */
+    private boolean evaluateConditionSatisfied(SubProcessRelationChange terminal, Map<Long, String> statuses) {
+        long total = statuses.size();
+        long completed = statuses.values().stream()
+                .filter(status -> "COMPLETED".equals(status)
+                        || ("TERMINATED".equals(status) || "FAILED".equals(status))
+                        && terminal.onErrorPolicy() == SubProcessErrorPolicy.CONTINUE)
+                .count();
+        if (completed == 0) {
+            return false;
+        }
+        return switch (terminal.completionCondition()) {
+            case ALL -> completed >= total;
+            case ANY -> true;
+            case M_OF_N -> completed >= terminal.requiredCount();
+        };
+    }
+
+    /** 方法说明：按父流程定义解析子流程节点 APPROVED 出口，缺失时回退任意 END 节点。 */
+    private String resolveNextNode(WorkflowInstanceView parentView, String nodeDefKey) {
+        CompiledDefinition definition = resolveDefinition(parentView);
+        if (definition == null) {
+            return "";
+        }
+        return RouteTableReader.unconditionalTarget(nodeDefKey, definition.routeTable())
+                .or(() -> RouteTableReader.rejectTarget(nodeDefKey, definition.routeTable()))
+                .or(() -> definition.graph().nodes().values().stream()
+                        .filter(node -> node.nodeType() == NodeType.END)
+                        .map(node -> node.nodeDefKey())
+                        .findFirst())
+                .orElse("");
+    }
+
+    /** 方法说明：读取子流程终态变量并按 writeback 配置合并为父流程变量变更。 */
+    private Map<String, Object> resolveWriteback(SubProcessRelationChange terminal, WorkflowInstanceView parentView) {
+        if (terminal.writebackVariables().isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> childVariables = new HashMap<>();
+        instanceRepository.findById(terminal.childInstanceId())
+                .ifPresent(view -> childVariables.putAll(view.variables()));
+        if (formVariableMapper != null) {
+            formVariableMapper.selectByInstanceId(terminal.childInstanceId())
+                    .forEach(row -> childVariables.put(row.getVarKey(),
+                            VariableCodec.decode(row.getVarValue())));
+        }
+        // 叠加 WAL 已确认但 WriteBuffer 尚未刷盘的子流程变量（包括子流程最后一步审批提交的变量），
+        // 避免异步刷盘窗口内父流程回写漏掉刚写入的表单变量，导致紧随其后的网关求值不到变量。
+        if (pendingChangeStore != null) {
+            pendingChangeStore.getAll(terminal.childInstanceId()).forEach(cs -> {
+                if (cs.getInstanceStartChange() != null) {
+                    childVariables.putAll(cs.getInstanceStartChange().variables());
+                }
+                cs.getFormVarChanges().values().forEach(change -> {
+                    if (change.newValue() == null) {
+                        childVariables.remove(change.key());
+                    } else {
+                        childVariables.put(change.key(), VariableCodec.decode(change.newValue()));
+                    }
+                });
+            });
+        }
+        Map<String, Object> writeback = new HashMap<>();
+        for (String name : terminal.writebackVariables()) {
+            Object value = childVariables.get(name);
+            if (value != null) {
+                writeback.put(name, value);
+            }
+        }
+        log.debug("子流程变量回写 childInstanceId={} variables={}", terminal.childInstanceId(), writeback.keySet());
+        return writeback;
+    }
+
+    // ==================== 终态事件 ====================
+
+    /**
+     * 方法说明：实例进入终态时若其属于某个子流程（父链路非空），向事件 Outbox 追加
+     * SUB_PROCESS_COMPLETED 事件，供监听器把恢复命令投递给父流程分片。
+     */
+    public void maybeEmitCompletionEvent(Long instanceId, String terminalStatus, ChangeSet changeSet) {
+        maybeEmitCompletionEvent(instanceId, terminalStatus, changeSet, null);
+    }
+
+    /** 方法说明：带"父流程目标节点"的终态事件重载——子流程退回/跳转到主流程时随事件带回目标。 */
+    public void maybeEmitCompletionEvent(Long instanceId, String terminalStatus, ChangeSet changeSet,
+                                         String parentTargetNodeKey) {
+        if (instanceId == null || changeSet == null) {
+            return;
+        }
+        // 非子流程实例（绝大多数）直接跳过，零 DB；内存未命中回退实例表确认（有界淘汰后仍正确）。
+        if (childInstances.getIfPresent(instanceId) == null) {
+            return;
+        }
+        WorkflowInstanceView instance = instanceRepository.findById(instanceId).orElse(null);
+        if (instance == null) {
+            return;
+        }
+        emitCompletionEvent(instanceId, terminalStatus, changeSet,
+                instance.parentProcessInstanceId(), instance.parentActivityId(), parentTargetNodeKey);
+    }
+
+    /** 方法说明：按已知父链路直接发出子流程终态事件（启动即终态等实例行尚未落库的场景）。 */
+    public void emitCompletionEvent(Long instanceId, String terminalStatus, ChangeSet changeSet,
+                                    Long parentInstanceId, Long parentActivityId) {
+        emitCompletionEvent(instanceId, terminalStatus, changeSet, parentInstanceId, parentActivityId, null);
+    }
+
+    /** 方法说明：按已知父链路直接发出子流程终态事件；parentTargetNodeKey 非空表示退回/跳转到主流程。 */
+    public void emitCompletionEvent(Long instanceId, String terminalStatus, ChangeSet changeSet,
+                                    Long parentInstanceId, Long parentActivityId, String parentTargetNodeKey) {
+        if (instanceId == null || changeSet == null || parentInstanceId == null || parentActivityId == null) {
+            return;
+        }
+        // 新终态事件发出时解除“尚未再次完成”阻断，仍保留 suppressedCompletionLsn 按旧 LSN 屏蔽陈旧回调
+        revivedChildrenPendingCompletion.invalidate(instanceId);
+        // 只有正常完成（COMPLETED）算成功；撤回/终止/驳回等异常终态统一折算为 TERMINATED
+        String status = "COMPLETED".equalsIgnoreCase(terminalStatus) ? "COMPLETED" : "TERMINATED";
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("parentInstanceId", parentInstanceId);
+        payload.put("parentNodeId", parentActivityId);
+        payload.put("childInstanceId", instanceId);
+        payload.put("childStatus", status);
+        if (parentTargetNodeKey != null && !parentTargetNodeKey.isBlank()) {
+            payload.put(EXTRA_PARENT_RETURN_TARGET, parentTargetNodeKey);
+        }
+        changeSet.addEventChange(new EventChange(
+                EVENT_SUB_PROCESS_COMPLETED, instanceId, parentActivityId,
+                List.of(parentInstanceId), payload));
+        log.debug("子流程终态事件入 Outbox childInstanceId={} parentInstanceId={} status={} parentTarget={}",
+                instanceId, parentInstanceId, status, parentTargetNodeKey);
+    }
+
+    // ==================== 启动恢复 ====================
+
+    /** 方法说明：启动恢复扫描：1) 关系已落库但子实例未创建的孤儿记录补启动；
+     * 2) 子实例已终态但恢复命令丢失/失败的挂起关系补投恢复命令（幂等）。
+     *
+     * <p><b>多节点安全</b>：扫描按"父实例归属本节点"过滤（未注入 ShardOwnership 时不过滤）——
+     * 只有父实例的归属节点才补启动/补投，避免多节点同时启动同一子实例（重复建任务）。
+     * 分页采用键集（id &gt; afterId）遍历全表，防止他节点记录占满 LIMIT 导致本节点孤儿漏扫。</p> */
+    public void reconcileOrphans() {
+        int started = 0;
+        int skippedForeign = 0;
+        long afterId = 0L;
+        for (int page = 0; page < MAX_RECONCILE_PAGES; page++) {
+            List<SubProcessRelationEntity> orphans =
+                    relationMapper.findOrphanCreatedAfterId(afterId, RECONCILE_PAGE_SIZE);
+            if (orphans.isEmpty()) {
+                break;
+            }
+            afterId = orphans.getLast().getId();
+            for (SubProcessRelationEntity orphan : orphans) {
+                if (!isLocalParent(orphan.getParentInstanceId())) {
+                    skippedForeign++;
+                    continue;
+                }
+                started += startOrphan(orphan);
+            }
+            if (orphans.size() < RECONCILE_PAGE_SIZE) {
+                break;
+            }
+        }
+        if (started > 0 || skippedForeign > 0) {
+            log.info("孤儿子流程关系扫描完成 补启动={} 跳过他节点={}", started, skippedForeign);
+        }
+        int resumed = 0;
+        int skippedForeignResume = 0;
+        afterId = 0L;
+        for (int page = 0; page < MAX_RECONCILE_PAGES; page++) {
+            List<SubProcessRelationEntity> stuck =
+                    relationMapper.findCreatedWithTerminalChildAfterId(afterId, RECONCILE_PAGE_SIZE);
+            if (stuck.isEmpty()) {
+                break;
+            }
+            afterId = stuck.getLast().getId();
+            for (SubProcessRelationEntity relation : stuck) {
+                if (!isLocalParent(relation.getParentInstanceId())) {
+                    skippedForeignResume++;
+                    continue;
+                }
+                resumed += submitResumeRecovered(relation);
+            }
+            if (stuck.size() < RECONCILE_PAGE_SIZE) {
+                break;
+            }
+        }
+        if (resumed > 0 || skippedForeignResume > 0) {
+            log.info("子流程挂起关系扫描完成 补投恢复={} 跳过他节点={}", resumed, skippedForeignResume);
+        }
+    }
+
+    /** 方法说明：补启动单个孤儿关系；父实例视图缺失或启动失败只记日志，不中断整轮扫描。 */
+    private int startOrphan(SubProcessRelationEntity orphan) {
+        childInstances.put(orphan.getChildInstanceId(), Boolean.TRUE);
+        try {
+            WorkflowInstanceView parentView = instanceRepository.findById(orphan.getParentInstanceId())
+                    .orElse(null);
+            if (parentView == null) {
+                log.warn("孤儿子流程关系的父实例不存在，跳过 childInstanceId={}", orphan.getChildInstanceId());
+                return 0;
+            }
+            workflowInstanceService.startSubProcessInstance(new StartSubProcessRequest(
+                    orphan.getChildInstanceId(), orphan.getChildProcessDefId(),
+                    orphan.getChildProcessDefVersion(), orphan.getParentInstanceId(),
+                    parentView.variables(), orphan.getParentInstanceId(), orphan.getParentTokenId(),
+                    orphan.getParentNodeId(), orphan.getParentNodeDefKey(), parentView.subProcessDepth() + 1));
+            return 1;
+        } catch (RuntimeException error) {
+            log.error("孤儿子流程补启动失败 childInstanceId={}", orphan.getChildInstanceId(), error);
+            return 0;
+        }
+    }
+
+    /** 方法说明：为"子实例已终态但关系未收口"的挂起关系补投恢复命令（幂等 commandId）；
+     *  若子实例实为撤回取消（CANCELED），则将关系收敛为 RECALLED，严禁按 COMPLETED 误唤醒父流程。 */
+    private int submitResumeRecovered(SubProcessRelationEntity relation) {
+        WorkflowInstanceView childView = instanceRepository == null
+                ? null
+                : instanceRepository.findById(relation.getChildInstanceId()).orElse(null);
+        if (childView != null && "CANCELED".equalsIgnoreCase(childView.status())) {
+            try {
+                relationMapper.markTerminal(relation.getId(), "RECALLED", LocalDateTime.now());
+                log.info("恢复扫描发现子流程已撤回取消(CANCELED)，收敛关系为 RECALLED 并跳过恢复 childInstanceId={} parentInstanceId={}",
+                        relation.getChildInstanceId(), relation.getParentInstanceId());
+            } catch (RuntimeException error) {
+                log.warn("收敛已取消子流程关系状态为 RECALLED 失败 childInstanceId={}",
+                        relation.getChildInstanceId(), error);
+            }
+            return 0;
+        }
+        String resolvedChildStatus = (childView != null && childView.status() != null)
+                ? ("COMPLETED".equalsIgnoreCase(childView.status()) ? "COMPLETED" : "TERMINATED")
+                : "COMPLETED";
+        Command resume = new Command();
+        resume.setAction(ActionType.SUB_PROCESS_RESUME);
+        resume.setInstanceId(relation.getParentInstanceId());
+        resume.setNodeId(relation.getParentNodeId());
+        resume.setTokenId(relation.getParentTokenId());
+        resume.setCommandId("sub-resume-recover-" + relation.getChildInstanceId());
+        resume.getExtra().put(EXTRA_CHILD_INSTANCE_ID, relation.getChildInstanceId());
+        resume.getExtra().put(EXTRA_CHILD_STATUS, resolvedChildStatus);
+        try {
+            submitResume(resume);
+            return 1;
+        } catch (RuntimeException error) {
+            log.error("挂起关系补投恢复命令失败 childInstanceId={} parentInstanceId={}",
+                    relation.getChildInstanceId(), relation.getParentInstanceId(), error);
+            return 0;
+        }
+    }
+
+    /** 方法说明：父实例是否归属本节点；未注入归属（单节点/测试）时视为本地（保持旧行为）。 */
+    private boolean isLocalParent(Long parentInstanceId) {
+        ShardOwnership ownership = shardOwnership;
+        return ownership == null || parentInstanceId == null || ownership.isLocalOwner(parentInstanceId);
+    }
+
+    // ==================== 工具 ====================
+
+    /** 方法说明：解析子流程目标 key 列表：配置了动态解析器时以其结果为准（可为空=本次不启动），
+     * 未配置解析器时使用静态 keys。 */
+    private List<String> resolveKeys(SubProcessNodeConfig config, String nodeDefKey,
+                                     WorkflowInstanceView parentView, Map<String, Object> variables) {
+        Optional<SubProcessResolver> resolver = resolverRegistry.find(config.resolverName());
+        if (resolver.isPresent()) {
+            List<String> resolved = resolver.get().resolve(new SubProcessResolutionContext(
+                    parentView.instanceId(), nodeDefKey, variables, config.keys(),
+                    parentView.processDefId(), parentView.definitionVersion()));
+            return resolved == null ? List.of() : List.copyOf(resolved);
+        }
+        return config.keys();
+    }
+
+    /** 方法说明：把流程 key 解析为定义实体：数字视为定义 ID，其余按业务 key 查最新启用版本。 */
+    private ProcessDefinitionEntity resolveTargetDefinition(String key) {
+        if (key == null || key.isBlank()) {
+            throw new IllegalArgumentException("子流程 key 不能为空");
+        }
+        Optional<ProcessDefinitionEntity> entity;
+        try {
+            long id = Long.parseLong(key.trim());
+            entity = definitionRepository.findById(id);
+        } catch (NumberFormatException notNumeric) {
+            entity = definitionRepository.findLatestActiveByKey(key.trim());
+        }
+        return entity.orElseThrow(() -> new IllegalArgumentException(
+                "子流程目标定义不存在 key=" + key));
+    }
+
+    /** 方法说明：按父实例绑定解析编译制品；未注册或视图缺失时返回 null。 */
+    private CompiledDefinition resolveDefinition(WorkflowInstanceView view) {
+        if (view == null || view.processDefId() == null) {
+            log.warn("子流程编排缺少父实例视图（实例行尚未落库且无待落库启动变更），无法解析定义");
+            return null;
+        }
+        return registry.find(view.processDefId(), view.definitionVersion()).orElse(null);
+    }
+
+    private SubProcessCompletionCondition parseCondition(String raw) {
+        try {
+            return SubProcessCompletionCondition.valueOf(raw);
+        } catch (IllegalArgumentException | NullPointerException error) {
+            // 关系表脏数据不阻断恢复，但必须可见（否则完成条件被静默降级为 ALL）
+            log.warn("子流程完成条件无法解析，按 ALL 兜底 raw={}", raw);
+            return SubProcessCompletionCondition.ALL;
+        }
+    }
+
+    private SubProcessErrorPolicy parsePolicy(String raw) {
+        try {
+            return SubProcessErrorPolicy.valueOf(raw);
+        } catch (IllegalArgumentException | NullPointerException error) {
+            // 异常策略无法解析时按 WAIT 兜底（最保守：不误终止父流程），WARN 便于发现脏数据
+            log.warn("子流程异常策略无法解析，按 WAIT 兜底 raw={}", raw);
+            return SubProcessErrorPolicy.WAIT;
+        }
+    }
+
+    private List<String> parseStringList(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            return objectMapper.readValue(json, STRING_LIST_TYPE);
+        } catch (Exception error) {
+            log.warn("子流程回写变量列表解析失败，按空处理 json={}", json);
+            return List.of();
+        }
+    }
+
+    private String normalizeChildStatus(String raw) {
+        if ("TERMINATED".equalsIgnoreCase(raw) || "FAILED".equalsIgnoreCase(raw)) {
+            return raw.toUpperCase(Locale.ROOT);
+        }
+        return "COMPLETED";
+    }
+
+    private Long asLong(Object value) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        if (value != null) {
+            try {
+                return Long.parseLong(String.valueOf(value));
+            } catch (NumberFormatException notNumeric) {
+                // key 形如 "childFlow" 的静态引用解析路径，非数字属正常分支；DEBUG 供排障
+                log.debug("子流程 key 非数字，按业务 key 解析 value={}", value);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** 方法说明：与 Workflow Kernel nodeIdFor 一致的节点聚合 ID 推导。 */
+    private long nodeIdFor(long tokenId, String nodeKey) {
+        return NodeIdCodec.nodeIdFor(tokenId, nodeKey);
+    }
+
+    /** 方法说明：暴露定义仓库给测试装配独立协调器实例；生产代码不应绕过协调器。 */
+    ProcessDefinitionRepository definitionRepositoryForTest() {
+        return definitionRepository;
+    }
+}

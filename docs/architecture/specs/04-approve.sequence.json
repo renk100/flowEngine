@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "审批通过（POST /tasks/{taskId}/approve）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      880
+    ],
+    "column_fit": "spread",
+    "views": [
+      {
+        "id": "guard",
+        "label": "幂等与路由",
+        "focus": [
+          "client",
+          "api",
+          "guard",
+          "shard"
+        ],
+        "note": "同一 commandId 只执行一次，路由补全把 taskId 映射为实例与节点。"
+      },
+      {
+        "id": "decide",
+        "label": "签核决策",
+        "focus": [
+          "shard",
+          "kernel",
+          "approval",
+          "planner"
+        ],
+        "note": "Planner 在节点状态副本上评估会签/或签/比例签，产出终态意图。"
+      },
+      {
+        "id": "commit",
+        "label": "提交与推进",
+        "focus": [
+          "executor",
+          "kernel",
+          "wal"
+        ],
+        "note": "意图落成 ChangeSet，信号推进到下一节点，WAL 确认后返回。"
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "调用方",
+      "sublabel": "审批人"
+    },
+    {
+      "id": "api",
+      "type": "frontend",
+      "label": "Controller",
+      "sublabel": "approve"
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "Guard",
+      "sublabel": "幂等"
+    },
+    {
+      "id": "shard",
+      "type": "backend",
+      "label": "Shard",
+      "sublabel": "单写者"
+    },
+    {
+      "id": "kernel",
+      "type": "backend",
+      "label": "Kernel",
+      "sublabel": "schedule"
+    },
+    {
+      "id": "approval",
+      "type": "backend",
+      "label": "ApprovalRT",
+      "sublabel": "审批运行时"
+    },
+    {
+      "id": "planner",
+      "type": "backend",
+      "label": "Planner",
+      "sublabel": "签核策略"
+    },
+    {
+      "id": "executor",
+      "type": "backend",
+      "label": "Executor",
+      "sublabel": "落 ChangeSet"
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "WAL",
+      "sublabel": "ACK"
+    }
+  ],
+  "segments": [
+    {
+      "from": 150,
+      "to": 282,
+      "label": "接入与幂等"
+    },
+    {
+      "from": 300,
+      "to": 494,
+      "label": "节点决策"
+    },
+    {
+      "from": 512,
+      "to": 620,
+      "label": "内核推进"
+    },
+    {
+      "from": 636,
+      "to": 776,
+      "label": "提交与确认"
+    }
+  ],
+  "messages": [
+    {
+      "id": "post-approve",
+      "from": "client",
+      "to": "api",
+      "y": 182,
+      "label": "POST /tasks/{id}/approve",
+      "variant": "emphasis"
+    },
+    {
+      "id": "guard",
+      "from": "api",
+      "to": "guard",
+      "y": 220,
+      "label": "guard(commandId, payloadHash)",
+      "variant": "security"
+    },
+    {
+      "id": "guard-ok",
+      "from": "guard",
+      "to": "api",
+      "y": 258,
+      "label": "幂等通过",
+      "variant": "return"
+    },
+    {
+      "id": "submit",
+      "from": "api",
+      "to": "shard",
+      "y": 296,
+      "label": "resolve(Command) + submit"
+    },
+    {
+      "id": "submit-direct",
+      "from": "shard",
+      "to": "kernel",
+      "y": 372,
+      "label": "submitDirect",
+      "variant": "emphasis"
+    },
+    {
+      "id": "dispatch",
+      "from": "kernel",
+      "to": "approval",
+      "y": 410,
+      "label": "dispatch 当前节点"
+    },
+    {
+      "id": "plan",
+      "from": "approval",
+      "to": "planner",
+      "y": 448,
+      "label": "plan(状态副本, commands)"
+    },
+    {
+      "id": "plan-return",
+      "from": "planner",
+      "to": "approval",
+      "y": 486,
+      "label": "任务/节点终态意图",
+      "variant": "return"
+    },
+    {
+      "id": "execute",
+      "from": "approval",
+      "to": "executor",
+      "y": 524,
+      "label": "execute(intents)"
+    },
+    {
+      "id": "execute-return",
+      "from": "executor",
+      "to": "approval",
+      "y": 562,
+      "label": "ChangeSet",
+      "variant": "return"
+    },
+    {
+      "id": "signal",
+      "from": "approval",
+      "to": "kernel",
+      "y": 600,
+      "label": "ChangeSet + MOVE 下一节点",
+      "variant": "return"
+    },
+    {
+      "id": "wal",
+      "from": "shard",
+      "to": "wal",
+      "y": 640,
+      "label": "durable 提交（唯一 ACK）",
+      "variant": "security"
+    },
+    {
+      "id": "wal-ack",
+      "from": "wal",
+      "to": "shard",
+      "y": 678,
+      "label": "LSN 确认",
+      "variant": "return"
+    },
+    {
+      "id": "result",
+      "from": "shard",
+      "to": "api",
+      "y": 716,
+      "label": "受理结果",
+      "variant": "return"
+    },
+    {
+      "id": "response",
+      "from": "api",
+      "to": "client",
+      "y": 754,
+      "label": "200 JSON",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "api",
+      "from": 176,
+      "to": 760,
+      "type": "frontend"
+    },
+    {
+      "participant": "guard",
+      "from": 214,
+      "to": 264,
+      "type": "security"
+    },
+    {
+      "participant": "shard",
+      "from": 290,
+      "to": 722,
+      "type": "backend"
+    },
+    {
+      "participant": "kernel",
+      "from": 366,
+      "to": 606,
+      "type": "backend"
+    },
+    {
+      "participant": "approval",
+      "from": 404,
+      "to": 606,
+      "type": "backend"
+    },
+    {
+      "participant": "planner",
+      "from": 442,
+      "to": 492,
+      "type": "backend"
+    },
+    {
+      "participant": "executor",
+      "from": 518,
+      "to": 568,
+      "type": "backend"
+    },
+    {
+      "participant": "wal",
+      "from": 634,
+      "to": 684,
+      "type": "database"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "幂等与路由",
+      "items": [
+        "commandId 相同则复用首次结果",
+        "payloadHash 不同视为冲突",
+        "taskId 反查实例与节点"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "签核策略",
+      "items": [
+        "会签：全部通过才通过",
+        "或签：任一通过即通过",
+        "比例签：达到阈值即通过",
+        "加签未完成时节点保持挂起"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "推进与落库",
+      "items": [
+        "节点终态后发 MOVE 信号自动流转",
+        "整批变更合并进一个 ChangeSet",
+        "WAL 确认后才返回 ACK"
+      ]
+    }
+  ]
+}

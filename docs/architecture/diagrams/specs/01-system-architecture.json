@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "FlowEngine 运行时总体架构",
+    "subtitle": "命令进入、分片串行执行、先 WAL 后异步落库，以及缓存和事件的协作边界",
+    "locale": "zh-CN",
+    "visual_preset": "blueprint",
+    "animation": "trace",
+    "quality_profile": "showcase",
+    "viewBox": [1380, 760]
+  },
+  "components": [
+    {"id":"client","type":"external","label":"调用方","sublabel":"启动 / 审批 / 查询","pos":[34,320],"size":[130,60]},
+    {"id":"api","type":"backend","label":"REST API","sublabel":"Controller + Service","pos":[215,320],"size":[142,60],"tag":"同步入口"},
+    {"id":"definition","type":"backend","label":"定义服务","sublabel":"编译、注册与版本解析","pos":[420,116],"size":[148,64],"tag":"低频"},
+    {"id":"resolver","type":"backend","label":"命令解析与路由","sublabel":"DefaultCommandResolver","pos":[420,320],"size":[160,64],"tag":"按实例"},
+    {"id":"redis","type":"database","label":"Redis","sublabel":"路由 / 幂等 / 跨节点状态","pos":[420,535],"size":[156,64],"tag":"共享缓存"},
+    {"id":"workers","type":"backend","label":"SerialShardExecutor","sublabel":"同实例有序，不同实例并行","pos":[650,320],"size":[170,64],"tag":"执行边界"},
+    {"id":"kernel","type":"backend","label":"Workflow Kernel","sublabel":"Router + NodeExecutor + ChangeSet","pos":[890,320],"size":[192,64],"tag":"核心逻辑"},
+    {"id":"cache","type":"cloud","label":"运行态缓存","sublabel":"NodeStateHolder / L1 Cache","pos":[890,116],"size":[184,64],"tag":"本地内存"},
+    {"id":"wal","type":"messagebus","label":"WAL Group Commit","sublabel":"FileWalRepository + durable ACK","pos":[1142,214],"size":[180,64],"tag":"恢复锚点"},
+    {"id":"buffer","type":"backend","label":"WriteBuffer","sublabel":"批量聚合与异步提交","pos":[1142,420],"size":[180,64],"tag":"落库队列"},
+    {"id":"mysql","type":"database","label":"MySQL","sublabel":"流程、任务、变量、检查点","pos":[1142,610],"size":[180,64],"tag":"权威状态"},
+    {"id":"events","type":"messagebus","label":"Outbox / EventDispatcher","sublabel":"持久化后事件与回调","pos":[890,535],"size":[192,64],"tag":"外部副作用"}
+  ],
+  "boundaries": [
+    {"kind":"region","label":"FlowEngine JVM","wraps":["api","definition","resolver","workers","kernel","cache","wal","buffer","events"],"pad":22},
+    {"kind":"security-group","label":"进程外依赖","wraps":["redis","mysql"],"pad":18}
+  ],
+  "connections": [
+    {"from":"client","to":"api","label":"HTTP","variant":"emphasis"},
+    {"from":"api","to":"definition","label":"定义 / 版本","route":"orthogonal-h"},
+    {"from":"api","to":"resolver","variant":"emphasis"},
+    {"from":"resolver","to":"redis","label":"路由、幂等","route":"orthogonal-v"},
+    {"from":"resolver","to":"workers","label":"按 shard 投递","variant":"emphasis"},
+    {"from":"workers","to":"kernel","label":"串行执行","variant":"emphasis"},
+    {"from":"kernel","to":"cache","label":"读写运行态","route":"orthogonal-v"},
+    {"from":"kernel","to":"wal","label":"ChangeSet append","variant":"security","route":"orthogonal-h"},
+    {"from":"wal","to":"buffer","label":"durable 后允许入队","variant":"emphasis","route":"orthogonal-v"},
+    {"from":"buffer","to":"mysql","label":"真实批量写入","variant":"emphasis","route":"orthogonal-v"},
+    {"from":"mysql","to":"events","variant":"dashed","route":"orthogonal-h"},
+    {"from":"kernel","to":"events","label":"待投递事件","variant":"dashed","route":"orthogonal-v"}
+  ],
+  "cards": [
+    {"dot":"cyan","title":"执行语义","items":["同一流程实例按 shard 串行，避免实例内状态竞争","不同流程实例可落在不同 worker 并行执行","节点执行器按 NodeType 共享，定义专属数据从命令读取"]},
+    {"dot":"amber","title":"确认语义","items":["异步路径的可恢复确认以 WAL durable 为界","WAL 成功后才将 ChangeSet 交给异步 WriteBuffer","MySQL 是查询、检查点和最终权威数据来源"]},
+    {"dot":"emerald","title":"缓存与副作用","items":["本地运行态缓存减少重复数据库读取","Redis 只承担跨节点共享的热点状态，不替代权威数据","外部通知必须在持久化边界后处理并支持幂等"]}
+  ]
+}

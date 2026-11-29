@@ -1,0 +1,318 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "退回 / 跳审（reject-to-node · jump-to-node）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      860
+    ],
+    "column_fit": "spread",
+    "views": [
+      {
+        "id": "guard",
+        "label": "命令入口",
+        "focus": [
+          "client",
+          "api",
+          "guard",
+          "shard"
+        ],
+        "note": "退回与跳审都携带 targetNodeDefKey，共用幂等与路由补全。"
+      },
+      {
+        "id": "jump",
+        "label": "节点跳转",
+        "focus": [
+          "kernel",
+          "approval",
+          "executor"
+        ],
+        "note": "源任务作废/驳回、源节点 JUMPED，并激活目标节点。"
+      },
+      {
+        "id": "revive",
+        "label": "目标激活",
+        "focus": [
+          "kernel",
+          "target"
+        ],
+        "note": "内核把 Token 推进到目标节点，由目标运行时激活建任务或做网关决策。"
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "调用方",
+      "sublabel": "审批人"
+    },
+    {
+      "id": "api",
+      "type": "frontend",
+      "label": "Controller",
+      "sublabel": "reject/jump"
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "Guard",
+      "sublabel": "幂等"
+    },
+    {
+      "id": "shard",
+      "type": "backend",
+      "label": "Shard",
+      "sublabel": "单写者"
+    },
+    {
+      "id": "kernel",
+      "type": "backend",
+      "label": "Kernel",
+      "sublabel": "schedule"
+    },
+    {
+      "id": "approval",
+      "type": "backend",
+      "label": "ApprovalRT",
+      "sublabel": "源节点"
+    },
+    {
+      "id": "executor",
+      "type": "backend",
+      "label": "Executor",
+      "sublabel": "落 ChangeSet"
+    },
+    {
+      "id": "target",
+      "type": "backend",
+      "label": "TargetRT",
+      "sublabel": "目标节点"
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "WAL",
+      "sublabel": "ACK"
+    }
+  ],
+  "segments": [
+    {
+      "from": 150,
+      "to": 282,
+      "label": "接入与幂等"
+    },
+    {
+      "from": 300,
+      "to": 580,
+      "label": "节点跳转"
+    },
+    {
+      "from": 596,
+      "to": 740,
+      "label": "提交与确认"
+    }
+  ],
+  "messages": [
+    {
+      "id": "post",
+      "from": "client",
+      "to": "api",
+      "y": 182,
+      "label": "POST reject/jump-to-node(targetNodeDefKey)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "guard",
+      "from": "api",
+      "to": "guard",
+      "y": 220,
+      "label": "guard(commandId, hash)",
+      "variant": "security"
+    },
+    {
+      "id": "guard-ok",
+      "from": "guard",
+      "to": "api",
+      "y": 258,
+      "label": "幂等通过",
+      "variant": "return"
+    },
+    {
+      "id": "submit",
+      "from": "api",
+      "to": "shard",
+      "y": 296,
+      "label": "resolve + submit"
+    },
+    {
+      "id": "to-kernel",
+      "from": "shard",
+      "to": "kernel",
+      "y": 334,
+      "label": "submitDirect",
+      "variant": "emphasis"
+    },
+    {
+      "id": "dispatch",
+      "from": "kernel",
+      "to": "approval",
+      "y": 372,
+      "label": "dispatch 源审批节点"
+    },
+    {
+      "id": "intents",
+      "from": "approval",
+      "to": "executor",
+      "y": 410,
+      "label": "源任务作废/驳回 + 节点 JUMPED + 激活目标",
+      "variant": "emphasis"
+    },
+    {
+      "id": "changeset",
+      "from": "executor",
+      "to": "approval",
+      "y": 448,
+      "label": "ChangeSet",
+      "variant": "return"
+    },
+    {
+      "id": "move",
+      "from": "approval",
+      "to": "kernel",
+      "y": 486,
+      "label": "MOVE 目标节点",
+      "variant": "return"
+    },
+    {
+      "id": "target-dispatch",
+      "from": "kernel",
+      "to": "target",
+      "y": 524,
+      "label": "dispatch 目标节点",
+      "variant": "emphasis"
+    },
+    {
+      "id": "target-active",
+      "from": "target",
+      "to": "kernel",
+      "y": 562,
+      "label": "激活（建任务 / 网关决策）",
+      "variant": "return"
+    },
+    {
+      "id": "wal",
+      "from": "shard",
+      "to": "wal",
+      "y": 606,
+      "label": "durable 提交",
+      "variant": "security"
+    },
+    {
+      "id": "ack",
+      "from": "wal",
+      "to": "shard",
+      "y": 644,
+      "label": "LSN 确认",
+      "variant": "return"
+    },
+    {
+      "id": "result",
+      "from": "shard",
+      "to": "api",
+      "y": 682,
+      "label": "受理结果",
+      "variant": "return"
+    },
+    {
+      "id": "response",
+      "from": "api",
+      "to": "client",
+      "y": 720,
+      "label": "200 JSON",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "api",
+      "from": 176,
+      "to": 726,
+      "type": "frontend"
+    },
+    {
+      "participant": "guard",
+      "from": 214,
+      "to": 264,
+      "type": "security"
+    },
+    {
+      "participant": "shard",
+      "from": 290,
+      "to": 688,
+      "type": "backend"
+    },
+    {
+      "participant": "kernel",
+      "from": 328,
+      "to": 568,
+      "type": "backend"
+    },
+    {
+      "participant": "approval",
+      "from": 366,
+      "to": 492,
+      "type": "backend"
+    },
+    {
+      "participant": "executor",
+      "from": 404,
+      "to": 454,
+      "type": "backend"
+    },
+    {
+      "participant": "target",
+      "from": 518,
+      "to": 568,
+      "type": "backend"
+    },
+    {
+      "participant": "wal",
+      "from": 600,
+      "to": 650,
+      "type": "database"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "退回 vs 跳审",
+      "items": [
+        "退回：源任务 REJECTED，通常回到指定前序节点",
+        "跳审：源任务 VOIDED，直接跳到目标节点",
+        "两者都是“结束源节点 + 激活目标节点”"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "目标激活",
+      "items": [
+        "内核把 Token 移到目标节点",
+        "目标为审批节点则按 assignees 建任务",
+        "目标为网关则按路由策略继续决策"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "一致性",
+      "items": [
+        "源节点终态与目标激活同批落库",
+        "WAL 确认后才返回 ACK",
+        "重复命令由幂等守卫收敛"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1611 @@
+/** 模块说明：实现任务/动作级可逆撤回（RECALL）服务，支持同节点、跨节点、父子流程级联回滚及终态复活。 */
+package com.workflow.runtime.recall;
+
+import com.workflow.changeset.ActionRecallRecord;
+import com.workflow.changeset.AuditEntry;
+import com.workflow.changeset.ChangeSet;
+import com.workflow.changeset.CurrentNodeChange;
+import com.workflow.changeset.EventChange;
+import com.workflow.changeset.ForkGroupRemoval;
+import com.workflow.changeset.FormVariableChange;
+import com.workflow.changeset.InstanceStatusChange;
+import com.workflow.changeset.JoinArrivalChange;
+import com.workflow.changeset.JoinArrivalRemoval;
+import com.workflow.changeset.NodeStatusChange;
+import com.workflow.changeset.SubProcessRelationChange;
+import com.workflow.changeset.TaskStatusChange;
+import com.workflow.changeset.TransitionLogChange;
+import com.workflow.common.NodeIdCodec;
+import com.workflow.common.VariableCodec;
+import com.workflow.common.enums.ActionType;
+import com.workflow.common.enums.NodeStatus;
+import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.RecallStrategy;
+import com.workflow.common.enums.SignStrategyType;
+import com.workflow.common.enums.SubProcessCompletionCondition;
+import com.workflow.common.enums.SubProcessErrorPolicy;
+import com.workflow.common.enums.TaskStatus;
+import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.ExecutionGraphNode;
+import com.workflow.instance.WorkflowInstanceView;
+import com.workflow.persistence.entity.SubProcessRelationEntity;
+import com.workflow.persistence.entity.TaskInstanceEntity;
+import com.workflow.persistence.mapper.JoinArrivalMapper;
+import com.workflow.persistence.mapper.SubProcessRelationMapper;
+import com.workflow.persistence.mapper.TaskInstanceMapper;
+import com.workflow.runtime.cache.PendingChangeStore;
+import com.workflow.runtime.kernel.DefaultWorkflowKernel;
+import com.workflow.runtime.kernel.KernelCommandSubmitter;
+import com.workflow.runtime.kernel.WorkflowKernel;
+import com.workflow.runtime.model.ExecutionToken;
+import com.workflow.runtime.model.TokenState;
+import com.workflow.runtime.state.NodeState;
+import com.workflow.runtime.subprocess.SubProcessCoordinator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+
+/**
+ * 任务/动作级可逆撤回服务。
+ *
+ * <p>核心不变量：仅当目标动作之后的下游产物（后续节点任务、转办/加签派生任务、已启动子流程、
+ * 已恢复父流程节点）均未被后续人工/系统动作触碰时才允许撤回；跨实例（父子流程）两阶段校验与
+ * 回滚均在调用线程按“先下游子/父实例、再上游源实例”顺序触发分片执行，绝不在分片 Worker
+ * 内嵌套提交其他分片，消除同分片/互等死锁风险。</p>
+ */
+public class RecallService {
+    private static final Logger log = LoggerFactory.getLogger(RecallService.class);
+
+    private final KernelCommandSubmitter submitter;
+    private final RecallRecordStore recallRecordStore;
+    private final SubProcessCoordinator subProcessCoordinator;
+    private final SubProcessRelationMapper subProcessRelationMapper;
+    private final TaskInstanceMapper taskInstanceMapper;
+    private final WorkflowKernel workflowKernel;
+    private final LongSupplier idGenerator;
+    private JoinArrivalMapper joinArrivalMapper;
+    private PendingChangeStore pendingChangeStore;
+
+    /** 方法说明：注入 Join 到达表 Mapper，供撤回校验在内存缺失时回表确认未收敛到达记录。 */
+    public void setJoinArrivalMapper(JoinArrivalMapper joinArrivalMapper) {
+        this.joinArrivalMapper = joinArrivalMapper;
+    }
+
+    /** 方法说明：注入 PendingChangeStore，叠加未落库 JoinArrivalChange / Removal，确保刷盘窗口准确一致。 */
+    public void setPendingChangeStore(PendingChangeStore pendingChangeStore) {
+        this.pendingChangeStore = pendingChangeStore;
+    }
+
+    /** 方法说明：构造轻量撤回服务（适用于无子流程测试）。 */
+    public RecallService(KernelCommandSubmitter submitter, RecallRecordStore recallRecordStore) {
+        this(submitter, recallRecordStore, null, null, null, null, null);
+    }
+
+    /** 方法说明：构造完整撤回服务（含跨子流程协调、关系更新、Fork 组清理与唯一 ID 生成）。 */
+    public RecallService(KernelCommandSubmitter submitter,
+                         RecallRecordStore recallRecordStore,
+                         SubProcessCoordinator subProcessCoordinator,
+                         SubProcessRelationMapper subProcessRelationMapper,
+                         TaskInstanceMapper taskInstanceMapper,
+                         WorkflowKernel workflowKernel,
+                         LongSupplier idGenerator) {
+        this.submitter = Objects.requireNonNull(submitter, "submitter is required");
+        this.recallRecordStore = Objects.requireNonNull(recallRecordStore, "recallRecordStore is required");
+        this.subProcessCoordinator = subProcessCoordinator;
+        this.subProcessRelationMapper = subProcessRelationMapper;
+        this.taskInstanceMapper = taskInstanceMapper;
+        this.workflowKernel = workflowKernel;
+        this.idGenerator = idGenerator == null
+                ? new AtomicLong(System.currentTimeMillis() * 1000L)::incrementAndGet
+                : idGenerator;
+    }
+
+    /**
+     * 方法说明：按任务 ID 执行动作级撤回（支持同节点、跨节点、父回滚子、子完结复活及终态复活）。
+     */
+    public RecallResult recall(long taskId, String commandId, Long operatorId, String reason) {
+        long normalizedOperator = operatorId == null ? 0L : operatorId;
+        if (normalizedOperator <= 0L) {
+            throw new RecallNotAllowedException("撤回操作必须提供有效的非0操作人身份 taskId=" + taskId);
+        }
+        // ① 权限与持久化背压前置校验
+        submitter.validateRecallPermission(normalizedOperator);
+
+        // ② 定位仍处于 ACTIVE 的最新操作台账，区分“已撤回”和“无操作记录”
+        ActionRecallRecord record = recallRecordStore.findLatestActiveByTaskId(taskId)
+                .orElseThrow(() -> {
+                    Optional<ActionRecallRecord> latest = recallRecordStore.findLatestByTaskId(taskId);
+                    if (latest.isPresent() && "RECALLED".equalsIgnoreCase(latest.get().status())) {
+                        return new RecallNotAllowedException("该任务操作已撤回，请勿重复撤回 taskId=" + taskId);
+                    }
+                    return new RecallNotAllowedException("该任务无可撤回的操作记录 taskId=" + taskId);
+                });
+
+        // ③ 校验动作类型、原操作人（要求台账记录非空非 0 且与当前操作人严格一致）、不可逆副作用
+        ActionType sourceAction = parseAction(record.action());
+        if (!ActionRecallRecord.isRecallableUserAction(sourceAction)) {
+            throw new RecallNotAllowedException("不支持撤回该动作类型 action=" + record.action());
+        }
+        if (record.operatorId() == null || record.operatorId() <= 0L) {
+            throw new RecallNotAllowedException("原任务操作缺少有效操作人记录(operatorId=0)，禁止撤回 taskId=" + taskId);
+        }
+        if (!Objects.equals(record.operatorId(), normalizedOperator)) {
+            throw new RecallNotAllowedException("仅原操作人可撤回该任务操作 taskId=" + taskId);
+        }
+        if (record.hasIrreversibleSideEffect()) {
+            throw new RecallNotAllowedException("下游已触发不可逆自动节点或并行汇聚，无法撤回 taskId=" + taskId);
+        }
+
+        // ④ 拓扑分支 A：该动作启动了独立子流程（Parent -> Child），先级联校验并取消未动过的子流程，再回退父流程；
+        //    若中途或父流程回滚失败，按逆序自动执行子流程恢复补偿，避免留下子已取消而父永久等待的半完成态
+        if (!record.launchedChildInstanceIds().isEmpty()) {
+            verifyParentReadyForChildRollback(record);
+            verifyChildrenUntouchedRecursive(record.launchedChildInstanceIds());
+            List<Long> canceledChildren = new ArrayList<>();
+            List<CanceledChildCompensation> compensations = new ArrayList<>();
+            try {
+                for (Long childId : record.launchedChildInstanceIds()) {
+                    rollbackUntouchedChildRecursive(childId, commandId, canceledChildren, compensations);
+                }
+                return recallInInstanceShard(record.instanceId(), record, normalizedOperator, reason,
+                        false, canceledChildren);
+            } catch (RuntimeException error) {
+                compensateCanceledChildren(compensations, commandId);
+                throw error;
+            }
+        }
+
+        // ⑤ 拓扑分支 B：子流程终态动作（C1 -> end -> Parent B），先回滚父流程（或抑制在途回调），再复活子流程；
+        //    若子流程复活失败，清理抑制标记并对已实际回滚的父流程（及级联祖先/下游子流程）执行逆向补偿恢复
+        if (record.instanceTerminated()) {
+            Long parentId = resolveParentInstanceId(record.instanceId());
+            if (parentId != null) {
+                verifyChildTerminalStateBeforeParentRollback(record);
+                List<ParentRevivalCompensation> parentCompensations = new ArrayList<>();
+                try {
+                    rollbackParentForChildRevival(
+                            parentId, record.instanceId(), record.actionLsn(), commandId, parentCompensations);
+                    return recallInInstanceShard(record.instanceId(), record, normalizedOperator, reason,
+                            true, List.of());
+                } catch (RuntimeException error) {
+                    compensateParentRevivalRollbacks(parentCompensations, commandId);
+                    throw error;
+                }
+            }
+        }
+
+        // ⑥ 拓扑分支 C：同实例内撤回（同节点 / 跨节点 / 并行分叉 / Root 终态按配置复活）
+        return recallInInstanceShard(record.instanceId(), record, normalizedOperator, reason,
+                false, List.of());
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 分支 A 辅助：父流程 A -> 子流程(A1) 的子流程校验与无事件取消
+    // ────────────────────────────────────────────────────────────────
+
+    private void verifyParentReadyForChildRollback(ActionRecallRecord parentRecord) {
+        submitter.executeInInstanceShard(parentRecord.instanceId(), "recall-precheck-" + parentRecord.id(), () -> {
+            ensureRecordStillActive(parentRecord);
+            String status = submitter.resolveCurrentInstanceStatus(parentRecord.instanceId());
+            if (!"RUNNING".equalsIgnoreCase(status)) {
+                throw new RecallNotAllowedException("父流程实例已结束，无法撤回子流程 instanceId=" + parentRecord.instanceId());
+            }
+            Map<Long, ExecutionToken> tokenById = indexById(submitter.loadInstanceTokens(parentRecord.instanceId()));
+            ExecutionToken token = tokenById.get(parentRecord.tokenId());
+            if (token == null || !Objects.equals(parentRecord.afterNodeKey(), token.currentNodeKey())
+                    || token.tokenState() != TokenState.WAITING) {
+                throw new RecallNotAllowedException("父流程已离开子流程等待状态，无法撤回 taskId=" + parentRecord.taskId());
+            }
+            return true;
+        });
+    }
+
+    private void verifyChildrenUntouchedRecursive(List<Long> childInstanceIds) {
+        for (Long childId : childInstanceIds) {
+            verifyChildUntouchedRecursive(childId);
+        }
+    }
+
+    private void verifyChildUntouchedRecursive(Long childId) {
+        List<Long> nestedChildren = directChildInstances(childId);
+        if (!nestedChildren.isEmpty()) {
+            verifyChildrenUntouchedRecursive(nestedChildren);
+        }
+        submitter.executeInInstanceShard(childId, "recall-verify-child-" + childId, () -> {
+            verifyUntouchedChildInShard(childId);
+            return true;
+        });
+    }
+
+    private void verifyUntouchedChildInShard(Long childId) {
+        List<ActionRecallRecord> childActions = recallRecordStore.findActiveByInstanceId(childId);
+        if (!childActions.isEmpty()) {
+            throw new RecallNotAllowedException("子流程内已有后续操作，无法撤回 childInstanceId=" + childId);
+        }
+        String childStatus = submitter.resolveCurrentInstanceStatus(childId);
+        if ("CANCELED".equalsIgnoreCase(childStatus)) {
+            // 幂等重入容忍：前一次跨分片撤回已将该未操作子流程置为 CANCELED 时，允许重试继续完成父流程回滚
+            return;
+        }
+        if (!"RUNNING".equalsIgnoreCase(childStatus)) {
+            throw new RecallNotAllowedException("子流程已进入后续状态或已结束，无法撤回 childInstanceId=" + childId
+                    + ", status=" + childStatus);
+        }
+        for (ExecutionToken token : submitter.loadInstanceTokens(childId)) {
+            if (token.tokenState() != TokenState.ACTIVE && token.tokenState() != TokenState.WAITING) {
+                continue;
+            }
+            if (token.currentNodeKey() == null) {
+                continue;
+            }
+            long nodeId = NodeIdCodec.nodeIdFor(token.tokenId(), token.currentNodeKey());
+            NodeState nodeState = submitter.loadNodeStateForRecall(childId, nodeId, token.currentNodeKey());
+            if (nodeState.isTerminated()) {
+                throw new RecallNotAllowedException("子流程节点已处理，无法撤回 childInstanceId=" + childId);
+            }
+            for (Long tid : nodeState.allTaskIds()) {
+                TaskStatus st = nodeState.getStatus(tid);
+                if (st != TaskStatus.PENDING && st != TaskStatus.VOIDED) {
+                    throw new RecallNotAllowedException("子流程任务已有审批操作，无法撤回 childInstanceId=" + childId
+                            + ", taskId=" + tid + ", status=" + st);
+                }
+            }
+        }
+    }
+
+    private void rollbackUntouchedChildRecursive(Long childId,
+                                                 String commandId,
+                                                 List<Long> canceledCollector,
+                                                 List<CanceledChildCompensation> compensations) {
+        List<Long> nestedChildren = directChildInstances(childId);
+        for (Long grandChildId : nestedChildren) {
+            rollbackUntouchedChildRecursive(grandChildId, commandId, canceledCollector, compensations);
+        }
+        submitter.executeInInstanceShard(childId, commandId + "-cancel-" + childId, () -> {
+            verifyUntouchedChildInShard(childId);
+            if ("CANCELED".equalsIgnoreCase(submitter.resolveCurrentInstanceStatus(childId))) {
+                canceledCollector.add(childId);
+                return true;
+            }
+
+            ChangeSet cancelCs = new ChangeSet();
+            cancelCs.setInstanceId(childId);
+
+            List<NodeState> updatedNodes = new ArrayList<>();
+            List<NodeState> preCancelNodeCopies = new ArrayList<>();
+            List<Long> voidedNodeIds = new ArrayList<>();
+            List<Long> voidedTaskIds = new ArrayList<>();
+            List<RecallCommitRequest.RestoredTaskInfo> preCancelPendingTasks = new ArrayList<>();
+            List<ExecutionToken> currentTokens = submitter.loadInstanceTokens(childId);
+            List<ExecutionToken> updatedTokens = new ArrayList<>();
+            Long lastNodeId = null;
+            String lastNodeKey = "start";
+
+            for (ExecutionToken token : currentTokens) {
+                if (token.currentNodeKey() != null && (token.tokenState() == TokenState.ACTIVE
+                        || token.tokenState() == TokenState.WAITING)) {
+                    long nodeId = NodeIdCodec.nodeIdFor(token.tokenId(), token.currentNodeKey());
+                    lastNodeId = nodeId;
+                    lastNodeKey = token.currentNodeKey();
+                    NodeState ns = submitter.loadNodeStateForRecall(childId, nodeId, token.currentNodeKey());
+                    if (!ns.isTerminated() && ns.getTaskCount() > 0) {
+                        preCancelNodeCopies.add(ns.copy());
+                        Set<Long> pendingIds = new LinkedHashSet<>(ns.pendingTaskIds());
+                        Map<Long, Long> assignees = resolveAssignees(childId, nodeId, pendingIds);
+                        for (Long tid : pendingIds) {
+                            preCancelPendingTasks.add(new RecallCommitRequest.RestoredTaskInfo(
+                                    tid, nodeId, token.tokenId(), assignees.get(tid)));
+                            long tVer = ns.getTaskVersion(tid);
+                            ns.setStatus(tid, TaskStatus.VOIDED);
+                            ns.advanceTaskVersion(tid);
+                            cancelCs.getTaskChanges().add(new TaskStatusChange(
+                                    tid, TaskStatus.PENDING.code, TaskStatus.VOIDED.code, tVer));
+                            voidedTaskIds.add(tid);
+                        }
+                        long nVer = ns.getVersion();
+                        ns.setTerminated(true);
+                        ns.setVersion(nVer + 1);
+                        cancelCs.setNodeStatusChange(new NodeStatusChange(
+                                NodeStatus.PENDING, NodeStatus.VOIDED, nVer, token.currentNodeKey(), nodeId));
+                        updatedNodes.add(ns);
+                        voidedNodeIds.add(nodeId);
+                    }
+                }
+                if (token.tokenState() == TokenState.ACTIVE
+                        || token.tokenState() == TokenState.WAITING
+                        || token.tokenState() == TokenState.JOINING) {
+                    ExecutionToken canceledToken = token.withTokenState(TokenState.CANCELED);
+                    cancelCs.replaceTokenSnapshot(canceledToken);
+                    updatedTokens.add(canceledToken);
+                }
+            }
+            List<SubProcessRelationEntity> nestedRelationsBefore = new ArrayList<>();
+            if (!nestedChildren.isEmpty()) {
+                LocalDateTime now = LocalDateTime.now();
+                for (Long nestedId : nestedChildren) {
+                    SubProcessRelationEntity rel = findRelationByChildInstance(nestedId, childId);
+                    if (rel != null && !"RECALLED".equals(rel.getStatus())) {
+                        nestedRelationsBefore.add(rel);
+                        cancelCs.addSubProcessRelationChange(relationWithStatus(rel, "RECALLED", now));
+                    }
+                }
+            }
+            // 不发射 SUB_PROCESS_COMPLETED 事件：子流程随上游撤回被直接取消，避免反向再触发父流程恢复
+            cancelCs.setInstanceStatusChange(new InstanceStatusChange("RUNNING", "CANCELED"));
+            if (lastNodeId != null) {
+                cancelCs.setNodeId(lastNodeId);
+                cancelCs.setCurrentNodeChange(new CurrentNodeChange(
+                        childId, lastNodeId, lastNodeKey, "CANCELED", LocalDateTime.now()));
+            }
+            cancelCs.getAuditEntries().add(new AuditEntry(
+                    lastNodeId == null ? 0L : lastNodeId, null, 0L,
+                    "RECALL_CANCEL_CHILD", "上游节点撤回并取消未操作子流程", true));
+
+            submitter.commitAndPublishRecall(new RecallCommitRequest(
+                    childId, cancelCs, updatedNodes, updatedTokens,
+                    "CANCELED", true, voidedNodeIds, voidedTaskIds,
+                    List.of(), false, null));
+            canceledCollector.add(childId);
+            if (compensations != null) {
+                compensations.add(new CanceledChildCompensation(
+                        childId, preCancelNodeCopies, currentTokens, preCancelPendingTasks,
+                        lastNodeId, lastNodeKey, nestedRelationsBefore));
+            }
+            log.info("撤回级联取消未操作子流程成功 childInstanceId={} voidedTasks={}", childId, voidedTaskIds.size());
+            return true;
+        });
+    }
+
+    /**
+     * 方法说明：当父流程回滚失败或多子流程级联取消中途异常时，按逆序对已取消的子流程执行补偿恢复（CANCELED -> RUNNING）。
+     */
+    private void compensateCanceledChildren(List<CanceledChildCompensation> compensations, String commandId) {
+        if (compensations == null || compensations.isEmpty()) {
+            return;
+        }
+        for (int i = compensations.size() - 1; i >= 0; i--) {
+            CanceledChildCompensation comp = compensations.get(i);
+            try {
+                submitter.executeInInstanceShard(comp.childId(), commandId + "-compensate-child-" + comp.childId(), () -> {
+                    ChangeSet compCs = new ChangeSet();
+                    compCs.setInstanceId(comp.childId());
+                    compCs.setInstanceStatusChange(new InstanceStatusChange("CANCELED", "RUNNING"));
+                    List<NodeState> restoredNodes = new ArrayList<>();
+                    for (NodeState preNode : comp.preCancelNodes()) {
+                        NodeState currentNode = submitter.loadNodeStateForRecall(
+                                comp.childId(), preNode.getNodeId(), preNode.getNodeDefKey());
+                        long nVer = currentNode.getVersion();
+                        currentNode.setTerminated(false);
+                        currentNode.setVersion(nVer + 1);
+                        compCs.setNodeStatusChange(new NodeStatusChange(
+                                NodeStatus.VOIDED, NodeStatus.PENDING, nVer,
+                                preNode.getNodeDefKey(), preNode.getNodeId()));
+                        for (Long tid : preNode.pendingTaskIds()) {
+                            long tVer = currentNode.getTaskVersion(tid);
+                            currentNode.setStatus(tid, TaskStatus.PENDING);
+                            currentNode.advanceTaskVersion(tid);
+                            compCs.getTaskChanges().add(new TaskStatusChange(
+                                    tid, TaskStatus.VOIDED.code, TaskStatus.PENDING.code, tVer));
+                        }
+                        restoredNodes.add(currentNode);
+                    }
+                    List<ExecutionToken> restoredTokens = new ArrayList<>();
+                    for (ExecutionToken preToken : comp.preCancelTokens()) {
+                        compCs.replaceTokenSnapshot(preToken);
+                        restoredTokens.add(preToken);
+                    }
+                    for (SubProcessRelationEntity nestedRel : comp.preCancelNestedRelations()) {
+                        // 使用 COMPENSATED_CREATED（走 restoreFromRecalled）恢复 RECALLED -> CREATED，避免被 resetToCreated 条件拦截
+                        compCs.addSubProcessRelationChange(relationWithStatus(nestedRel, "COMPENSATED_CREATED", null));
+                    }
+                    if (comp.lastNodeId() != null) {
+                        compCs.setNodeId(comp.lastNodeId());
+                        compCs.setCurrentNodeChange(new CurrentNodeChange(
+                                comp.childId(), comp.lastNodeId(), comp.lastNodeKey(),
+                                "ACTIVE", LocalDateTime.now()));
+                    }
+                    compCs.getAuditEntries().add(new AuditEntry(
+                            comp.lastNodeId() == null ? 0L : comp.lastNodeId(), null, 0L,
+                            "RECALL_COMPENSATE_CHILD", "父流程撤回失败，补偿恢复已取消子流程为 RUNNING", true));
+                    CompiledDefinition childDef = restoredTokens.isEmpty()
+                            ? null
+                            : submitter.resolveCompiledDefinitionForRecall(comp.childId(), restoredTokens.getFirst());
+                    submitter.commitAndPublishRecall(new RecallCommitRequest(
+                            comp.childId(), compCs, restoredNodes, restoredTokens,
+                            "RUNNING", false, List.of(), List.of(),
+                            comp.preCancelPendingTasks(), false, childDef));
+                    log.warn("父流程撤回失败，已成功补偿恢复子流程为 RUNNING childInstanceId={}", comp.childId());
+                    return true;
+                });
+            } catch (RuntimeException compError) {
+                log.error("补偿恢复已取消子流程失败 childInstanceId={}", comp.childId(), compError);
+            }
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 分支 B 辅助：子流程 C1 -> end -> 父流程 B 的父流程校验与回滚
+    // ────────────────────────────────────────────────────────────────
+
+    private void verifyChildTerminalStateBeforeParentRollback(ActionRecallRecord childRecord) {
+        submitter.executeInInstanceShard(childRecord.instanceId(), "recall-verify-child-end-" + childRecord.id(), () -> {
+            ensureRecordStillActive(childRecord);
+            String currentStatus = submitter.resolveCurrentInstanceStatus(childRecord.instanceId());
+            if (!Objects.equals(currentStatus == null ? "" : currentStatus.toUpperCase(),
+                    childRecord.afterInstanceStatus().toUpperCase())) {
+                throw new RecallNotAllowedException("子流程状态已变化，无法撤回复活 childInstanceId="
+                        + childRecord.instanceId() + ", status=" + currentStatus);
+            }
+            return true;
+        });
+    }
+
+    /**
+     * 方法说明：从子流程撤回复活时回滚父流程（若子流程恢复尚未抵达父流程，则校验父仍在等待并抑制旧回调 LSN）；
+     * 同时收集逆向补偿上下文，一旦后续子流程复活失败可按逆序完整恢复父流程及级联状态。
+     */
+    private void rollbackParentForChildRevival(long parentId,
+                                               long childId,
+                                               long childTerminalLsn,
+                                               String commandId,
+                                               List<ParentRevivalCompensation> parentCompensations) {
+        Optional<ActionRecallRecord> resumeOpt =
+                recallRecordStore.findLatestActiveSubProcessResume(parentId, childId);
+
+        if (resumeOpt.isEmpty()) {
+            submitter.executeInInstanceShard(parentId, commandId + "-suppress-parent-" + childId, () -> {
+                String parentStatus = submitter.resolveCurrentInstanceStatus(parentId);
+                if (!"RUNNING".equalsIgnoreCase(parentStatus)) {
+                    throw new RecallNotAllowedException("主流程已结束且无法回退，子流程不可撤回 parentInstanceId=" + parentId);
+                }
+                List<ExecutionToken> parentTokens = submitter.loadInstanceTokens(parentId);
+                SubProcessRelationEntity rel = findRelationByChildInstance(childId, parentId);
+                ExecutionToken waitingParent = findWaitingSubProcessToken(parentTokens, rel);
+                if (waitingParent == null) {
+                    throw new RecallNotAllowedException("父流程已离开子流程等待节点，无法从子流程撤回 parentInstanceId=" + parentId);
+                }
+                if (subProcessCoordinator != null) {
+                    subProcessCoordinator.suppressCompletion(childId, childTerminalLsn);
+                }
+                if (parentCompensations != null) {
+                    parentCompensations.add(ParentRevivalCompensation.suppressedOnly(
+                            parentId, childId, childTerminalLsn));
+                }
+                log.info("子流程回调尚未被父流程消费，已抑制旧完成回调 LSN 并锁定父等待态 parentInstanceId={} childInstanceId={} lsn={}",
+                        parentId, childId, childTerminalLsn);
+                return true;
+            });
+            return;
+        }
+
+        ActionRecallRecord parentResume = resumeOpt.get();
+        if (parentResume.hasIrreversibleSideEffect()) {
+            throw new RecallNotAllowedException("父流程下游已触发不可逆自动节点或汇聚，无法从子流程撤回 parentInstanceId=" + parentId);
+        }
+        // 若父流程恢复后顺带进入了新的子流程，先级联校验并取消那些新子流程（记录补偿以便失败回退）
+        List<CanceledChildCompensation> downstreamChildCompensations = new ArrayList<>();
+        boolean attachedToParentComp = false;
+        try {
+            if (!parentResume.launchedChildInstanceIds().isEmpty()) {
+                verifyChildrenUntouchedRecursive(parentResume.launchedChildInstanceIds());
+                List<Long> dummyCanceled = new ArrayList<>();
+                for (Long nextChildId : parentResume.launchedChildInstanceIds()) {
+                    rollbackUntouchedChildRecursive(nextChildId, commandId, dummyCanceled, downstreamChildCompensations);
+                }
+            }
+            // 若子流程直接让父流程到达 END，先检查祖父流程或 Root allowRecallAfterComplete 配置
+            if (parentResume.instanceTerminated()) {
+                Long grandParentId = resolveParentInstanceId(parentId);
+                if (grandParentId != null) {
+                    rollbackParentForChildRevival(
+                            grandParentId, parentId, parentResume.actionLsn(), commandId, parentCompensations);
+                } else {
+                    CompiledDefinition parentDef = resolveDefinitionForInstance(parentId, parentResume.tokenId());
+                    if (parentDef == null || !parentDef.allowRecallAfterComplete()) {
+                        throw new RecallNotAllowedException("主流程已结束且未开启终态撤回(allowRecallAfterComplete=false)，"
+                                + "无法从子流程撤回 parentInstanceId=" + parentId);
+                    }
+                }
+            }
+
+            boolean committed = submitter.executeInInstanceShard(parentId, commandId + "-rollback-parent-" + childId, () -> {
+                ensureRecordStillActive(parentResume);
+                String currentParentStatus = submitter.resolveCurrentInstanceStatus(parentId);
+                if (parentResume.instanceTerminated()) {
+                    if (!Objects.equals(currentParentStatus == null ? "" : currentParentStatus.toUpperCase(),
+                            parentResume.afterInstanceStatus().toUpperCase())) {
+                        throw new RecallNotAllowedException("父流程终态已变化，无法从子流程撤回 parentInstanceId=" + parentId);
+                    }
+                } else if (!"RUNNING".equalsIgnoreCase(currentParentStatus)) {
+                    throw new RecallNotAllowedException("父流程状态非运行中，无法从子流程撤回 parentInstanceId="
+                            + parentId + ", status=" + currentParentStatus);
+                }
+
+                List<ActionRecallRecord> parentActiveRecords = recallRecordStore.findActiveByInstanceId(parentId);
+                List<ExecutionToken> preRollbackTokens = submitter.loadInstanceTokens(parentId);
+                Map<Long, ExecutionToken> tokenById = indexById(preRollbackTokens);
+                verifyCrossNodeDownstreamUntouched(parentId, parentResume, tokenById, parentActiveRecords);
+
+                // 采集父流程回滚前的下游节点快照与待办任务，用于子流程复活失败时逆向恢复父流程
+                List<NodeState> preRollbackNodeCopies = new ArrayList<>();
+                List<RecallCommitRequest.RestoredTaskInfo> preRollbackPendingTasks = new ArrayList<>();
+                Map<Long, NodeState> preNodesById = new LinkedHashMap<>();
+                for (ActionRecallRecord.SpawnedTask spawned : parentResume.spawnedTasks()) {
+                    NodeState ns = preNodesById.computeIfAbsent(spawned.nodeId(),
+                            nid -> submitter.loadNodeStateForRecall(parentId, nid, spawned.nodeDefKey()).copy());
+                    preRollbackPendingTasks.add(new RecallCommitRequest.RestoredTaskInfo(
+                            spawned.taskId(), spawned.nodeId(), parentResume.tokenId(), spawned.assigneeId()));
+                }
+                preRollbackNodeCopies.addAll(preNodesById.values());
+
+                ChangeSet parentCs = new ChangeSet();
+                parentCs.setInstanceId(parentId);
+                parentCs.setNodeId(parentResume.nodeId());
+
+                List<NodeState> updatedNodes = new ArrayList<>();
+                List<Long> voidedNodeIds = new ArrayList<>();
+                List<Long> voidedTaskIds = new ArrayList<>();
+                voidSpawnedDownstream(parentId, parentResume, parentCs, updatedNodes, voidedNodeIds, voidedTaskIds);
+                appendJoinArrivalRemovals(parentId, parentResume, parentCs);
+                rollbackFormVariablesIfNotOverwritten(parentId, parentResume, parentCs);
+                Map<String, FormVariableChange> rolledBackVarChanges = Map.copyOf(parentCs.getFormVarChanges());
+
+                List<ExecutionToken> updatedTokens = new ArrayList<>();
+                restoreTokensToPreActionState(parentResume, TokenState.WAITING, tokenById, parentCs, updatedTokens);
+
+                if (parentResume.instanceTerminated()) {
+                    parentCs.setInstanceStatusChange(new InstanceStatusChange(
+                            parentResume.afterInstanceStatus(), "RUNNING"));
+                    voidTerminalAutoNodeIfPresent(parentId, parentResume, parentCs, updatedNodes);
+                }
+                SubProcessRelationEntity rel = findRelationByChildInstance(childId, parentId);
+                if (rel != null) {
+                    parentCs.addSubProcessRelationChange(relationWithStatus(rel, "REOPENED", null));
+                }
+                List<SubProcessRelationEntity> downstreamRelationsBefore = new ArrayList<>();
+                if (!parentResume.launchedChildInstanceIds().isEmpty()) {
+                    LocalDateTime now = LocalDateTime.now();
+                    for (Long downstreamChildId : parentResume.launchedChildInstanceIds()) {
+                        SubProcessRelationEntity downstreamRel =
+                                findRelationByChildInstance(downstreamChildId, parentId);
+                        if (downstreamRel != null && !"RECALLED".equals(downstreamRel.getStatus())) {
+                            downstreamRelationsBefore.add(downstreamRel);
+                            parentCs.addSubProcessRelationChange(
+                                    relationWithStatus(downstreamRel, "RECALLED", now));
+                        }
+                    }
+                }
+
+                parentCs.addRecalledRecordId(parentResume.id());
+                parentCs.setCurrentNodeChange(new CurrentNodeChange(
+                        parentId, parentResume.nodeId(), parentResume.beforeNodeKey(),
+                        "WAITING", LocalDateTime.now()));
+                if (!Objects.equals(parentResume.afterNodeKey(), parentResume.beforeNodeKey())) {
+                    parentCs.addTransitionLogChange(new TransitionLogChange(
+                            idGenerator.getAsLong(), parentId, parentResume.afterNodeKey(),
+                            parentResume.beforeNodeKey(), "RECALL", LocalDateTime.now()));
+                }
+                parentCs.getAuditEntries().add(new AuditEntry(
+                        parentResume.nodeId(), null, 0L,
+                        "RECALL_ROLLBACK_PARENT", "子流程撤回复活，父流程回退至子流程等待节点", true));
+
+                ExecutionToken baseToken = tokenById.get(parentResume.tokenId());
+                CompiledDefinition parentDef = baseToken == null
+                        ? null : submitter.resolveCompiledDefinitionForRecall(parentId, baseToken);
+                submitter.commitAndPublishRecall(new RecallCommitRequest(
+                        parentId, parentCs, updatedNodes, updatedTokens,
+                        parentResume.instanceTerminated() ? "RUNNING" : null,
+                        false, voidedNodeIds, voidedTaskIds, List.of(),
+                        !parentCs.getFormVarChanges().isEmpty(), parentDef));
+                evictJoinArrivalsInKernel(parentId, parentResume);
+                if (subProcessCoordinator != null) {
+                    subProcessCoordinator.suppressCompletion(childId, childTerminalLsn);
+                }
+                if (parentCompensations != null) {
+                    parentCompensations.add(new ParentRevivalCompensation(
+                            parentId, childId, childTerminalLsn, false, parentResume,
+                            currentParentStatus, preRollbackNodeCopies, preRollbackTokens,
+                            preRollbackPendingTasks, rolledBackVarChanges, rel,
+                            downstreamRelationsBefore, downstreamChildCompensations));
+                }
+                log.info("子流程撤回触发父流程回滚成功 parentInstanceId={} childInstanceId={} backToNode={} parentRevived={}",
+                        parentId, childId, parentResume.beforeNodeKey(), parentResume.instanceTerminated());
+                return true;
+            });
+            attachedToParentComp = committed && parentCompensations != null;
+        } catch (RuntimeException error) {
+            if (!attachedToParentComp && !downstreamChildCompensations.isEmpty()) {
+                compensateCanceledChildren(downstreamChildCompensations, commandId);
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * 方法说明：子流程复活失败时，按逆序回退已执行的父流程回滚与完成回调抑制，消除父永久 WAITING 的半完成态。
+     */
+    private void compensateParentRevivalRollbacks(List<ParentRevivalCompensation> compensations, String commandId) {
+        if (compensations == null || compensations.isEmpty()) {
+            return;
+        }
+        for (int i = compensations.size() - 1; i >= 0; i--) {
+            ParentRevivalCompensation comp = compensations.get(i);
+            if (subProcessCoordinator != null) {
+                subProcessCoordinator.clearSuppressedCompletion(comp.childId(), comp.childTerminalLsn());
+            }
+            if (comp.suppressedOnly()) {
+                continue;
+            }
+            ActionRecallRecord resume = comp.parentResume();
+            try {
+                submitter.executeInInstanceShard(comp.parentId(),
+                        commandId + "-compensate-parent-" + comp.parentId(), () -> {
+                    ChangeSet compCs = new ChangeSet();
+                    compCs.setInstanceId(comp.parentId());
+                    compCs.setNodeId(resume.nodeId());
+
+                    List<NodeState> restoredNodes = new ArrayList<>();
+                    for (NodeState preNode : comp.preRollbackNodes()) {
+                        NodeState currentNode = submitter.loadNodeStateForRecall(
+                                comp.parentId(), preNode.getNodeId(), preNode.getNodeDefKey());
+                        if (currentNode.isTerminated() && !preNode.isTerminated()) {
+                            long nVer = currentNode.getVersion();
+                            currentNode.setTerminated(false);
+                            currentNode.setVersion(nVer + 1);
+                            compCs.setNodeStatusChange(new NodeStatusChange(
+                                    NodeStatus.VOIDED, NodeStatus.PENDING, nVer,
+                                    preNode.getNodeDefKey(), preNode.getNodeId()));
+                        }
+                        for (Long tid : preNode.pendingTaskIds()) {
+                            long tVer = currentNode.getTaskVersion(tid);
+                            currentNode.setStatus(tid, TaskStatus.PENDING);
+                            currentNode.advanceTaskVersion(tid);
+                            compCs.getTaskChanges().add(new TaskStatusChange(
+                                    tid, TaskStatus.VOIDED.code, TaskStatus.PENDING.code, tVer));
+                        }
+                        restoredNodes.add(currentNode);
+                    }
+                    for (FormVariableChange rolledBack : comp.rolledBackVarChanges().values()) {
+                        compCs.addFormVariableChange(new FormVariableChange(
+                                rolledBack.key(), rolledBack.newValue(), rolledBack.oldValue(), null));
+                    }
+                    List<ExecutionToken> restoredTokens = new ArrayList<>();
+                    for (ExecutionToken preToken : comp.preRollbackTokens()) {
+                        compCs.replaceTokenSnapshot(preToken);
+                        restoredTokens.add(preToken);
+                    }
+                    String targetParentStatus = null;
+                    if (resume.instanceTerminated() && comp.previousParentStatus() != null) {
+                        targetParentStatus = comp.previousParentStatus();
+                        compCs.setInstanceStatusChange(new InstanceStatusChange(
+                                "RUNNING", comp.previousParentStatus()));
+                    }
+                    if (comp.previousRelation() != null) {
+                        String prevRelStatus = comp.previousRelation().getStatus() == null
+                                ? "COMPLETED" : comp.previousRelation().getStatus();
+                        LocalDateTime completedAt = comp.previousRelation().getCompletedAt() == null
+                                ? LocalDateTime.now() : comp.previousRelation().getCompletedAt();
+                        compCs.addSubProcessRelationChange(
+                                relationWithStatus(comp.previousRelation(), prevRelStatus, completedAt));
+                    }
+                    for (SubProcessRelationEntity downstreamRel : comp.downstreamRelationsBefore()) {
+                        // 使用 COMPENSATED_CREATED（走 restoreFromRecalled）恢复 RECALLED -> CREATED，避免被 resetToCreated 条件拦截
+                        compCs.addSubProcessRelationChange(
+                                relationWithStatus(downstreamRel, "COMPENSATED_CREATED", null));
+                    }
+                    for (ActionRecallRecord.JoinArrivalSnapshot arrival : resume.joinArrivals()) {
+                        compCs.getJoinArrivals().add(new JoinArrivalChange(
+                                comp.parentId(), arrival.joinNodeKey(), arrival.tokenId()));
+                    }
+                    long afterNodeId = NodeIdCodec.nodeIdFor(resume.tokenId(), resume.afterNodeKey());
+                    compCs.setCurrentNodeChange(new CurrentNodeChange(
+                            comp.parentId(), afterNodeId, resume.afterNodeKey(),
+                            resume.instanceTerminated() ? comp.previousParentStatus() : "ACTIVE",
+                            LocalDateTime.now()));
+                    compCs.addReactivatedRecordId(resume.id());
+                    compCs.addActionRecallRecord(resume.withStatus("ACTIVE"));
+                    compCs.getAuditEntries().add(new AuditEntry(
+                            resume.nodeId(), null, 0L,
+                            "RECALL_COMPENSATE_PARENT", "子流程撤回复活失败，补偿还原父流程回滚前状态", true));
+
+                    CompiledDefinition parentDef = restoredTokens.isEmpty()
+                            ? null
+                            : submitter.resolveCompiledDefinitionForRecall(comp.parentId(), restoredTokens.getFirst());
+                    submitter.commitAndPublishRecall(new RecallCommitRequest(
+                            comp.parentId(), compCs, restoredNodes, restoredTokens,
+                            targetParentStatus, resume.instanceTerminated(),
+                            List.of(), List.of(), comp.preRollbackPendingTasks(),
+                            !compCs.getFormVarChanges().isEmpty(), parentDef));
+                    if (!resume.joinArrivals().isEmpty() && workflowKernel instanceof DefaultWorkflowKernel defaultKernel) {
+                        for (ActionRecallRecord.JoinArrivalSnapshot arrival : resume.joinArrivals()) {
+                            defaultKernel.seedJoinArrival(
+                                    comp.parentId(), arrival.joinNodeKey(), arrival.tokenId());
+                        }
+                    }
+                    log.warn("子流程撤回复活失败，已成功补偿还原父流程状态 parentInstanceId={} childInstanceId={}",
+                            comp.parentId(), comp.childId());
+                    return true;
+                });
+            } catch (RuntimeException compError) {
+                log.error("补偿还原父流程状态失败 parentInstanceId={} childInstanceId={}",
+                        comp.parentId(), comp.childId(), compError);
+            }
+            compensateCanceledChildren(comp.canceledDownstreamChildren(), commandId);
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 核心单实例分片内撤回（覆盖同节点 / 跨节点 / 复活）
+    // ────────────────────────────────────────────────────────────────
+
+    private RecallResult recallInInstanceShard(long instanceId,
+                                               ActionRecallRecord record,
+                                               long operatorId,
+                                               String reason,
+                                               boolean allowTerminalWithoutFlag,
+                                               List<Long> canceledChildren) {
+        return submitter.executeInInstanceShard(instanceId, "recall-exec-" + record.id(), () -> {
+            // ① 并发安全再校验：分片队列排队期间记录可能已被其他撤回消费
+            ensureRecordStillActive(record);
+
+            Map<Long, ExecutionToken> tokenById = indexById(submitter.loadInstanceTokens(instanceId));
+            ExecutionToken currentToken = tokenById.get(record.tokenId());
+            if (currentToken == null) {
+                throw new RecallNotAllowedException("流程 Token 不存在，无法撤回 instanceId=" + instanceId);
+            }
+            CompiledDefinition compiledDef = submitter.resolveCompiledDefinitionForRecall(instanceId, currentToken);
+
+            // ② 实例状态与终态可撤回配置校验
+            String currentStatus = submitter.resolveCurrentInstanceStatus(instanceId);
+            if (record.instanceTerminated()) {
+                if (!Objects.equals(currentStatus == null ? "" : currentStatus.toUpperCase(),
+                        record.afterInstanceStatus().toUpperCase())) {
+                    throw new RecallNotAllowedException("流程实例状态已变化，无法撤回 instanceId=" + instanceId
+                            + ", status=" + currentStatus);
+                }
+                if (!allowTerminalWithoutFlag && (compiledDef == null || !compiledDef.allowRecallAfterComplete())) {
+                    throw new RecallNotAllowedException(
+                            "流程实例已结束，当前流程定义未开启终态撤回(allowRecallAfterComplete=false)");
+                }
+            } else if (!"RUNNING".equalsIgnoreCase(currentStatus)) {
+                throw new RecallNotAllowedException("流程实例已结束，无法撤回当前动作 instanceId=" + instanceId);
+            }
+
+            // ③ 下游未被触碰校验（含未完结 downstream task 被转办/加签的 ACTIVE 台账检测）
+            List<ActionRecallRecord> activeRecords = recallRecordStore.findActiveByInstanceId(instanceId);
+            if (!record.nodeTerminated() && record.launchedChildInstanceIds().isEmpty()) {
+                verifySameNodeDownstreamUntouched(instanceId, record, currentToken, activeRecords);
+            } else {
+                verifyCrossNodeDownstreamUntouched(instanceId, record, tokenById, activeRecords);
+            }
+
+            // ④ 构造原子撤回 ChangeSet
+            ChangeSet changeSet = new ChangeSet();
+            changeSet.setInstanceId(instanceId);
+            changeSet.setNodeId(record.nodeId());
+
+            List<NodeState> updatedNodeStates = new ArrayList<>();
+            List<Long> voidedNodeIds = new ArrayList<>();
+            List<Long> voidedTaskIds = new ArrayList<>();
+            List<RecallCommitRequest.RestoredTaskInfo> restoredTasks = new ArrayList<>();
+
+            // (a) 加载源节点状态并在跨节点/节点终态撤回时重开节点
+            NodeState sourceState = submitter.loadNodeStateForRecall(instanceId, record.nodeId(), record.nodeDefKey());
+            if (record.nodeTerminated()) {
+                long expectedNodeVer = sourceState.getVersion();
+                NodeStatus oldNodeStatus = inferClosedNodeStatus(record.action());
+                sourceState.setTerminated(false);
+                sourceState.setVersion(expectedNodeVer + 1);
+                changeSet.setNodeStatusChange(new NodeStatusChange(
+                        oldNodeStatus, NodeStatus.PENDING, expectedNodeVer,
+                        record.nodeDefKey(), record.nodeId()));
+            }
+
+            // (b) 反向还原源任务状态及同批被自动作废的兄弟任务；若配置为 ALL_NODE_TASKS 且跨节点撤回，同步回滚同节点其余已审结任务
+            Set<Long> tasksNeedingAssignees = new LinkedHashSet<>();
+            Set<Long> handledTaskIds = new LinkedHashSet<>();
+            for (ActionRecallRecord.TaskTransition t : record.taskTransitions()) {
+                TaskStatus expectedCurrent = TaskStatus.fromCode(t.newStatus());
+                TaskStatus targetOld = TaskStatus.fromCode(t.oldStatus());
+                long tVer = sourceState.getTaskVersion(t.taskId());
+                if (sourceState.getStatus(t.taskId()) != expectedCurrent) {
+                    throw new RecallNotAllowedException("任务当前状态已变化，无法撤回 taskId=" + t.taskId());
+                }
+                sourceState.setStatus(t.taskId(), targetOld);
+                sourceState.advanceTaskVersion(t.taskId());
+                changeSet.getTaskChanges().add(new TaskStatusChange(
+                        t.taskId(), expectedCurrent.code, targetOld.code, tVer));
+                handledTaskIds.add(t.taskId());
+                if (targetOld == TaskStatus.PENDING) {
+                    tasksNeedingAssignees.add(t.taskId());
+                }
+            }
+
+            RecallStrategy recallStrategy = resolveNodeRecallStrategy(compiledDef, record.nodeDefKey());
+            List<ActionRecallRecord> peerRecordsToRecall = List.of();
+            if (record.nodeTerminated() && recallStrategy == RecallStrategy.ALL_NODE_TASKS) {
+                Set<Long> extraResetTaskIds = new LinkedHashSet<>();
+                for (Long tid : sourceState.allTaskIds()) {
+                    if (handledTaskIds.contains(tid)) {
+                        continue;
+                    }
+                    TaskStatus st = sourceState.getStatus(tid);
+                    if (st == TaskStatus.APPROVED
+                            || st == TaskStatus.REJECTED
+                            || st == TaskStatus.TIMEOUT_HANDLED) {
+                        long tVer = sourceState.getTaskVersion(tid);
+                        sourceState.setStatus(tid, TaskStatus.PENDING);
+                        sourceState.advanceTaskVersion(tid);
+                        changeSet.getTaskChanges().add(new TaskStatusChange(
+                                tid, st.code, TaskStatus.PENDING.code, tVer));
+                        tasksNeedingAssignees.add(tid);
+                        extraResetTaskIds.add(tid);
+                    }
+                }
+                if (!extraResetTaskIds.isEmpty()) {
+                    peerRecordsToRecall = activeRecords.stream()
+                            .filter(other -> other.id() != record.id()
+                                    && other.nodeId() == record.nodeId()
+                                    && extraResetTaskIds.contains(other.taskId()))
+                            .sorted(Comparator.comparingLong(ActionRecallRecord::id).reversed())
+                            .toList();
+                    for (ActionRecallRecord peer : peerRecordsToRecall) {
+                        changeSet.addRecalledRecordId(peer.id());
+                    }
+                }
+            }
+
+            // (c) 作废本动作派生的新任务（同节点加签/转办 或 下游新节点任务）
+            boolean sameNodeSpawn = !record.nodeTerminated() && record.launchedChildInstanceIds().isEmpty();
+            if (sameNodeSpawn) {
+                for (ActionRecallRecord.SpawnedTask s : record.spawnedTasks()) {
+                    long sVer = sourceState.getTaskVersion(s.taskId());
+                    sourceState.setStatus(s.taskId(), TaskStatus.VOIDED);
+                    sourceState.advanceTaskVersion(s.taskId());
+                    if ("ADD_SIGN".equals(record.action())) {
+                        sourceState.removeAddSignRelation(s.taskId());
+                    }
+                    changeSet.getTaskChanges().add(new TaskStatusChange(
+                            s.taskId(), TaskStatus.PENDING.code, TaskStatus.VOIDED.code, sVer));
+                    voidedTaskIds.add(s.taskId());
+                }
+            } else {
+                voidSpawnedDownstream(instanceId, record, changeSet,
+                        updatedNodeStates, voidedNodeIds, voidedTaskIds);
+            }
+            updatedNodeStates.add(sourceState);
+            appendJoinArrivalRemovals(instanceId, record, changeSet);
+
+            // (d) 恢复待办任务对应的 assigneeId 以刷新 PendingTaskFeed
+            Map<Long, Long> assigneeByTaskId = resolveAssignees(instanceId, record.nodeId(), tasksNeedingAssignees);
+            for (Long restoredTaskId : tasksNeedingAssignees) {
+                restoredTasks.add(new RecallCommitRequest.RestoredTaskInfo(
+                        restoredTaskId, record.nodeId(), record.tokenId(), assigneeByTaskId.get(restoredTaskId)));
+            }
+
+            // (e) 未被后续覆盖时回滚本次写入（及同批整节点撤回关联动作写入）的流程变量
+            List<ActionRecallRecord> varRollbackOrder = new ArrayList<>(1 + peerRecordsToRecall.size());
+            varRollbackOrder.add(record);
+            varRollbackOrder.addAll(peerRecordsToRecall);
+            rollbackFormVariablesIfNotOverwritten(instanceId, varRollbackOrder, changeSet);
+
+            // (f) 恢复 Token 位置与状态（含分叉撤销）
+            TokenState targetTokenState = TokenState.valueOf(record.beforeTokenState());
+            List<ExecutionToken> updatedTokens = new ArrayList<>();
+            restoreTokensToPreActionState(record, targetTokenState, tokenById, changeSet, updatedTokens);
+
+            // (g) 若为子流程父回滚子，标记 sub_process_relation 为 RECALLED（合并未刷盘 PendingChangeStore 关系视图）
+            if (!canceledChildren.isEmpty()) {
+                LocalDateTime now = LocalDateTime.now();
+                for (Long childId : record.launchedChildInstanceIds()) {
+                    SubProcessRelationEntity rel = findRelationByChildInstance(childId, instanceId);
+                    if (rel != null) {
+                        changeSet.addSubProcessRelationChange(relationWithStatus(rel, "RECALLED", now));
+                    }
+                }
+            }
+
+            // (h) 终态实例复活为 RUNNING，并作废终态自动节点以对齐后续重入版本
+            String newInstanceStatus = null;
+            if (record.instanceTerminated()) {
+                newInstanceStatus = "RUNNING";
+                changeSet.setInstanceStatusChange(new InstanceStatusChange(
+                        record.afterInstanceStatus(), "RUNNING"));
+                voidTerminalAutoNodeIfPresent(instanceId, record, changeSet, updatedNodeStates);
+            }
+
+            // (i) 标记原操作台账 RECALLED + 记录审计、当前节点、流转轨迹与领域事件
+            changeSet.addRecalledRecordId(record.id());
+            changeSet.setCurrentNodeChange(new CurrentNodeChange(
+                    instanceId, record.nodeId(), record.beforeNodeKey(), "ACTIVE", LocalDateTime.now()));
+            if (!Objects.equals(record.afterNodeKey(), record.beforeNodeKey())) {
+                changeSet.addTransitionLogChange(new TransitionLogChange(
+                        idGenerator.getAsLong(), instanceId, record.afterNodeKey(),
+                        record.beforeNodeKey(), "RECALL", LocalDateTime.now()));
+            }
+            String recallOpinion = formatRecallAuditOpinion(
+                    record, recallStrategy, tasksNeedingAssignees.size(), canceledChildren.size(), reason);
+            changeSet.getAuditEntries().add(new AuditEntry(
+                    record.nodeId(), record.taskId(), operatorId,
+                    ActionType.RECALL.name(), recallOpinion, true));
+            Map<String, Object> recallPayload = new LinkedHashMap<>();
+            recallPayload.put("sourceAction", record.action());
+            recallPayload.put("restoredNodeKey", record.beforeNodeKey());
+            recallPayload.put("instanceRevived", record.instanceTerminated());
+            recallPayload.put("recallStrategy", recallStrategy.name());
+            recallPayload.put("restoredTaskIds", List.copyOf(tasksNeedingAssignees));
+            changeSet.addEventChange(new EventChange(
+                    "ACTION_RECALLED", instanceId, record.nodeId(),
+                    List.of(record.taskId()),
+                    Map.copyOf(recallPayload)));
+
+            // ⑤ 提交前登记子流程实例身份（复活场景防淘汰后再次完成漏发回调并解除重完结拦截）
+            if (record.instanceTerminated() && subProcessCoordinator != null
+                    && resolveParentInstanceId(instanceId) != null) {
+                subProcessCoordinator.markChildRevived(instanceId, record.actionLsn());
+            }
+
+            // ⑥ 提交 WAL / WriteBuffer 并同步刷新全部运行时缓存/路由/待办源
+            long lsn = submitter.commitAndPublishRecall(new RecallCommitRequest(
+                    instanceId, changeSet, updatedNodeStates, updatedTokens,
+                    newInstanceStatus, false, voidedNodeIds, voidedTaskIds,
+                    restoredTasks, !changeSet.getFormVarChanges().isEmpty(), compiledDef));
+            evictJoinArrivalsInKernel(instanceId, record);
+
+            log.info("任务级撤回成功 taskId={} instanceId={} action={} restoredNode={} revived={} canceledChildren={} lsn={}",
+                    record.taskId(), instanceId, record.action(), record.beforeNodeKey(),
+                    record.instanceTerminated(), canceledChildren, lsn);
+            return new RecallResult(true, instanceId, record.nodeId(), record.taskId(),
+                    record.beforeNodeKey(), record.instanceTerminated(), canceledChildren);
+        });
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 不变量校验与回滚细粒度辅助
+    // ────────────────────────────────────────────────────────────────
+
+    private void ensureRecordStillActive(ActionRecallRecord record) {
+        boolean stillActive = recallRecordStore.findActiveByInstanceId(record.instanceId()).stream()
+                .anyMatch(item -> item.id() == record.id());
+        if (!stillActive) {
+            throw new RecallNotAllowedException("该操作已被撤回或不再有效 recordId=" + record.id());
+        }
+    }
+
+    private void verifySameNodeDownstreamUntouched(long instanceId,
+                                                  ActionRecallRecord record,
+                                                  ExecutionToken currentToken,
+                                                  List<ActionRecallRecord> activeRecords) {
+        if (!Objects.equals(record.beforeNodeKey(), currentToken.currentNodeKey())
+                || currentToken.tokenState() != TokenState.ACTIVE) {
+            throw new RecallNotAllowedException("当前节点已流转，无法撤回 taskId=" + record.taskId());
+        }
+        NodeState sourceState = submitter.loadNodeStateForRecall(instanceId, record.nodeId(), record.nodeDefKey());
+        if (sourceState.isTerminated()) {
+            throw new RecallNotAllowedException("当前节点已完结，无法撤回 taskId=" + record.taskId());
+        }
+        Set<Long> actedTaskIds = activeTaskIdsExcluding(activeRecords, record.id());
+        for (ActionRecallRecord.TaskTransition transition : record.taskTransitions()) {
+            TaskStatus currentStatus = sourceState.getStatus(transition.taskId());
+            if (currentStatus.code != transition.newStatus()) {
+                throw new RecallNotAllowedException("源任务状态已变化，无法撤回 taskId=" + transition.taskId());
+            }
+        }
+        for (ActionRecallRecord.SpawnedTask spawned : record.spawnedTasks()) {
+            if (actedTaskIds.contains(spawned.taskId())
+                    || sourceState.getStatus(spawned.taskId()) != TaskStatus.PENDING) {
+                throw new RecallNotAllowedException("派生任务(转办/加签)已被后续处理，无法撤回 taskId="
+                        + spawned.taskId());
+            }
+        }
+        // 同任务上不能有更晚的尚未撤回操作（确保 LIFO 语义，如多次加签）
+        boolean hasLaterOnSameTask = activeRecords.stream()
+                .anyMatch(other -> other.id() > record.id() && other.taskId() == record.taskId());
+        if (hasLaterOnSameTask) {
+            throw new RecallNotAllowedException("该任务存在更晚的待撤回操作，请先按顺序撤回最近一次操作 taskId="
+                    + record.taskId());
+        }
+    }
+
+    private void verifyCrossNodeDownstreamUntouched(long instanceId,
+                                                    ActionRecallRecord record,
+                                                    Map<Long, ExecutionToken> tokenById,
+                                                    List<ActionRecallRecord> activeRecords) {
+        if (record.forkedTokens().isEmpty()) {
+            ExecutionToken token = tokenById.get(record.tokenId());
+            if (token == null
+                    || !Objects.equals(record.afterNodeKey(), token.currentNodeKey())
+                    || !Objects.equals(record.afterTokenState(), token.tokenState().name())) {
+                throw new RecallNotAllowedException("流程下游已继续流转，无法撤回 taskId=" + record.taskId());
+            }
+        } else {
+            for (ActionRecallRecord.ForkedTokenSnapshot forked : record.forkedTokens()) {
+                ExecutionToken live = tokenById.get(forked.tokenId());
+                if (live == null
+                        || !Objects.equals(forked.nodeDefKey(), live.currentNodeKey())
+                        || !Objects.equals(forked.tokenState(), live.tokenState().name())) {
+                    throw new RecallNotAllowedException("并行分支下游已发生流转，无法撤回 forkedTokenId="
+                            + forked.tokenId());
+                }
+            }
+        }
+        Set<Long> actedTaskIds = activeTaskIdsExcluding(activeRecords, record.id());
+        Map<Long, NodeState> targetStates = new HashMap<>();
+        for (ActionRecallRecord.SpawnedTask spawned : record.spawnedTasks()) {
+            if (actedTaskIds.contains(spawned.taskId())) {
+                throw new RecallNotAllowedException("下游任务已被操作(含加签/转办)，无法撤回 downstreamTaskId="
+                        + spawned.taskId());
+            }
+            NodeState targetState = targetStates.computeIfAbsent(spawned.nodeId(),
+                    nid -> submitter.loadNodeStateForRecall(instanceId, nid, spawned.nodeDefKey()));
+            if (targetState.isTerminated() || targetState.getStatus(spawned.taskId()) != TaskStatus.PENDING) {
+                throw new RecallNotAllowedException("下游任务已完成或节点已终态，无法撤回 downstreamTaskId="
+                        + spawned.taskId());
+            }
+        }
+        // 跨节点动作若未产生新任务且未派生分支也非终态（且非 SUB_PROCESS_RESUME 等待场景），检查同 Token 上无更晚操作
+        if (record.spawnedTasks().isEmpty() && record.forkedTokens().isEmpty()
+                && !record.instanceTerminated() && !"SUB_PROCESS_RESUME".equals(record.action())) {
+            boolean hasLaterOnSameToken = activeRecords.stream()
+                    .anyMatch(other -> other.id() > record.id() && other.tokenId() == record.tokenId());
+            if (hasLaterOnSameToken && record.launchedChildInstanceIds().isEmpty()) {
+                throw new RecallNotAllowedException("流程后续已有新操作，无法撤回 taskId=" + record.taskId());
+            }
+        }
+        verifyJoinArrivalsNotCompleted(instanceId, record, tokenById);
+    }
+
+    private void verifyJoinArrivalsNotCompleted(long instanceId,
+                                                ActionRecallRecord record,
+                                                Map<Long, ExecutionToken> tokenById) {
+        if (record.joinArrivals().isEmpty()) {
+            return;
+        }
+        for (ActionRecallRecord.JoinArrivalSnapshot arrival : record.joinArrivals()) {
+            if (workflowKernel instanceof DefaultWorkflowKernel defaultKernel
+                    && defaultKernel.isJoinCompleted(instanceId, arrival.joinNodeKey())) {
+                throw new RecallNotAllowedException("并行汇聚已放行，无法撤回 taskId=" + record.taskId());
+            }
+            ExecutionToken arrivedToken = tokenById == null ? null : tokenById.get(arrival.tokenId());
+            if (arrivedToken != null && arrivedToken.tokenState() == TokenState.COMPLETED) {
+                throw new RecallNotAllowedException("汇聚分支 Token 已终态放行，无法撤回 taskId=" + record.taskId());
+            }
+            boolean arrivalExists = !(workflowKernel instanceof DefaultWorkflowKernel defaultKernel)
+                    || defaultKernel.hasJoinArrival(instanceId, arrival.joinNodeKey(), arrival.tokenId());
+            if (!arrivalExists && (joinArrivalMapper != null || pendingChangeStore != null)) {
+                arrivalExists = hasDurableJoinArrival(instanceId, arrival.joinNodeKey(), arrival.tokenId());
+            }
+            if (!arrivalExists) {
+                throw new RecallNotAllowedException("并行汇聚已放行或到达记录已清理，无法撤回 taskId=" + record.taskId());
+            }
+        }
+    }
+
+    /**
+     * 方法说明：当 Kernel 内存半汇聚集合未命中（重启窗口或超期清理）时，联合 join_arrival 表与 PendingChangeStore 判断该到达是否仍未收敛。
+     */
+    private boolean hasDurableJoinArrival(long instanceId, String joinNodeKey, long tokenId) {
+        boolean exists = joinArrivalMapper != null
+                && joinArrivalMapper.countArrival(instanceId, joinNodeKey, tokenId) > 0;
+        if (pendingChangeStore != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                for (JoinArrivalChange arrivalChange : cs.getJoinArrivals()) {
+                    if (Objects.equals(arrivalChange.instanceId(), instanceId)
+                            && Objects.equals(arrivalChange.joinNodeKey(), joinNodeKey)
+                            && arrivalChange.tokenId() == tokenId) {
+                        exists = true;
+                    }
+                }
+                for (JoinArrivalRemoval removal : cs.getJoinArrivalRemovals()) {
+                    if (Objects.equals(removal.instanceId(), instanceId)
+                            && Objects.equals(removal.joinNodeKey(), joinNodeKey)
+                            && removal.tokenIds().contains(tokenId)) {
+                        exists = false;
+                    }
+                }
+            }
+        }
+        return exists;
+    }
+
+    private static void appendJoinArrivalRemovals(long instanceId,
+                                                  ActionRecallRecord record,
+                                                  ChangeSet changeSet) {
+        if (record.joinArrivals().isEmpty()) {
+            return;
+        }
+        for (ActionRecallRecord.JoinArrivalSnapshot arrival : record.joinArrivals()) {
+            changeSet.getJoinArrivalRemovals().add(new JoinArrivalRemoval(
+                    instanceId, arrival.joinNodeKey(), List.of(arrival.tokenId())));
+        }
+    }
+
+    private void evictJoinArrivalsInKernel(long instanceId, ActionRecallRecord record) {
+        if (record.joinArrivals().isEmpty()) {
+            return;
+        }
+        if (workflowKernel instanceof DefaultWorkflowKernel defaultKernel) {
+            for (ActionRecallRecord.JoinArrivalSnapshot arrival : record.joinArrivals()) {
+                defaultKernel.removeJoinArrival(instanceId, arrival.joinNodeKey(), arrival.tokenId());
+            }
+        }
+    }
+
+    private static RecallStrategy resolveNodeRecallStrategy(CompiledDefinition compiledDef, String nodeDefKey) {
+        if (compiledDef == null || compiledDef.graph() == null || nodeDefKey == null) {
+            return RecallStrategy.SELF_ONLY;
+        }
+        return compiledDef.graph().node(nodeDefKey)
+                .filter(node -> node.nodeType() == NodeType.APPROVAL
+                        && (node.signStrategyType() == SignStrategyType.COUNTERSIGN
+                        || node.signStrategyType() == SignStrategyType.PERCENTAGE))
+                .map(ExecutionGraphNode::recallStrategy)
+                .orElse(RecallStrategy.SELF_ONLY);
+    }
+
+    private void voidSpawnedDownstream(long instanceId,
+                                       ActionRecallRecord record,
+                                       ChangeSet changeSet,
+                                       List<NodeState> updatedNodes,
+                                       List<Long> voidedNodeIds,
+                                       List<Long> voidedTaskIds) {
+        if (record.spawnedTasks().isEmpty()) {
+            return;
+        }
+        Map<Long, NodeState> byNodeId = new LinkedHashMap<>();
+        Map<Long, String> keyByNodeId = new LinkedHashMap<>();
+        for (ActionRecallRecord.SpawnedTask spawned : record.spawnedTasks()) {
+            NodeState targetState = byNodeId.computeIfAbsent(spawned.nodeId(),
+                    nid -> submitter.loadNodeStateForRecall(instanceId, nid, spawned.nodeDefKey()));
+            keyByNodeId.putIfAbsent(spawned.nodeId(), spawned.nodeDefKey());
+            long sVer = targetState.getTaskVersion(spawned.taskId());
+            targetState.setStatus(spawned.taskId(), TaskStatus.VOIDED);
+            targetState.advanceTaskVersion(spawned.taskId());
+            changeSet.getTaskChanges().add(new TaskStatusChange(
+                    spawned.taskId(), TaskStatus.PENDING.code, TaskStatus.VOIDED.code, sVer));
+            voidedTaskIds.add(spawned.taskId());
+        }
+        for (Map.Entry<Long, NodeState> entry : byNodeId.entrySet()) {
+            Long nid = entry.getKey();
+            NodeState targetState = entry.getValue();
+            if (!targetState.isTerminated()) {
+                long nVer = targetState.getVersion();
+                targetState.setTerminated(true);
+                targetState.setVersion(nVer + 1);
+                changeSet.setNodeStatusChange(new NodeStatusChange(
+                        NodeStatus.PENDING, NodeStatus.VOIDED, nVer, keyByNodeId.get(nid), nid));
+            }
+            updatedNodes.add(targetState);
+            voidedNodeIds.add(nid);
+        }
+    }
+
+    /** 方法说明：终态复活时同步作废终态自动节点（如 end）并发布其最新版本号到 Holder，防再次流转乐观锁冲突。 */
+    private void voidTerminalAutoNodeIfPresent(long instanceId,
+                                               ActionRecallRecord record,
+                                               ChangeSet changeSet,
+                                               List<NodeState> updatedNodes) {
+        if (!record.instanceTerminated()
+                || record.afterNodeKey() == null
+                || record.afterNodeKey().isBlank()
+                || Objects.equals(record.afterNodeKey(), record.beforeNodeKey())) {
+            return;
+        }
+        long endNodeId = NodeIdCodec.nodeIdFor(record.tokenId(), record.afterNodeKey());
+        NodeState endState = submitter.loadNodeStateForRecall(instanceId, endNodeId, record.afterNodeKey());
+        if (endState.getVersion() > 0 || endState.isTerminated()) {
+            long endVer = endState.getVersion();
+            changeSet.setNodeStatusChange(new NodeStatusChange(
+                    inferClosedNodeStatus(record.action()),
+                    NodeStatus.VOIDED,
+                    endVer,
+                    record.afterNodeKey(),
+                    endNodeId));
+            endState.setVersion(endVer + 1);
+            endState.setTerminated(true);
+            updatedNodes.add(endState);
+        }
+    }
+
+    private void rollbackFormVariablesIfNotOverwritten(long instanceId,
+                                                       ActionRecallRecord record,
+                                                       ChangeSet changeSet) {
+        rollbackFormVariablesIfNotOverwritten(instanceId, List.of(record), changeSet);
+    }
+
+    /** 方法说明：按操作倒序依次回滚未被后续改写的变量变更，支持整节点撤回串联回退同节点多次改写。 */
+    private void rollbackFormVariablesIfNotOverwritten(long instanceId,
+                                                       List<ActionRecallRecord> orderedDescRecords,
+                                                       ChangeSet changeSet) {
+        boolean hasAnyVars = orderedDescRecords.stream()
+                .anyMatch(rec -> !rec.variableSnapshots().isEmpty());
+        if (!hasAnyVars) {
+            return;
+        }
+        Map<String, Object> currentVariables = submitter.resolveVariablesForRecall(instanceId);
+        Map<String, String> workingEncoded = new HashMap<>();
+        for (Map.Entry<String, Object> entry : currentVariables.entrySet()) {
+            if (entry.getValue() != null) {
+                workingEncoded.put(entry.getKey(), VariableCodec.encode(entry.getValue()));
+            }
+        }
+        Map<String, String> initialEncoded = new HashMap<>(workingEncoded);
+        Set<String> rolledBackKeys = new LinkedHashSet<>();
+        for (ActionRecallRecord rec : orderedDescRecords) {
+            for (ActionRecallRecord.VariableSnapshot snap : rec.variableSnapshots()) {
+                String currentEncoded = workingEncoded.get(snap.key());
+                if (Objects.equals(currentEncoded, snap.newValue())) {
+                    workingEncoded.put(snap.key(), snap.oldValue());
+                    rolledBackKeys.add(snap.key());
+                } else {
+                    log.debug("变量已被后续操作覆盖，撤回保留当前新值 instanceId={} key={}", instanceId, snap.key());
+                }
+            }
+        }
+        for (String key : rolledBackKeys) {
+            String oldVal = initialEncoded.get(key);
+            String newVal = workingEncoded.get(key);
+            if (!Objects.equals(oldVal, newVal)) {
+                changeSet.addFormVariableChange(new FormVariableChange(key, oldVal, newVal, null));
+            }
+        }
+    }
+
+    private void restoreTokensToPreActionState(ActionRecallRecord record,
+                                               TokenState targetTokenState,
+                                               Map<Long, ExecutionToken> tokenById,
+                                               ChangeSet changeSet,
+                                               List<ExecutionToken> updatedTokens) {
+        ExecutionToken primary = tokenById.get(record.tokenId());
+        if (primary == null) {
+            throw new IllegalStateException("找不到待恢复 Token tokenId=" + record.tokenId());
+        }
+        if (!record.forkedTokens().isEmpty()) {
+            for (ActionRecallRecord.ForkedTokenSnapshot forked : record.forkedTokens()) {
+                ExecutionToken child = tokenById.get(forked.tokenId());
+                if (child != null && child.tokenState() != TokenState.CANCELED) {
+                    ExecutionToken canceled = child.withTokenState(TokenState.CANCELED);
+                    changeSet.replaceTokenSnapshot(canceled);
+                    updatedTokens.add(canceled);
+                }
+            }
+            changeSet.addForkGroupRemoval(new ForkGroupRemoval(record.instanceId(), primary.tokenId()));
+            if (workflowKernel instanceof DefaultWorkflowKernel defaultKernel) {
+                defaultKernel.removeForkGroup(primary.tokenId());
+            }
+            primary = primary.withChildren(List.of());
+        }
+        ExecutionToken restored = new ExecutionToken(
+                primary.tokenId(),
+                primary.parentTokenId(),
+                primary.childTokenIds(),
+                record.beforeNodeKey(),
+                targetTokenState,
+                primary.scopeType(),
+                primary.joinCounter(),
+                primary.loopCounter(),
+                primary.processDefId(),
+                primary.definitionVersion());
+        changeSet.replaceTokenSnapshot(restored);
+        updatedTokens.add(restored);
+    }
+
+    private Map<Long, Long> resolveAssignees(long instanceId, long nodeId, Set<Long> taskIds) {
+        if (taskIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, Long> result = new HashMap<>(submitter.findCachedTaskAssignees(instanceId));
+        boolean allFound = taskIds.stream().allMatch(result::containsKey);
+        if (!allFound && taskInstanceMapper != null) {
+            List<TaskInstanceEntity> dbTasks = taskInstanceMapper.selectByNodeId(nodeId);
+            if (dbTasks != null) {
+                for (TaskInstanceEntity row : dbTasks) {
+                    if (Objects.equals(instanceId, row.getInstanceId()) && row.getAssigneeId() != null) {
+                        result.putIfAbsent(row.getId(), row.getAssigneeId());
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private Long resolveParentInstanceId(long instanceId) {
+        WorkflowInstanceView view = submitter.resolveInstanceViewForRecall(instanceId);
+        if (view != null && view.parentProcessInstanceId() != null) {
+            return view.parentProcessInstanceId();
+        }
+        SubProcessRelationEntity rel = findRelationByChildInstance(instanceId, null);
+        return rel == null ? null : rel.getParentInstanceId();
+    }
+
+    private CompiledDefinition resolveDefinitionForInstance(long instanceId, long tokenId) {
+        List<ExecutionToken> tokens = submitter.loadInstanceTokens(instanceId);
+        ExecutionToken target = tokens.stream()
+                .filter(t -> t.tokenId() == tokenId)
+                .findFirst()
+                .orElse(tokens.isEmpty() ? null : tokens.getFirst());
+        return target == null ? null : submitter.resolveCompiledDefinitionForRecall(instanceId, target);
+    }
+
+    /**
+     * 方法说明：查询指定父实例当前全部非 RECALLED 的直接子流程实例 ID（合并 DB 与 PendingChangeStore 未刷盘关系）。
+     */
+    private List<Long> directChildInstances(long instanceId) {
+        List<SubProcessRelationEntity> rows = findRelationsByParentInstance(instanceId);
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        return rows.stream()
+                .filter(row -> !"RECALLED".equalsIgnoreCase(row.getStatus()))
+                .map(SubProcessRelationEntity::getChildInstanceId)
+                .toList();
+    }
+
+    /**
+     * 方法说明：合并 DB 已落库关系与 PendingChangeStore 中尚未刷入 DB 的子流程关系变更（按 childInstanceId 后写覆盖）。
+     */
+    private List<SubProcessRelationEntity> findRelationsByParentInstance(long parentInstanceId) {
+        Map<Long, SubProcessRelationEntity> byChild = new LinkedHashMap<>();
+        if (subProcessRelationMapper != null) {
+            List<SubProcessRelationEntity> dbRows = subProcessRelationMapper.findByParentInstance(parentInstanceId);
+            if (dbRows != null) {
+                for (SubProcessRelationEntity row : dbRows) {
+                    if (row != null && row.getChildInstanceId() != null) {
+                        byChild.put(row.getChildInstanceId(), copyRelationEntity(row));
+                    }
+                }
+            }
+        }
+        for (SubProcessRelationChange change : submitter.findPendingSubProcessRelations(parentInstanceId)) {
+            if (change == null || change.childInstanceId() == null) {
+                continue;
+            }
+            SubProcessRelationEntity existing = byChild.get(change.childInstanceId());
+            byChild.put(change.childInstanceId(), applyPendingRelationChange(existing, change));
+        }
+        return List.copyOf(byChild.values());
+    }
+
+    /**
+     * 方法说明：按子流程实例 ID 查找父子关系，优先合并父实例在 PendingChangeStore 中尚未刷盘的关系变更。
+     */
+    private SubProcessRelationEntity findRelationByChildInstance(long childInstanceId, Long knownParentInstanceId) {
+        SubProcessRelationEntity dbRel = subProcessRelationMapper == null
+                ? null : subProcessRelationMapper.findByChildInstance(childInstanceId);
+        Long parentId = knownParentInstanceId != null
+                ? knownParentInstanceId
+                : (dbRel != null ? dbRel.getParentInstanceId() : null);
+        if (parentId == null) {
+            WorkflowInstanceView childView = submitter.resolveInstanceViewForRecall(childInstanceId);
+            if (childView != null) {
+                parentId = childView.parentProcessInstanceId();
+            }
+        }
+        if (parentId != null) {
+            for (SubProcessRelationEntity merged : findRelationsByParentInstance(parentId)) {
+                if (Objects.equals(childInstanceId, merged.getChildInstanceId())) {
+                    return merged;
+                }
+            }
+        }
+        return dbRel;
+    }
+
+    private static SubProcessRelationEntity copyRelationEntity(SubProcessRelationEntity src) {
+        SubProcessRelationEntity copy = new SubProcessRelationEntity();
+        copy.setId(src.getId());
+        copy.setParentInstanceId(src.getParentInstanceId());
+        copy.setParentTokenId(src.getParentTokenId());
+        copy.setParentNodeId(src.getParentNodeId());
+        copy.setParentNodeDefKey(src.getParentNodeDefKey());
+        copy.setChildInstanceId(src.getChildInstanceId());
+        copy.setChildProcessDefId(src.getChildProcessDefId());
+        copy.setChildProcessDefVersion(src.getChildProcessDefVersion());
+        copy.setChildProcessKey(src.getChildProcessKey());
+        copy.setCompletionCondition(src.getCompletionCondition());
+        copy.setRequiredCount(src.getRequiredCount());
+        copy.setOnErrorPolicy(src.getOnErrorPolicy());
+        copy.setWritebackVariablesJson(src.getWritebackVariablesJson());
+        copy.setStatus(src.getStatus());
+        copy.setCreatedAt(src.getCreatedAt());
+        copy.setCompletedAt(src.getCompletedAt());
+        copy.setUpdatedAt(src.getUpdatedAt());
+        return copy;
+    }
+
+    private static SubProcessRelationEntity applyPendingRelationChange(SubProcessRelationEntity existing,
+                                                                       SubProcessRelationChange change) {
+        SubProcessRelationEntity entity = existing != null ? copyRelationEntity(existing) : new SubProcessRelationEntity();
+        if (change.id() != null) entity.setId(change.id());
+        if (change.parentInstanceId() != null) entity.setParentInstanceId(change.parentInstanceId());
+        if (change.parentTokenId() != null) entity.setParentTokenId(change.parentTokenId());
+        if (change.parentNodeId() != null) entity.setParentNodeId(change.parentNodeId());
+        if (change.parentNodeDefKey() != null) entity.setParentNodeDefKey(change.parentNodeDefKey());
+        if (change.childInstanceId() != null) entity.setChildInstanceId(change.childInstanceId());
+        if (change.childProcessDefId() != null) entity.setChildProcessDefId(change.childProcessDefId());
+        entity.setChildProcessDefVersion(change.childProcessDefVersion());
+        if (change.childProcessKey() != null) entity.setChildProcessKey(change.childProcessKey());
+        if (change.completionCondition() != null) entity.setCompletionCondition(change.completionCondition().name());
+        entity.setRequiredCount(change.requiredCount());
+        if (change.onErrorPolicy() != null) entity.setOnErrorPolicy(change.onErrorPolicy().name());
+        if ("REOPENED".equalsIgnoreCase(change.status())
+                || "COMPENSATED_CREATED".equalsIgnoreCase(change.status())) {
+            entity.setStatus("CREATED");
+            entity.setCompletedAt(null);
+        } else if (change.status() != null) {
+            entity.setStatus(change.status());
+            entity.setCompletedAt(change.completedAt());
+        }
+        if (entity.getCreatedAt() == null && change.createdAt() != null) {
+            entity.setCreatedAt(change.createdAt());
+        }
+        return entity;
+    }
+
+    private record CanceledChildCompensation(
+            long childId,
+            List<NodeState> preCancelNodes,
+            List<ExecutionToken> preCancelTokens,
+            List<RecallCommitRequest.RestoredTaskInfo> preCancelPendingTasks,
+            Long lastNodeId,
+            String lastNodeKey,
+            List<SubProcessRelationEntity> preCancelNestedRelations) {
+    }
+
+    private record ParentRevivalCompensation(
+            long parentId,
+            long childId,
+            long childTerminalLsn,
+            boolean suppressedOnly,
+            ActionRecallRecord parentResume,
+            String previousParentStatus,
+            List<NodeState> preRollbackNodes,
+            List<ExecutionToken> preRollbackTokens,
+            List<RecallCommitRequest.RestoredTaskInfo> preRollbackPendingTasks,
+            Map<String, FormVariableChange> rolledBackVarChanges,
+            SubProcessRelationEntity previousRelation,
+            List<SubProcessRelationEntity> downstreamRelationsBefore,
+            List<CanceledChildCompensation> canceledDownstreamChildren) {
+
+        static ParentRevivalCompensation suppressedOnly(long parentId, long childId, long childTerminalLsn) {
+            return new ParentRevivalCompensation(parentId, childId, childTerminalLsn, true,
+                    null, null, List.of(), List.of(), List.of(), Map.of(), null, List.of(), List.of());
+        }
+    }
+
+    private static ExecutionToken findWaitingSubProcessToken(List<ExecutionToken> tokens,
+                                                             SubProcessRelationEntity rel) {
+        if (rel != null) {
+            for (ExecutionToken token : tokens) {
+                if (token.tokenId() == rel.getParentTokenId()
+                        && token.tokenState() == TokenState.WAITING
+                        && Objects.equals(token.currentNodeKey(), rel.getParentNodeDefKey())) {
+                    return token;
+                }
+            }
+        }
+        return tokens.stream()
+                .filter(t -> t.tokenState() == TokenState.WAITING)
+                .findFirst()
+                .orElse(null);
+    }
+
+    private static Set<Long> activeTaskIdsExcluding(List<ActionRecallRecord> records, long excludedId) {
+        Set<Long> taskIds = new HashSet<>();
+        for (ActionRecallRecord rec : records) {
+            if (rec.id() != excludedId) {
+                taskIds.add(rec.taskId());
+            }
+        }
+        return taskIds;
+    }
+
+    private static Map<Long, ExecutionToken> indexById(List<ExecutionToken> tokens) {
+        Map<Long, ExecutionToken> map = new LinkedHashMap<>();
+        for (ExecutionToken token : tokens) {
+            map.put(token.tokenId(), token);
+        }
+        return map;
+    }
+
+    private static NodeStatus inferClosedNodeStatus(String action) {
+        if ("REJECT".equals(action)) {
+            return NodeStatus.REJECTED;
+        }
+        if ("JUMP_TO_NODE".equals(action) || "REJECT_TO_NODE".equals(action)) {
+            return NodeStatus.JUMPED;
+        }
+        return NodeStatus.APPROVED;
+    }
+
+    private static ActionType parseAction(String raw) {
+        try {
+            return ActionType.valueOf(raw);
+        } catch (Exception error) {
+            return null;
+        }
+    }
+
+    private static String formatRecallAuditOpinion(ActionRecallRecord record, RecallStrategy strategy,
+                                                   int restoredCount, int canceledChildrenCount, String reason) {
+        String actionLabel = switch (record.action() == null ? "" : record.action()) {
+            case "APPROVE" -> "审批通过";
+            case "REJECT" -> "审批驳回";
+            case "REJECT_TO_NODE" -> "退回节点";
+            case "JUMP_TO_NODE" -> "人工跳审";
+            case "TRANSFER" -> "任务转办";
+            case "ADD_SIGN" -> "加签";
+            default -> record.action() == null ? "原操作" : record.action();
+        };
+        StringBuilder sb = new StringBuilder("撤回【").append(actionLabel).append("】");
+        if (record.beforeNodeKey() != null && record.afterNodeKey() != null
+                && !Objects.equals(record.beforeNodeKey(), record.afterNodeKey())) {
+            sb.append("（").append(record.afterNodeKey()).append(" → ").append(record.beforeNodeKey()).append("）");
+        }
+        if (record.nodeTerminated() && strategy == RecallStrategy.ALL_NODE_TASKS && restoredCount > 1) {
+            sb.append("，整节点重置 ").append(restoredCount).append(" 条任务");
+        } else if (restoredCount > 0) {
+            sb.append("，恢复 ").append(restoredCount).append(" 条任务");
+        }
+        if (canceledChildrenCount > 0) {
+            sb.append("，取消子流程 ").append(canceledChildrenCount).append(" 个");
+        }
+        if (record.instanceTerminated()) {
+            sb.append("，复活终态实例");
+        }
+        if (reason != null && !reason.isBlank()) {
+            sb.append(" · 原因：").append(reason.trim());
+        }
+        return sb.length() <= 500 ? sb.toString() : sb.substring(0, 497) + "...";
+    }
+
+    private static SubProcessRelationChange relationWithStatus(SubProcessRelationEntity entity,
+                                                              String newStatus,
+                                                              LocalDateTime completedAt) {
+        SubProcessCompletionCondition condition = SubProcessCompletionCondition.ALL;
+        try {
+            if (entity.getCompletionCondition() != null) {
+                condition = SubProcessCompletionCondition.valueOf(entity.getCompletionCondition());
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+        SubProcessErrorPolicy policy = SubProcessErrorPolicy.WAIT;
+        try {
+            if (entity.getOnErrorPolicy() != null) {
+                policy = SubProcessErrorPolicy.valueOf(entity.getOnErrorPolicy());
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+        return new SubProcessRelationChange(
+                entity.getId(),
+                entity.getParentInstanceId(),
+                entity.getParentTokenId(),
+                entity.getParentNodeId(),
+                entity.getParentNodeDefKey(),
+                entity.getChildInstanceId(),
+                entity.getChildProcessDefId(),
+                entity.getChildProcessDefVersion() == null ? 1 : entity.getChildProcessDefVersion(),
+                entity.getChildProcessKey(),
+                condition,
+                entity.getRequiredCount() == null ? 1 : entity.getRequiredCount(),
+                policy,
+                List.of(),
+                newStatus,
+                entity.getCreatedAt(),
+                completedAt);
+    }
+}

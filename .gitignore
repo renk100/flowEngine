@@ -1,0 +1,14 @@
+*.iml
+.DS_Store
+target/
+.idea/
+.worktrees/
+.mr-review/
+# 运行期产物（WAL/日志/压测输出不入库）
+.vscode/
+data/
+logs/
+perf/
+artifacts/
+# 本地私有配置（含内网地址/凭据，禁止入库）
+application-local.yml

@@ -1,0 +1,285 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "发起流程（POST /instances/start）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      740
+    ],
+    "column_fit": "spread",
+    "views": [
+      {
+        "id": "intake",
+        "label": "接入与校验",
+        "focus": [
+          "client",
+          "api",
+          "svc"
+        ],
+        "note": "HTTP 参数转成服务请求，校验权限后生成实例 ID。"
+      },
+      {
+        "id": "schedule",
+        "label": "调度与自动流转",
+        "focus": [
+          "svc",
+          "shard",
+          "kernel",
+          "registry"
+        ],
+        "note": "分片单写者内解析定义、创建根 Token，由内核自动流转到首个审批节点。"
+      },
+      {
+        "id": "commit",
+        "label": "持久化与回写",
+        "focus": [
+          "svc",
+          "wal",
+          "buffer"
+        ],
+        "note": "WAL 确认后 ACK，业务表异步批量落库。"
+      }
+    ]
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "调用方",
+      "sublabel": "HTTP"
+    },
+    {
+      "id": "api",
+      "type": "frontend",
+      "label": "Controller",
+      "sublabel": "start"
+    },
+    {
+      "id": "svc",
+      "type": "backend",
+      "label": "InstanceService",
+      "sublabel": "startDirect"
+    },
+    {
+      "id": "shard",
+      "type": "backend",
+      "label": "ShardPool",
+      "sublabel": "单写者"
+    },
+    {
+      "id": "registry",
+      "type": "database",
+      "label": "Registry",
+      "sublabel": "编译制品"
+    },
+    {
+      "id": "kernel",
+      "type": "backend",
+      "label": "Kernel",
+      "sublabel": "schedule"
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "WAL",
+      "sublabel": "group commit"
+    },
+    {
+      "id": "buffer",
+      "type": "messagebus",
+      "label": "WriteBuffer",
+      "sublabel": "批量写 MySQL"
+    }
+  ],
+  "segments": [
+    {
+      "from": 150,
+      "to": 282,
+      "label": "接入与校验"
+    },
+    {
+      "from": 300,
+      "to": 496,
+      "label": "调度与执行"
+    },
+    {
+      "from": 514,
+      "to": 660,
+      "label": "提交与落库"
+    }
+  ],
+  "messages": [
+    {
+      "id": "post-start",
+      "from": "client",
+      "to": "api",
+      "y": 182,
+      "label": "POST /instances/start",
+      "variant": "emphasis"
+    },
+    {
+      "id": "to-request",
+      "from": "api",
+      "to": "svc",
+      "y": 220,
+      "label": "toServiceRequest()"
+    },
+    {
+      "id": "submit-shard",
+      "from": "svc",
+      "to": "shard",
+      "y": 258,
+      "label": "权限校验后 submit(instanceId)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "shard-grant",
+      "from": "shard",
+      "to": "svc",
+      "y": 296,
+      "label": "获得单写者",
+      "variant": "return"
+    },
+    {
+      "id": "resolve-def",
+      "from": "svc",
+      "to": "registry",
+      "y": 334,
+      "label": "查编译制品 startNodeKey"
+    },
+    {
+      "id": "def-return",
+      "from": "registry",
+      "to": "svc",
+      "y": 372,
+      "label": "CompiledDefinition",
+      "variant": "return"
+    },
+    {
+      "id": "schedule",
+      "from": "svc",
+      "to": "kernel",
+      "y": 410,
+      "label": "kernel.schedule(根 Token)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "kernel-returns",
+      "from": "kernel",
+      "to": "svc",
+      "y": 448,
+      "label": "ChangeSet（含自动流转首个审批）",
+      "variant": "return"
+    },
+    {
+      "id": "wal-submit",
+      "from": "svc",
+      "to": "wal",
+      "y": 510,
+      "label": "durableCommitter.submit(changeSet)",
+      "variant": "security"
+    },
+    {
+      "id": "wal-ack",
+      "from": "wal",
+      "to": "svc",
+      "y": 542,
+      "label": "LSN 确认",
+      "variant": "return"
+    },
+    {
+      "id": "resp-api",
+      "from": "svc",
+      "to": "api",
+      "y": 574,
+      "label": "实例视图",
+      "variant": "return"
+    },
+    {
+      "id": "resp-client",
+      "from": "api",
+      "to": "client",
+      "y": 610,
+      "label": "200 JSON",
+      "variant": "return"
+    },
+    {
+      "id": "enqueue",
+      "from": "svc",
+      "to": "buffer",
+      "y": 646,
+      "label": "ChangeSet 入队（异步）",
+      "variant": "dashed"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "api",
+      "from": 176,
+      "to": 514,
+      "type": "frontend"
+    },
+    {
+      "participant": "svc",
+      "from": 216,
+      "to": 652,
+      "type": "backend"
+    },
+    {
+      "participant": "shard",
+      "from": 252,
+      "to": 302,
+      "type": "backend"
+    },
+    {
+      "participant": "registry",
+      "from": 328,
+      "to": 378,
+      "type": "database"
+    },
+    {
+      "participant": "kernel",
+      "from": 404,
+      "to": 456,
+      "type": "backend"
+    },
+    {
+      "participant": "wal",
+      "from": 504,
+      "to": 552,
+      "type": "database"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "关键顺序",
+      "items": [
+        "先校验权限再生成 instanceId",
+        "解析定义拿 startNodeKey",
+        "同一实例在分片内串行执行"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "自动流转",
+      "items": [
+        "start 节点不发任务，只发 MOVE/FORK",
+        "内核自动推进到首个审批节点并建任务",
+        "整段变更合并进同一个 ChangeSet"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "ACK 与落库",
+      "items": [
+        "WAL fsync 成功才返回 200",
+        "业务表由 WriteBuffer 异步批量写",
+        "崩溃恢复按 WAL 重放"
+      ]
+    }
+  ]
+}

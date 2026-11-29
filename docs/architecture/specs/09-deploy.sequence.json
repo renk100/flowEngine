@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "发布流程定义（POST /definitions/deploy）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [1080, 660],
+    "column_fit": "spread",
+    "views": [
+      { "id": "compile", "label": "编译流水线", "focus": ["client", "api", "service", "compiler"], "note": "JSON 依次经 Normalize、SemanticCheck、GraphOptimize 生成不可变制品。" },
+      { "id": "validate", "label": "语义校验", "focus": ["compiler", "service"], "note": "非法定义（未知节点、PASS 无出线、自环无 loopGuard、非排他多无条件线）在部署期拒绝。" },
+      { "id": "register", "label": "注册与持久化", "focus": ["service", "registry", "db"], "note": "制品进 Caffeine 注册中心，版本记录写库，实例运行时可查。" }
+    ]
+  },
+  "participants": [
+    { "id": "client", "type": "external", "label": "调用方", "sublabel": "设计器/运维" },
+    { "id": "api", "type": "frontend", "label": "DefinitionController", "sublabel": "deploy" },
+    { "id": "service", "type": "backend", "label": "DefinitionService", "sublabel": "deploy" },
+    { "id": "compiler", "type": "backend", "label": "JsonCompiler", "sublabel": "三段流水线" },
+    { "id": "registry", "type": "database", "label": "Registry", "sublabel": "Caffeine 制品" },
+    { "id": "db", "type": "database", "label": "MySQL", "sublabel": "版本记录" }
+  ],
+  "segments": [
+    { "from": 150, "to": 300, "label": "编译" },
+    { "from": 318, "to": 520, "label": "注册与持久化" }
+  ],
+  "messages": [
+    { "id": "post", "from": "client", "to": "api", "y": 182, "label": "POST /definitions/deploy", "variant": "emphasis" },
+    { "id": "deploy", "from": "api", "to": "service", "y": 222, "label": "deploy(keyName, definitionJson)" },
+    { "id": "compile", "from": "service", "to": "compiler", "y": 262, "label": "compileArtifacts(json)" },
+    { "id": "compiled", "from": "compiler", "to": "service", "y": 302, "label": "CompiledDefinition（含 RouteTable）", "variant": "return" },
+    { "id": "register", "from": "service", "to": "registry", "y": 342, "label": "register(processDefId, version)", "variant": "emphasis" },
+    { "id": "save", "from": "service", "to": "db", "y": 382, "label": "save 版本记录" },
+    { "id": "saved", "from": "db", "to": "service", "y": 422, "label": "ok", "variant": "return" },
+    { "id": "view", "from": "service", "to": "api", "y": 462, "label": "定义视图", "variant": "return" },
+    { "id": "response", "from": "api", "to": "client", "y": 502, "label": "200 JSON", "variant": "return" }
+  ],
+  "activations": [
+    { "participant": "api", "from": 176, "to": 508, "type": "frontend" },
+    { "participant": "service", "from": 216, "to": 508, "type": "backend" },
+    { "participant": "compiler", "from": 256, "to": 308, "type": "backend" },
+    { "participant": "registry", "from": 336, "to": 348, "type": "database" },
+    { "participant": "db", "from": 376, "to": 428, "type": "database" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "三段流水线", "items": ["Normalize：AST 规范化", "SemanticCheck：节点/连线/可达性/环校验", "GraphOptimize：生成 ExecutionGraph + RouteTable + Join 依赖"] },
+    { "dot": "rose", "title": "部署期拒绝", "items": ["未知节点类型或未知连线目标", "PASS 无出线且未开 allowImplicitPassEnd", "自环没有 loopGuard", "非排他网关存在多条无条件线"] },
+    { "dot": "emerald", "title": "不可变制品", "items": ["CompiledDefinition 全字段不可变", "按 processDefId + version 注册", "运行期只读，跨实例共享安全"] }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "转交 / 加签（transfer · add-sign）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [1080, 780],
+    "column_fit": "spread",
+    "views": [
+      { "id": "guard", "label": "幂等与路由", "focus": ["client", "api", "guard", "shard"], "note": "两类操作共用同一命令入口，commandId 保证只生效一次。" },
+      { "id": "mutate", "label": "任务派生", "focus": ["kernel", "approval", "executor"], "note": "转交替换处理人，加签在源任务前后插入新任务，节点保持待办。" },
+      { "id": "commit", "label": "持久化", "focus": ["shard", "wal"], "note": "新任务与任务关系在同一 ChangeSet 中落 WAL。" }
+    ]
+  },
+  "participants": [
+    { "id": "client", "type": "external", "label": "调用方", "sublabel": "审批人" },
+    { "id": "api", "type": "frontend", "label": "Controller", "sublabel": "transfer/add-sign" },
+    { "id": "guard", "type": "security", "label": "Guard", "sublabel": "幂等" },
+    { "id": "shard", "type": "backend", "label": "Shard", "sublabel": "单写者" },
+    { "id": "kernel", "type": "backend", "label": "Kernel", "sublabel": "schedule" },
+    { "id": "approval", "type": "backend", "label": "ApprovalNode", "sublabel": "actionPlanned" },
+    { "id": "executor", "type": "backend", "label": "Applier", "sublabel": "PlannedAction" },
+    { "id": "wal", "type": "database", "label": "WAL", "sublabel": "ACK" }
+  ],
+  "segments": [
+    { "from": 150, "to": 282, "label": "接入与幂等" },
+    { "from": 300, "to": 500, "label": "任务派生" },
+    { "from": 516, "to": 660, "label": "提交与确认" }
+  ],
+  "messages": [
+    { "id": "post", "from": "client", "to": "api", "y": 182, "label": "POST transfer / add-sign", "variant": "emphasis" },
+    { "id": "guard", "from": "api", "to": "guard", "y": 220, "label": "guard(commandId, hash)", "variant": "security" },
+    { "id": "guard-ok", "from": "guard", "to": "api", "y": 258, "label": "幂等通过", "variant": "return" },
+    { "id": "submit", "from": "api", "to": "shard", "y": 296, "label": "resolve + submit" },
+    { "id": "to-kernel", "from": "shard", "to": "kernel", "y": 334, "label": "submitDirect", "variant": "emphasis" },
+    { "id": "dispatch", "from": "kernel", "to": "approval", "y": 372, "label": "dispatch 当前审批节点" },
+    { "id": "intents", "from": "approval", "to": "executor", "y": 410, "label": "transferTask / addSignTask(position)", "variant": "emphasis" },
+    { "id": "changeset", "from": "executor", "to": "approval", "y": 448, "label": "ChangeSet(新任务 + 任务关系)", "variant": "return" },
+    { "id": "none", "from": "approval", "to": "kernel", "y": 486, "label": "NONE（节点未终态，保持待办）", "variant": "return" },
+    { "id": "wal", "from": "shard", "to": "wal", "y": 524, "label": "durable 提交", "variant": "security" },
+    { "id": "ack", "from": "wal", "to": "shard", "y": 562, "label": "LSN 确认", "variant": "return" },
+    { "id": "result", "from": "shard", "to": "api", "y": 600, "label": "受理结果", "variant": "return" },
+    { "id": "response", "from": "api", "to": "client", "y": 638, "label": "200 JSON", "variant": "return" }
+  ],
+  "activations": [
+    { "participant": "api", "from": 176, "to": 644, "type": "frontend" },
+    { "participant": "guard", "from": 214, "to": 264, "type": "security" },
+    { "participant": "shard", "from": 290, "to": 606, "type": "backend" },
+    { "participant": "kernel", "from": 328, "to": 492, "type": "backend" },
+    { "participant": "approval", "from": 366, "to": 492, "type": "backend" },
+    { "participant": "executor", "from": 404, "to": 454, "type": "backend" },
+    { "participant": "wal", "from": 518, "to": 568, "type": "database" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "转交", "items": ["源任务标记 TRANSFERRED", "为 targetAssigneeId 新建任务", "节点不终态，继续等新处理人"] },
+    { "dot": "emerald", "title": "加签", "items": ["position = BEFORE / AFTER 决定插入位置", "建立加签任务关系（父子）", "未完成加签时签核策略不提前终态"] },
+    { "dot": "rose", "title": "一致性", "items": ["新任务与关系同批落库", "NONE 信号表示节点保持待办", "重复提交由幂等守卫收敛"] }
+  ]
+}

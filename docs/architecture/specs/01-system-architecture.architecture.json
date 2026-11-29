@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "flowEngine 系统架构全景",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      {
+        "id": "command-path",
+        "label": "命令主链路",
+        "focus": [
+          "http",
+          "guard",
+          "resolver",
+          "shard",
+          "kernel",
+          "runtime"
+        ],
+        "note": "REST 请求经幂等守卫与路由补全后进入分片队列，由内核调度节点执行器。"
+      },
+      {
+        "id": "durability",
+        "label": "持久化边界",
+        "focus": [
+          "kernel",
+          "wal",
+          "writebuffer",
+          "mysql"
+        ],
+        "note": "变更先落 WAL 才返回 ACK，业务表由 WriteBuffer 异步批量刷盘。"
+      },
+      {
+        "id": "definition",
+        "label": "定义与路由",
+        "focus": [
+          "compiler",
+          "registry",
+          "kernel",
+          "runtime"
+        ],
+        "note": "JSON 定义编译成不可变制品，运行时按版本取 RouteTable 与 Join 依赖。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "grid",
+    "cols": 5,
+    "gapX": 60,
+    "gapY": 76,
+    "cellW": 176,
+    "cellH": 84
+  },
+  "components": [
+    {
+      "id": "http",
+      "type": "frontend",
+      "label": "REST API",
+      "sublabel": "Controller 参数校验",
+      "tag": "接入层",
+      "size": [
+        164,
+        80
+      ],
+      "row": 0,
+      "col": 0
+    },
+    {
+      "id": "guard",
+      "type": "security",
+      "label": "幂等守卫",
+      "sublabel": "commandId + hash",
+      "tag": "只此一次",
+      "size": [
+        164,
+        80
+      ],
+      "row": 0,
+      "col": 1
+    },
+    {
+      "id": "resolver",
+      "type": "backend",
+      "label": "命令路由",
+      "sublabel": "taskId → 路由",
+      "tag": "路由补全",
+      "size": [
+        164,
+        80
+      ],
+      "row": 0,
+      "col": 2
+    },
+    {
+      "id": "shard",
+      "type": "backend",
+      "label": "分片工作池",
+      "sublabel": "4096 分片 · 串行",
+      "tag": "顺序保证",
+      "size": [
+        164,
+        80
+      ],
+      "row": 0,
+      "col": 3
+    },
+    {
+      "id": "compiler",
+      "type": "backend",
+      "label": "定义编译器",
+      "sublabel": "三段编译流水线",
+      "tag": "部署期",
+      "size": [
+        164,
+        80
+      ],
+      "row": 1,
+      "col": 0
+    },
+    {
+      "id": "registry",
+      "type": "database",
+      "label": "制品注册中心",
+      "sublabel": "Caffeine 不可变制品",
+      "tag": "按版本",
+      "size": [
+        164,
+        80
+      ],
+      "row": 1,
+      "col": 1
+    },
+    {
+      "id": "kernel",
+      "type": "backend",
+      "label": "Workflow Kernel",
+      "sublabel": "dispatch · applySignals",
+      "tag": "Token 树",
+      "size": [
+        164,
+        80
+      ],
+      "row": 1,
+      "col": 2
+    },
+    {
+      "id": "runtime",
+      "type": "backend",
+      "label": "NodeExecutor",
+      "sublabel": "审批 / 网关 / 子流程",
+      "tag": "返回 ChangeSet+Signal",
+      "size": [
+        164,
+        80
+      ],
+      "row": 2,
+      "col": 2
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "ChangeSet → WAL",
+      "sublabel": "fsync 后才 ACK",
+      "tag": "唯一确认点",
+      "size": [
+        164,
+        80
+      ],
+      "row": 2,
+      "col": 3
+    },
+    {
+      "id": "writebuffer",
+      "type": "messagebus",
+      "label": "WriteBuffer",
+      "sublabel": "按分片批量落库",
+      "tag": "异步",
+      "size": [
+        164,
+        80
+      ],
+      "row": 3,
+      "col": 3
+    },
+    {
+      "id": "mysql",
+      "type": "database",
+      "label": "MySQL",
+      "sublabel": "实例/任务/节点/事件",
+      "tag": "事实存储",
+      "size": [
+        164,
+        80
+      ],
+      "row": 3,
+      "col": 4
+    }
+  ],
+  "connections": [
+    {
+      "id": "http-guard",
+      "from": "http",
+      "to": "guard",
+      "label": "提交命令"
+    },
+    {
+      "id": "guard-resolver",
+      "from": "guard",
+      "to": "resolver",
+      "label": "幂等通过"
+    },
+    {
+      "id": "resolver-shard",
+      "from": "resolver",
+      "to": "shard",
+      "label": "补全路由"
+    },
+    {
+      "id": "shard-kernel",
+      "from": "shard",
+      "to": "kernel",
+      "label": "submitDirect"
+    },
+    {
+      "id": "kernel-runtime",
+      "from": "kernel",
+      "to": "runtime",
+      "label": "dispatch",
+      "labelAt": [
+        594,
+        356
+      ]
+    },
+    {
+      "id": "runtime-kernel",
+      "from": "runtime",
+      "to": "kernel",
+      "variant": "dashed",
+      "route": "auto",
+      "fromSide": "left",
+      "toSide": "left",
+      "via": [
+        [
+          484,
+          440
+        ],
+        [
+          484,
+          280
+        ]
+      ]
+    },
+    {
+      "id": "kernel-wal",
+      "from": "kernel",
+      "to": "wal",
+      "label": "ChangeSet"
+    },
+    {
+      "id": "wal-writebuffer",
+      "from": "wal",
+      "to": "writebuffer",
+      "label": "异步",
+      "labelAt": [
+        1028,
+        556
+      ]
+    },
+    {
+      "id": "writebuffer-mysql",
+      "from": "writebuffer",
+      "to": "mysql",
+      "label": "批量"
+    },
+    {
+      "id": "http-compiler",
+      "from": "http",
+      "to": "compiler",
+      "label": "部署",
+      "variant": "dashed",
+      "labelAt": [
+        128,
+        204
+      ]
+    },
+    {
+      "id": "compiler-registry",
+      "from": "compiler",
+      "to": "registry",
+      "label": "编译"
+    },
+    {
+      "id": "registry-kernel",
+      "from": "registry",
+      "to": "kernel",
+      "label": "制品",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "接入与幂等",
+      "items": [
+        "commandId 必填，payloadHash 冲突检测",
+        "Redis 本地优先、异步固化",
+        "SystemBusy 返回可重试错误码"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "单写者 + 内核",
+      "items": [
+        "同一实例在分片内串行 FIFO",
+        "不同实例由不同 Worker 并行",
+        "NodeExecutor 纯净，Kernel 统一推进 Token"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "路由策略",
+      "items": [
+        "RouteStrategy 可插拔，按策略找 targets",
+        "网关 fork 登记实际分支数",
+        "Join 按动态 count 汇聚，支持 drop_terminated"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "持久化",
+      "items": [
+        "WAL 确认是唯一 ACK 边界",
+        "WriteBuffer 异步批量刷盘",
+        "崩溃后按 WAL 重放恢复"
+      ]
+    }
+  ]
+}

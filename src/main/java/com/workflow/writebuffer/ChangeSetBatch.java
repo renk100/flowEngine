@@ -1,0 +1,77 @@
+/** 模块说明：把多个 ChangeSet 的可批量业务变更聚合为一次刷盘批次。 */
+package com.workflow.writebuffer;
+
+import com.workflow.changeset.AuditEntry;
+import com.workflow.changeset.ChangeSet;
+import com.workflow.changeset.EventChange;
+import com.workflow.changeset.FormVariableChange;
+import com.workflow.changeset.NewTask;
+import com.workflow.changeset.ScheduledJobChange;
+import com.workflow.changeset.TaskRelationChange;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * WriteBuffer 的批次视图。控制面仍保留 ChangeSet 顺序，业务实体则跨 ChangeSet 聚合，
+ * 以减少 MyBatis 调用次数；每条记录保留 instanceId/LSN，避免聚合后丢失幂等上下文。
+ */
+public final class ChangeSetBatch {
+    private final List<ChangeSet> changeSets;
+    private final List<TaskMutation> newTasks = new ArrayList<>();
+    private final List<AuditMutation> audits = new ArrayList<>();
+    private final List<VariableMutation> variables = new ArrayList<>();
+    private final List<ScheduledJobMutation> scheduledJobs = new ArrayList<>();
+    private final List<EventMutation> events = new ArrayList<>();
+    private final List<RelationMutation> relations = new ArrayList<>();
+
+    private ChangeSetBatch(List<ChangeSet> changeSets) {
+        this.changeSets = List.copyOf(changeSets);
+        for (ChangeSet changeSet : changeSets) {
+            changeSet.getNewTasks().forEach(item -> newTasks.add(new TaskMutation(changeSet, item)));
+            changeSet.getAuditEntries().forEach(item -> audits.add(new AuditMutation(changeSet, item)));
+            changeSet.getFormVarChanges().values()
+                    .forEach(item -> variables.add(new VariableMutation(changeSet, item)));
+            changeSet.getScheduledJobChanges()
+                    .forEach(item -> scheduledJobs.add(new ScheduledJobMutation(changeSet, item)));
+            changeSet.getEventChanges().forEach(item -> events.add(new EventMutation(changeSet, item)));
+            changeSet.getTaskRelationChanges().forEach(item -> relations.add(new RelationMutation(changeSet, item)));
+        }
+    }
+
+    /** 方法说明：创建跨 ChangeSet 的批次视图，保留输入顺序且拒绝空批次。 */
+    public static ChangeSetBatch collect(List<ChangeSet> changeSets) {
+        if (changeSets == null || changeSets.isEmpty()) {
+            throw new IllegalArgumentException("changeSets must not be empty");
+        }
+        return new ChangeSetBatch(changeSets);
+    }
+
+    /** 方法说明：返回需要按原顺序应用控制面变更的 ChangeSet。 */
+    public List<ChangeSet> changeSets() { return changeSets; }
+    /** 方法说明：返回跨 ChangeSet 聚合后的新任务。 */
+    public List<TaskMutation> newTasks() { return List.copyOf(newTasks); }
+    /** 方法说明：返回跨 ChangeSet 聚合后的审计记录。 */
+    public List<AuditMutation> audits() { return List.copyOf(audits); }
+    /** 方法说明：返回跨 ChangeSet 聚合后的变量变更。 */
+    public List<VariableMutation> variables() { return List.copyOf(variables); }
+    /** 方法说明：返回跨 ChangeSet 聚合后的调度任务。 */
+    public List<ScheduledJobMutation> scheduledJobs() { return List.copyOf(scheduledJobs); }
+    /** 方法说明：返回跨 ChangeSet 聚合后的 Outbox 事件。 */
+    public List<EventMutation> events() { return List.copyOf(events); }
+    /** 方法说明：返回跨 ChangeSet 聚合后的加签/转办关系。 */
+    public List<RelationMutation> relations() { return List.copyOf(relations); }
+
+    /** 带实例与 LSN 上下文的新任务变更。 */
+    public record TaskMutation(ChangeSet changeSet, NewTask value) {}
+    /** 带实例与 LSN 上下文的审计变更。 */
+    public record AuditMutation(ChangeSet changeSet, AuditEntry value) {}
+    /** 带实例上下文的变量变更。 */
+    public record VariableMutation(ChangeSet changeSet, FormVariableChange value) {}
+    /** 带 LSN 上下文的调度变更。 */
+    public record ScheduledJobMutation(ChangeSet changeSet, ScheduledJobChange value) {}
+    /** 带 LSN 上下文的事件变更。 */
+    public record EventMutation(ChangeSet changeSet, EventChange value) {}
+    /** 带实例和节点上下文的任务关系变更。 */
+    public record RelationMutation(ChangeSet changeSet, TaskRelationChange value) {}
+}

@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "状态机（实例主轨 / 节点事件 / 终态出口）",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1080,
+      820
+    ],
+    "views": [
+      {
+        "id": "happy",
+        "label": "正常完成",
+        "focus": [
+          "s_accept",
+          "s_decide",
+          "s_flow",
+          "s_done",
+          "n_pending",
+          "n_approved"
+        ],
+        "note": "节点通过 → 自动流转 → 所有 Token 完成后实例完成。"
+      },
+      {
+        "id": "wait",
+        "label": "等待与汇聚",
+        "focus": [
+          "s_flow",
+          "s_wait",
+          "s_done"
+        ],
+        "note": "Join 未达阈值或子流程未完成时流程停在等待，条件满足后继续。"
+      },
+      {
+        "id": "escape",
+        "label": "异常出口",
+        "focus": [
+          "x_canceled",
+          "x_terminated",
+          "x_rejected",
+          "n_pending",
+          "n_approved"
+        ],
+        "note": "驳回、跳转、作废、撤回与异常终止是彼此独立的终态出口。"
+      }
+    ]
+  },
+  "lanes": [
+    {
+      "id": "main",
+      "label": "实例主生命周期"
+    },
+    {
+      "id": "event",
+      "label": "节点事件"
+    },
+    {
+      "id": "terminal",
+      "label": "终态出口"
+    }
+  ],
+  "states": [
+    {
+      "id": "s_accept",
+      "type": "start",
+      "label": "RUNNING",
+      "sublabel": "实例已受理",
+      "lane": "main",
+      "col": 0,
+      "step": "01"
+    },
+    {
+      "id": "s_decide",
+      "type": "active",
+      "label": "节点决策",
+      "sublabel": "审批 / 网关",
+      "lane": "main",
+      "col": 1,
+      "step": "02"
+    },
+    {
+      "id": "s_flow",
+      "type": "active",
+      "label": "自动流转",
+      "sublabel": "MOVE / FORK",
+      "lane": "main",
+      "col": 2,
+      "step": "03"
+    },
+    {
+      "id": "s_wait",
+      "type": "waiting",
+      "label": "等待 / 汇聚",
+      "sublabel": "Join / 子流程",
+      "lane": "main",
+      "col": 3,
+      "step": "04"
+    },
+    {
+      "id": "s_done",
+      "type": "success",
+      "label": "COMPLETED",
+      "sublabel": "全部 Token 完成",
+      "lane": "main",
+      "col": 4,
+      "step": "05"
+    },
+    {
+      "id": "n_pending",
+      "type": "start",
+      "label": "节点 PENDING",
+      "sublabel": "待办",
+      "lane": "event",
+      "col": 0
+    },
+    {
+      "id": "n_approved",
+      "type": "success",
+      "label": "节点 APPROVED",
+      "sublabel": "正常完成",
+      "lane": "event",
+      "col": 2
+    },
+    {
+      "id": "x_canceled",
+      "type": "failure",
+      "label": "CANCELED",
+      "sublabel": "撤回",
+      "lane": "terminal",
+      "col": 0
+    },
+    {
+      "id": "x_terminated",
+      "type": "failure",
+      "label": "TERMINATED",
+      "sublabel": "异常终止",
+      "lane": "terminal",
+      "col": 1
+    },
+    {
+      "id": "x_rejected",
+      "type": "failure",
+      "label": "REJECTED",
+      "sublabel": "驳回",
+      "lane": "terminal",
+      "col": 2
+    }
+  ],
+  "transitions": [
+    {
+      "from": "s_accept",
+      "to": "s_decide",
+      "variant": "emphasis"
+    },
+    {
+      "from": "s_decide",
+      "to": "s_flow",
+      "variant": "emphasis"
+    },
+    {
+      "from": "s_flow",
+      "to": "s_wait"
+    },
+    {
+      "from": "s_wait",
+      "to": "s_done",
+      "variant": "emphasis"
+    },
+    {
+      "from": "n_pending",
+      "to": "n_approved",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "三层职责",
+      "items": [
+        "实例状态 = 整体生命周期",
+        "节点状态 = 节点聚合（node_aggregate）",
+        "任务状态 = 单个待办任务（PENDING/APPROVED/REJECTED/TRANSFERRED/VOIDED）"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "正常路径",
+      "items": [
+        "任务 APPROVED → 节点 APPROVED",
+        "Token 自动流转至下一节点",
+        "所有 Token COMPLETED → 实例 COMPLETED"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "异常与等待",
+      "items": [
+        "撤回：节点 VOIDED、实例 CANCELED",
+        "跳转/退回：节点 JUMPED 并激活目标",
+        "Join 未齐：Token WAITING，兄弟到齐后继续"
+      ]
+    }
+  ]
+}

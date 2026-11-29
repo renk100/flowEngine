@@ -1,0 +1,404 @@
+/**
+ * 模块说明：实现将 JSON DSL 编译为不可变执行图的编译器。
+ */
+package com.workflow.definition.compiler;
+
+import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.RecallStrategy;
+import com.workflow.common.enums.SignStrategyType;
+import com.workflow.common.enums.TimeoutAction;
+import com.workflow.definition.compiler.ast.DefinitionAst;
+import com.workflow.definition.compiler.pipeline.CompilerPipeline;
+import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.TimeoutPolicy;
+import com.workflow.definition.model.ExecutionGraph;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.util.List;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import java.util.Locale;
+import com.workflow.common.enums.SubProcessCompletionCondition;
+import com.workflow.common.enums.SubProcessErrorPolicy;
+import com.workflow.common.enums.EdgeTrigger;
+import com.workflow.common.enums.TransitionMode;
+import com.workflow.definition.model.SubProcessNodeConfig;
+import com.workflow.runtime.model.ForkGroupInfo;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
+
+/**
+ * 将 JSON DSL 编译为不可变执行图的编译器。
+ *
+ * 依赖说明：
+ * - 解析 JSON 中的 type 字段确定节点类型（START/END/APPROVAL/GATEWAY 等）。
+ * - 审批节点必须有 strategy 字段（COUNTERSIGN/OR_SIGN/PERCENTAGE）。
+ * - 网关节点通过 transitions 定义分支跳转。
+ * - 子流程节点通过 subProcessStartNodeKey 引用子流程起始节点。
+ * - 多实例节点通过 multiInstanceTargets 定义实例目标节点列表。
+ */
+public class JsonDefinitionCompiler {
+    private static final Logger log = LoggerFactory.getLogger(JsonDefinitionCompiler.class);
+    private final ObjectMapper objectMapper;
+    private final CompilerPipeline compilerPipeline;
+
+    /** 方法说明：初始化 JSON DSL 编译器及其默认对象映射器和编译流水线。 */
+    public JsonDefinitionCompiler() {
+        this(new ObjectMapper(), CompilerPipeline.defaultPipeline());
+    }
+
+    /** 方法说明：初始化 JSON DSL 编译器及其自定义对象映射器。 */
+    public JsonDefinitionCompiler(ObjectMapper objectMapper) {
+        this(objectMapper, CompilerPipeline.defaultPipeline());
+    }
+
+    /** 方法说明：初始化 JSON DSL 编译器、对象映射器和编译流水线。 */
+    public JsonDefinitionCompiler(ObjectMapper objectMapper, CompilerPipeline compilerPipeline) {
+        this.objectMapper = objectMapper;
+        this.compilerPipeline = compilerPipeline;
+    }
+
+    /** 方法说明：解析 JSON DSL，校验节点和连线，并编译为不可变执行图。 */
+    public ExecutionGraph compile(String json) {
+        return compileArtifacts(json).graph();
+    }
+
+    /** 方法说明：解析 JSON DSL，并通过多阶段 Compiler Pipeline 输出完整不可变执行制品。 */
+    public CompiledDefinition compileArtifacts(String json) {
+        DefinitionDocument document = parse(json);
+        CompiledDefinition compiled = compilerPipeline.compile(toAst(document));
+        log.debug("JSON 流程定义编译成功 processDefId={} version={} nodeCount={} startNode={}",
+                document.processDefId, document.version, compiled.graph().nodes().size(), compiled.startNodeKey());
+        return compiled;
+    }
+
+    /** 方法说明：将 JSON 字符串解析为编译器内部的流程定义文档。 */
+    private DefinitionDocument parse(String json) {
+        try {
+            return objectMapper.readValue(json, DefinitionDocument.class);
+        } catch (JsonProcessingException error) {
+            log.warn("JSON 流程定义解析失败", error);
+            throw new DefinitionCompileException("invalid definition json", error);
+        }
+    }
+
+    /** 方法说明：将解析后的 JSON 文档转换为结构化 AST，后续交给 Compiler Pipeline。 */
+    private DefinitionAst toAst(DefinitionDocument document) {
+        return new DefinitionAst(
+                document.processDefId,
+                document.version,
+                document.startNodeKey,
+                (document.nodes == null ? List.<NodeDocument>of() : document.nodes).stream()
+                        .map(this::toNodeAst)
+                        .toList(),
+                Boolean.TRUE.equals(document.allowImplicitPassEnd),
+                parseTransitionMode(document),
+                Boolean.TRUE.equals(document.allowRecallAfterComplete));
+    }
+
+    /** 方法说明：解析定义级流转模式，非法值直接拒绝编译；缺省为同步（向后兼容）。 */
+    private TransitionMode parseTransitionMode(DefinitionDocument document) {
+        if (document.transitionMode == null || document.transitionMode.isBlank()) {
+            return TransitionMode.SYNC;
+        }
+        try {
+            return TransitionMode.valueOf(
+                    document.transitionMode.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown transitionMode: " + document.transitionMode + "（仅支持 SYNC/ASYNC）");
+        }
+    }
+
+    /** 方法说明：将单个 JSON 节点文档转换为 AST 节点，按类型解析不同字段。 */
+    private DefinitionAst.NodeAst toNodeAst(NodeDocument node) {
+        NodeType nodeType = resolveNodeType(node);
+        SignStrategyType signStrategy = nodeType == NodeType.APPROVAL ? strategy(node.strategy) : null;
+        double percentage = node.percentageThreshold == null ? 1.0 : node.percentageThreshold;
+        int chainDepth = node.defaultChainDepth == null ? 8 : node.defaultChainDepth;
+        int loopGuard = node.loopGuard == null ? 0 : node.loopGuard;
+        List<DefinitionAst.EdgeAst> edges = compileEdges(node);
+        String subProcessStart = nodeType == NodeType.SUBPROCESS ? node.subProcessStartNodeKey : null;
+        List<String> multiInstanceTargets = nodeType == NodeType.MULTI_INSTANCE && node.multiInstanceTargets != null
+                ? List.copyOf(node.multiInstanceTargets) : List.of();
+
+        List<Long> assigneeIds = nodeType == NodeType.APPROVAL && node.assignees != null
+                ? List.copyOf(node.assignees) : List.of();
+        TimeoutPolicy timeoutPolicy = compileTimeoutPolicy(node);
+        SubProcessNodeConfig subProcessConfig =
+                nodeType == NodeType.SUBPROCESS ? compileSubProcessConfig(node) : null;
+        ForkGroupInfo.JoinMode joinMode =
+                nodeType == NodeType.JOIN_GATEWAY ? parseJoinMode(node) : null;
+        // 定义级路由策略名（可选）：节点自定义流向逻辑；缺省按 nodeType 回退内置默认策略。
+        String routeStrategy = node.routeStrategy == null || node.routeStrategy.isBlank()
+                ? null : node.routeStrategy.trim();
+        RecallStrategy recallStrategy = nodeType == NodeType.APPROVAL
+                ? parseRecallStrategy(node)
+                : RecallStrategy.SELF_ONLY;
+
+        log.debug("解析节点 key={} type={} strategy={} edges={} assignees={}",
+                node.key, nodeType, signStrategy, edges.size(), assigneeIds.size());
+
+        return new DefinitionAst.NodeAst(
+                node.key,
+                nodeType,
+                signStrategy,
+                percentage,
+                chainDepth,
+                edges,
+                subProcessStart,
+                multiInstanceTargets,
+                assigneeIds,
+                loopGuard,
+                timeoutPolicy,
+                subProcessConfig,
+                joinMode,
+                routeStrategy,
+                recallStrategy);
+    }
+
+    /** 方法说明：解析审批节点跨节点撤回策略，缺省为 SELF_ONLY；未知枚举值拒绝编译。 */
+    private RecallStrategy parseRecallStrategy(NodeDocument node) {
+        if (node.recallStrategy == null || node.recallStrategy.isBlank()) {
+            return RecallStrategy.SELF_ONLY;
+        }
+        try {
+            return RecallStrategy.valueOf(node.recallStrategy.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown recallStrategy: " + node.recallStrategy + " at node: " + node.key, error);
+        }
+    }
+
+    /** 方法说明：解析 JOIN 节点汇聚模式（wait_all / drop_terminated），缺省 WAIT_ALL。 */
+    private ForkGroupInfo.JoinMode parseJoinMode(NodeDocument node) {
+        if (node.joinMode == null || node.joinMode.isBlank()) {
+            return ForkGroupInfo.JoinMode.WAIT_ALL;
+        }
+        try {
+            return ForkGroupInfo.JoinMode.valueOf(
+                    node.joinMode.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException("unknown joinMode: " + node.joinMode + " at node: " + node.key);
+        }
+    }
+
+    /** 方法说明：解析 SUBPROCESS 节点独立实例模式配置；未配置任何实例模式字段时返回空配置。 */
+    private SubProcessNodeConfig compileSubProcessConfig(NodeDocument node) {
+        boolean hasInstanceFields = (node.subProcessKeys != null && !node.subProcessKeys.isEmpty())
+                || (node.subProcessResolver != null && !node.subProcessResolver.isBlank())
+                || node.completionCondition != null || node.requiredCount != null
+                || (node.writebackVariables != null && !node.writebackVariables.isEmpty())
+                || node.onErrorPolicy != null;
+        if (!hasInstanceFields) {
+            return null;
+        }
+        if (node.subProcessStartNodeKey != null && !node.subProcessStartNodeKey.isBlank()) {
+            throw new DefinitionCompileException(
+                    "SUBPROCESS node cannot configure both subProcessStartNodeKey and instance mode: " + node.key);
+        }
+        SubProcessCompletionCondition completion =
+                node.completionCondition == null || node.completionCondition.isBlank()
+                        ? SubProcessCompletionCondition.ALL
+                        : parseCompletionCondition(node.key, node.completionCondition);
+        SubProcessErrorPolicy onError =
+                node.onErrorPolicy == null || node.onErrorPolicy.isBlank()
+                        ? SubProcessErrorPolicy.WAIT
+                        : parseErrorPolicy(node.key, node.onErrorPolicy);
+        int requiredCount = node.requiredCount == null ? 1 : node.requiredCount;
+        if (completion == SubProcessCompletionCondition.M_OF_N && requiredCount < 1) {
+            throw new DefinitionCompileException(
+                    "requiredCount must be >= 1 for M_OF_N completion: " + node.key);
+        }
+        return new SubProcessNodeConfig(
+                node.subProcessKeys == null ? List.of() : node.subProcessKeys,
+                node.subProcessResolver,
+                completion,
+                requiredCount,
+                node.writebackVariables == null ? List.of() : node.writebackVariables,
+                onError);
+    }
+
+    /** 方法说明：解析完成条件枚举，非法值直接拒绝编译。 */
+    private SubProcessCompletionCondition parseCompletionCondition(
+            String nodeKey, String raw) {
+        try {
+            return SubProcessCompletionCondition.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown completionCondition: " + raw + " at node: " + nodeKey);
+        }
+    }
+
+    /** 方法说明：解析异常终止策略枚举，非法值直接拒绝编译。 */
+    private SubProcessErrorPolicy parseErrorPolicy(String nodeKey, String raw) {
+        try {
+            return SubProcessErrorPolicy.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown onErrorPolicy: " + raw + " at node: " + nodeKey);
+        }
+    }
+
+    /** 方法说明：解析节点 timeout 配置；未配置时返回禁用策略。 */
+    private TimeoutPolicy compileTimeoutPolicy(NodeDocument node) {
+        if (node.timeout == null) {
+            return TimeoutPolicy.disabled();
+        }
+        if (node.type != null && !"APPROVAL".equals(node.type)) {
+            throw new DefinitionCompileException("timeout is supported only on APPROVAL nodes: " + node.key);
+        }
+        if (node.timeout.afterSeconds == null || node.timeout.afterSeconds <= 0) {
+            throw new DefinitionCompileException("timeout.afterSeconds must be greater than zero: " + node.key);
+        }
+        if (node.timeout.action == null || node.timeout.action.isBlank()) {
+            throw new DefinitionCompileException("timeout.action is required: " + node.key);
+        }
+        try {
+            return new TimeoutPolicy(node.timeout.afterSeconds,
+                    TimeoutAction.valueOf(node.timeout.action),
+                    Boolean.TRUE.equals(node.timeout.notify));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException("unknown timeout action: " + node.timeout.action, error);
+        }
+    }
+
+    /** 方法说明：从 JSON 的 type 字段解析节点类型，未指定 type 时按 strategy 推断。 */
+    private NodeType resolveNodeType(NodeDocument node) {
+        if (node.type != null && !node.type.isBlank()) {
+            try {
+                return NodeType.valueOf(node.type);
+            } catch (IllegalArgumentException error) {
+                throw new DefinitionCompileException("unknown node type: " + node.type, error);
+            }
+        }
+        if (node.strategy != null) {
+            if ("GATEWAY".equals(node.strategy)) {
+                return NodeType.EXCLUSIVE_GATEWAY;
+            }
+            return NodeType.APPROVAL;
+        }
+        throw new DefinitionCompileException("node type or strategy is required: " + node.key);
+    }
+
+    /** 方法说明：将 JSON edges 数组编译为 EdgeAst 列表，保存原始条件表达式与触发词。 */
+    private List<DefinitionAst.EdgeAst> compileEdges(NodeDocument node) {
+        if (node.edges == null || node.edges.isEmpty()) {
+            return List.of();
+        }
+        return node.edges.stream()
+                .map(e -> {
+                    EdgeTrigger trigger = e.trigger == null || e.trigger.isBlank()
+                            ? null
+                            : parseEdgeTrigger(node.key, e.trigger);
+                    return new DefinitionAst.EdgeAst(e.target, trigger, e.condition);
+                })
+                .toList();
+    }
+
+    /** 方法说明：解析连线触发词，非法值直接拒绝编译。 */
+    private EdgeTrigger parseEdgeTrigger(String nodeKey, String raw) {
+        try {
+            return EdgeTrigger.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown edge trigger: " + raw + " at node: " + nodeKey);
+        }
+    }
+
+    /** 方法说明：解析节点策略名称，并转换为受支持的签核策略枚举。 */
+    private SignStrategyType strategy(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new DefinitionCompileException("node strategy is required for APPROVAL nodes");
+        }
+        try {
+            return SignStrategyType.valueOf(raw);
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException("unknown sign strategy: " + raw, error);
+        }
+    }
+
+    /** JSON 流程定义文档。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class DefinitionDocument {
+        public Long processDefId;
+        public int version;
+        public String startNodeKey;
+        /** 是否允许 PASS（正常完成）无出线时隐式补 END，默认 false（编译期报错）。 */
+        public Boolean allowImplicitPassEnd;
+        /** 定义级流转模式：SYNC（默认）/ASYNC。ASYNC 时请求只提交节点决策，下游自动链异步续跑。 */
+        public String transitionMode;
+        /** 是否允许流程实例结束后（到达 End）仍从末尾节点撤回复活，默认 false。 */
+        public Boolean allowRecallAfterComplete;
+        public List<NodeDocument> nodes;
+    }
+
+    /** JSON 节点文档，支持多节点类型字段。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class NodeDocument {
+        /** 节点展示名称（设计器可编辑，仅用于展示，不参与流转逻辑）。 */
+        public String name;
+        /** 节点唯一标识。 */
+        public String key;
+        /** 节点类型（START/END/APPROVAL/EXCLUSIVE_GATEWAY/INCLUSIVE_GATEWAY/PARALLEL_GATEWAY/JOIN_GATEWAY/SUBPROCESS/MULTI_INSTANCE/SERVICE_TASK/SCRIPT/TIMER）。 */
+        public String type;
+        /** 审批签核策略（仅 APPROVAL 节点需要：COUNTERSIGN/OR_SIGN/PERCENTAGE）。 */
+        public String strategy;
+        /** 比例签核阈值（仅 PERCENTAGE 策略需要）。 */
+        public Double percentageThreshold;
+        /** 自动流转深度限制。 */
+        public Integer defaultChainDepth;
+        /** 自动循环允许的最大回合数，0 表示未显式声明（仅自环节点需配置，普通节点不加限次）。 */
+        public Integer loopGuard = 0;
+        /** JOIN 节点汇聚模式（wait_all=等满全部默认 / drop_terminated=分支终态剔除后放行）。 */
+        public String joinMode;
+        /** 定义级路由策略名（可选）：自定义流向逻辑；缺省按节点类型回退内置默认策略。 */
+        public String routeStrategy;
+        /** 审批节点跨节点撤回策略：SELF_ONLY（默认，仅撤回本人）/ ALL_NODE_TASKS（撤回整节点全部任务）。 */
+        public String recallStrategy;
+        /** 连线列表（每条含 target、可选 trigger=REJECT、可选 condition 表达式）。 */
+        public List<EdgeDocument> edges;
+        /** 审批处理人 ID 列表（仅 APPROVAL 节点使用，节点激活时按列表创建任务）。 */
+        public List<Long> assignees;
+        /** 节点超时策略（仅 APPROVAL 节点使用）。 */
+        public TimeoutDocument timeout;
+        /** 子流程起始节点 key（仅 SUBPROCESS 节点使用，内联片段模式）。 */
+        public String subProcessStartNodeKey;
+        /** 子流程静态流程 key 列表（仅 SUBPROCESS 节点使用，独立实例模式）。 */
+        public List<String> subProcessKeys;
+        /** 动态子流程解析器 bean 名（仅 SUBPROCESS 节点使用，独立实例模式）。 */
+        public String subProcessResolver;
+        /** 子流程完成条件：ALL/ANY/M_OF_N（仅 SUBPROCESS 节点使用，默认 ALL）。 */
+        public String completionCondition;
+        /** M-of-N 完成个数（仅 SUBPROCESS 节点 M_OF_N 条件使用，默认 1）。 */
+        public Integer requiredCount;
+        /** 子流程完成后回写父流程的变量名列表（仅 SUBPROCESS 节点使用）。 */
+        public List<String> writebackVariables;
+        /** 子流程异常终止策略：WAIT/CONTINUE/TERMINATE_PARENT（默认 WAIT）。 */
+        public String onErrorPolicy;
+        /** 多实例目标节点 key 列表（仅 MULTI_INSTANCE 节点需要）。 */
+        public List<String> multiInstanceTargets;
+    }
+
+    /** JSON 连线文档。 */
+    static class EdgeDocument {
+        /** 目标节点 key。 */
+        public String target;
+        /** 触发词（仅 REJECT），缺省为无条件线（正常完成即走）。 */
+        public String trigger;
+        /** 条件表达式字符串（如 "amount > 10000"），编译期解析为 ExpressionIR。 */
+        public String condition;
+    }
+
+    /** JSON 节点超时配置。 */
+    static class TimeoutDocument {
+        /** 从任务创建起计算的超时秒数。 */
+        public Long afterSeconds;
+        /** 超时动作：AUTO_APPROVE/AUTO_REJECT/NOTIFY。 */
+        public String action;
+        /** 是否额外产生超时通知事件。 */
+        public Boolean notify;
+    }
+}

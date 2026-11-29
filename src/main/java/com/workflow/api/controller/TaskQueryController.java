@@ -1,0 +1,621 @@
+/** 模块说明：为运行控台提供实例任务查询接口。 */
+package com.workflow.api.controller;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.workflow.api.dto.ApiResponse;
+import com.workflow.api.dto.TaskView;
+import com.workflow.changeset.NewTask;
+import com.workflow.changeset.TaskStatusChange;
+import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.definition.repository.ProcessDefinitionRepository;
+import com.workflow.persistence.entity.ProcessInstanceEntity;
+import com.workflow.persistence.entity.TaskInstanceEntity;
+import com.workflow.persistence.mapper.SubProcessRelationMapper;
+import com.workflow.persistence.mapper.TaskInstanceMapper;
+import com.workflow.persistence.mapper.WorkflowInstanceMapper;
+import com.workflow.runtime.cache.PendingChangeSetIndex;
+import com.workflow.runtime.cache.PendingTaskFeed;
+import com.workflow.runtime.cache.PendingChangeStore;
+import com.workflow.runtime.token.ExecutionTokenRepository;
+import com.workflow.runtime.token.StoredExecutionToken;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
+import com.workflow.common.NodeIdCodec;
+
+
+/** 任务查询只读数据库；异步 ACK 窗口内页面应按提示刷新或依赖实例运行态查询。 */
+@RestController
+@RequestMapping("/api/v1")
+public class TaskQueryController {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TaskQueryController.class);
+
+    private final TaskInstanceMapper mapper;
+    private final PendingChangeStore pendingChangeStore;
+    private final WorkflowInstanceMapper workflowInstanceMapper;
+    private final ExecutionTokenRepository executionTokenRepository;
+    private final ProcessDefinitionRegistry processDefinitionRegistry;
+    private final PendingTaskFeed pendingTaskFeed;
+    /** 子流程关系 Mapper：includeSubProcess 聚合子实例任务时遍历父子边（可选注入）。 */
+    private SubProcessRelationMapper subProcessRelationMapper;
+    /** 流程定义仓库 + JSON 解析器：解析"设计图节点名称"（编译产物不含 name，需回读定义 JSON）。 */
+    private ProcessDefinitionRepository definitionRepository;
+    private ObjectMapper objectMapper;
+    /** 实例 → (processDefId, definitionVersion) 引用（避免逐任务回读实例行）。 */
+    private final Cache<Long, InstanceDefRef> instanceDefCache = Caffeine.newBuilder()
+            .maximumSize(100_000).expireAfterWrite(Duration.ofMinutes(30)).build();
+    /** processDefId → 流程定义元数据（Key/名称/版本/节点展示名表）；定义不可变，可安全缓存。 */
+    private final Cache<Long, DefinitionMeta> definitionMetaCache = Caffeine.newBuilder()
+            .maximumSize(10_000).expireAfterWrite(Duration.ofMinutes(30)).build();
+
+    private record InstanceDefRef(long processDefId, int definitionVersion) {
+    }
+
+    private record DefinitionMeta(long processDefId, String keyName, String name, int version,
+                                  Map<String, String> nodeNames) {
+    }
+
+    /** 方法说明：注入子流程关系 Mapper（可选）——支持 /instances/{id}/tasks 聚合子流程任务。 */
+    @Autowired(required = false)
+    public void setSubProcessRelationMapper(SubProcessRelationMapper mapper) {
+        this.subProcessRelationMapper = mapper;
+    }
+
+    /** 方法说明：注入流程定义仓库与 JSON 解析器（可选）——任务视图携带"设计图节点名称"。 */
+    @Autowired(required = false)
+    public void setDefinitionNameDependencies(
+            ProcessDefinitionRepository repository,
+            ObjectMapper mapper) {
+        this.definitionRepository = repository;
+        this.objectMapper = mapper;
+    }
+    /**
+     * 实例级"节点 ID → 节点 key"反解缓存：同一实例的 Token 与定义绑定不可变，
+     * 映射可安全缓存（TTL 兜底淘汰）。消除 /tasks 列表逐任务回源 DB 的 N+1
+     * （历史实测：无缓存 1.5s+ → 有缓存毫秒级）。
+     */
+    private final Cache<Long, Map<Long, String>> nodeKeyCache = Caffeine.newBuilder()
+            .maximumSize(100_000)
+            .expireAfterWrite(Duration.ofMinutes(10))
+            .build();
+
+    /** 方法说明：初始化任务查询控制器。 */
+    public TaskQueryController(TaskInstanceMapper mapper) {
+        this(mapper, null, null, null, null);
+    }
+
+    /** 方法说明：初始化带 WAL 异步窗口读模型的任务查询控制器（无 feed 的兼容入口）。 */
+    public TaskQueryController(TaskInstanceMapper mapper, PendingChangeStore pendingChangeStore,
+                               WorkflowInstanceMapper workflowInstanceMapper,
+                               ExecutionTokenRepository executionTokenRepository,
+                               ProcessDefinitionRegistry processDefinitionRegistry) {
+        this(mapper, pendingChangeStore, workflowInstanceMapper, executionTokenRepository,
+                processDefinitionRegistry, null);
+    }
+
+    /** 方法说明：初始化带内存待办任务源的控制器（流式消费零落库延迟）。 */
+    @Autowired
+    public TaskQueryController(TaskInstanceMapper mapper, PendingChangeStore pendingChangeStore,
+                               WorkflowInstanceMapper workflowInstanceMapper,
+                               ExecutionTokenRepository executionTokenRepository,
+                               ProcessDefinitionRegistry processDefinitionRegistry,
+                               PendingTaskFeed pendingTaskFeed) {
+        this.mapper = mapper;
+        this.pendingChangeStore = pendingChangeStore;
+        this.pendingTaskFeed = pendingTaskFeed;
+        this.workflowInstanceMapper = workflowInstanceMapper;
+        this.executionTokenRepository = executionTokenRepository;
+        this.processDefinitionRegistry = processDefinitionRegistry;
+    }
+
+    /** 方法说明：查询实例全部任务；includeSubProcess=true 时递归聚合独立实例子流程的任务。
+     * 独立实例子流程的任务属于子实例（不在父实例任务表中），聚合后统一按 id 降序返回，
+     * 前端以 task.instanceId 与当前实例对比标注来源；内联片段任务本就属于父实例，无需聚合。 */
+    @GetMapping("/instances/{instanceId}/tasks")
+    public ApiResponse<List<TaskView>> list(@PathVariable Long instanceId,
+                                            @RequestParam(defaultValue = "false") boolean includeSubProcess) {
+        Map<Long, TaskInstanceEntity> merged = new LinkedHashMap<>();
+        mergePending(instanceId).forEach(task -> merged.put(task.getId(), task));
+        if (includeSubProcess && (subProcessRelationMapper != null || pendingChangeStore != null)) {
+            collectDescendantInstanceIds(instanceId).forEach(childInstanceId ->
+                    mergePending(childInstanceId).forEach(task -> merged.putIfAbsent(task.getId(), task)));
+        }
+        List<TaskInstanceEntity> ordered = merged.values().stream()
+                .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
+                .toList();
+        // 聚合子流程任务时涉及多个子实例，提前批量预热实例映射和定义元数据
+        warmNodeKeyCache(ordered);
+        return ApiResponse.ok(ordered.stream()
+                .map(task -> toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId())))
+                .toList());
+    }
+
+    /** 方法说明：BFS 收集全部后代子实例 ID（relation 表 + pendingChangeStore 未刷盘边），限制上限防止异常放大。 */
+    private List<Long> collectDescendantInstanceIds(Long instanceId) {
+        List<Long> descendants = new ArrayList<>();
+        Set<Long> visited = new HashSet<>();
+        visited.add(instanceId);
+        ArrayDeque<Long> frontier = new ArrayDeque<>();
+        frontier.add(instanceId);
+        while (!frontier.isEmpty() && descendants.size() < 100) {
+            Long current = frontier.poll();
+            if (subProcessRelationMapper != null) {
+                for (var relation : subProcessRelationMapper.findByParentInstance(current)) {
+                    Long child = relation.getChildInstanceId();
+                    if (child != null && visited.add(child)) {
+                        descendants.add(child);
+                        frontier.add(child);
+                        if (descendants.size() >= 100) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (pendingChangeStore != null && descendants.size() < 100) {
+                for (var changeSet : pendingChangeStore.getAll(current)) {
+                    for (var rel : changeSet.getSubProcessRelationChanges()) {
+                        if (!Objects.equals(current, rel.parentInstanceId())) {
+                            continue;
+                        }
+                        Long child = rel.childInstanceId();
+                        if (child != null && visited.add(child)) {
+                            descendants.add(child);
+                            frontier.add(child);
+                            if (descendants.size() >= 100) {
+                                break;
+                            }
+                        }
+                    }
+                    if (descendants.size() >= 100) {
+                        break;
+                    }
+                }
+            }
+        }
+        return descendants;
+    }
+
+    /** 方法说明：一次读取数据库基线并叠加 WAL 已确认但尚未落库的任务变更。 */
+    private List<TaskInstanceEntity> mergePending(Long instanceId) {
+        Map<Long, TaskInstanceEntity> tasks = new LinkedHashMap<>();
+        mapper.selectByInstanceId(instanceId).forEach(task -> tasks.put(task.getId(), task));
+        if (pendingChangeStore == null) {
+            return List.copyOf(tasks.values());
+        }
+        PendingChangeSetIndex pending = PendingChangeSetIndex.from(pendingChangeStore, instanceId);
+        for (NewTask newTask : pending.newTasks()) {
+            tasks.computeIfAbsent(newTask.id(), ignored -> newTaskEntity(instanceId, newTask));
+        }
+        for (TaskStatusChange change : pending.taskStatusChanges()) {
+            TaskInstanceEntity task = tasks.get(change.taskId());
+            if (task == null) continue;
+            task.setStatus(change.newStatus());
+            task.setVersion(change.expectedVersion() + 1L);
+            task.setFinishedAt(change.newStatus() == 0 ? null : LocalDateTime.now());
+        }
+        return List.copyOf(tasks.values());
+    }
+
+    /** 方法说明：构造尚未刷入数据库的新任务临时视图，不写入数据库。 */
+    private static TaskInstanceEntity newTaskEntity(Long instanceId, NewTask newTask) {
+        TaskInstanceEntity entity = new TaskInstanceEntity();
+        entity.setId(newTask.id());
+        entity.setInstanceId(instanceId);
+        entity.setNodeId(newTask.nodeId());
+        entity.setAssigneeId(newTask.assigneeId());
+        entity.setStatus(0);
+        entity.setVersion(0L);
+        entity.setCreatedAt(LocalDateTime.now());
+        return entity;
+    }
+
+    /** 方法说明：内存待办任务源增量读取（sinceId 开区间），零落库延迟供任务流消费。 */
+    @GetMapping("/tasks/pending-feed")
+    public ApiResponse<Map<String, Object>> pendingFeed(@RequestParam(required = false) Long sinceId,
+                                                        @RequestParam(defaultValue = "5000") int limit) {
+        if (pendingTaskFeed == null) {
+            // 响应形状与正常路径保持一致（tasks/size），避免调用方按不同字段解析
+            return ApiResponse.ok(Map.of("tasks", List.of(), "size", 0));
+        }
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (var entry : pendingTaskFeed.since(sinceId, Math.max(1, Math.min(limit, 50000)))) {
+            items.add(Map.of("taskId", entry.getKey(), "instanceId", entry.getValue()));
+        }
+        return ApiResponse.ok(Map.of("tasks", items, "size", pendingTaskFeed.size()));
+    }
+
+    /** 方法说明：清空内存待办任务源（管理重置场景；正常业务流不调用）。 */
+    @DeleteMapping("/tasks/pending-feed")
+    public ApiResponse<Map<String, Object>> clearPendingFeed() {
+        if (pendingTaskFeed != null) {
+            pendingTaskFeed.clear();
+        }
+        return ApiResponse.ok(Map.of("cleared", true, "size", 0));
+    }
+
+    /**
+     * 方法说明：按处理人/状态查询任务（我的待办/已办），支持键集游标翻页。
+     *
+     * <p>性能路径：① DB 基线用覆盖索引 (assignee_id, status, id) 反向扫描 + LIMIT 提前终止
+     * （ORDER BY id DESC，Snowflake ID 时间单调等价"最新优先"）；② 内存 pending-feed 补差
+     * 覆盖 WAL 未落库窗口；③ 节点 key 反解走实例级缓存，消除逐任务 N+1 查询
+     * （历史实测：缓存前 1.5s → 缓存后毫秒级）。</p>
+     *
+     * @param beforeId 键集游标（上一页最后一条任务 ID），空表示第一页
+     */
+    /** 方法说明：按任务 ID 查询单条任务，供控台任务详情与 URL 深链打开。 */
+    @GetMapping("/tasks/{taskId}")
+    public ApiResponse<TaskView> getTask(@PathVariable Long taskId) {
+        TaskInstanceEntity task = mapper.selectById(taskId);
+        if (task == null) {
+            return ApiResponse.error("WF-1404", "task not found: " + taskId, false);
+        }
+        warmNodeKeyCache(List.of(task));
+        return ApiResponse.ok(toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId())));
+    }
+
+    @GetMapping("/tasks")
+    public ApiResponse<List<TaskView>> listByAssignee(@RequestParam(required = false) Long assigneeId,
+                                                      @RequestParam(required = false) Integer status,
+                                                      @RequestParam(required = false) Long beforeId,
+                                                      @RequestParam(required = false) Long processDefId,
+                                                      @RequestParam(defaultValue = "100") int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 500));
+        // ① DB 基线：已落库任务（含历史），覆盖索引 + id 游标（beforeId）稳定翻页。
+        // 按流程过滤走 process_instance JOIN；该路径不叠加 pending-feed（缺少实例级过滤依据），
+        // 控台会提示 WAL 刷盘窗口内的任务可能在刷新后出现。
+        List<TaskInstanceEntity> tasks = new ArrayList<>(processDefId != null
+                ? mapper.selectByProcessDefId(processDefId, assigneeId, status, beforeId, safeLimit)
+                : assigneeId != null
+                ? mapper.selectByAssignee(assigneeId, status, beforeId, safeLimit)
+                : mapper.selectAll(status, beforeId, safeLimit));
+        // ② 内存后置窗口补差：合并 pending-task 源中"WAL 已确认但尚未落库"的新任务
+        if (processDefId == null) {
+            mergePendingFeed(tasks, assigneeId, status, beforeId, safeLimit);
+        }
+        // 统一按 id 降序（Snowflake id 时间单调）：新任务优先输出
+        List<TaskInstanceEntity> ordered = tasks.stream()
+                .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
+                .limit(safeLimit)
+                .toList();
+        // ③ 节点 key 反解：先批量预热本页涉及实例的映射（两条 IN 查询替代逐实例 N+1），
+        //    未覆盖的实例再走单实例缓存回源
+        warmNodeKeyCache(ordered);
+        return ApiResponse.ok(ordered.stream()
+                .map(task -> toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId())))
+                .toList());
+    }
+
+    /**
+     * 方法说明：批量预热本页实例的"节点 ID → 节点 key"映射。
+     *
+     * <p>为什么需要批量：一页 100 条任务通常来自 100 个不同实例，逐实例回源需要
+     * 200 次远程查询（实例 + Token）≈ 秒级；批量预热把冷缓存页面降为 2 条 IN 查询。</p>
+     */
+    private void warmNodeKeyCache(List<TaskInstanceEntity> tasks) {
+        if (processDefinitionRegistry == null || tasks.isEmpty()
+                || (workflowInstanceMapper == null && pendingChangeStore == null)) {
+            return;
+        }
+        List<Long> missing = tasks.stream()
+                .map(TaskInstanceEntity::getInstanceId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .filter(instanceId -> nodeKeyCache.getIfPresent(instanceId) == null)
+                .toList();
+        if (missing.isEmpty()) {
+            return;
+        }
+        Map<Long, ProcessInstanceEntity> instances = workflowInstanceMapper == null
+                ? Map.of()
+                : workflowInstanceMapper.findInstancesByIds(missing).stream()
+                .collect(Collectors.toMap(ProcessInstanceEntity::getId, instance -> instance));
+        // 顺带填充"实例 → (processDefId, definitionVersion)"缓存，避免冷页逐实例回源产生 N+1
+        instances.forEach((instanceId, instance) -> {
+            if (instance.getProcessDefId() != null) {
+                instanceDefCache.put(instanceId, new InstanceDefRef(
+                        instance.getProcessDefId(),
+                        instance.getProcessDefVersion() == null ? 0 : instance.getProcessDefVersion()));
+            }
+        });
+        Map<Long, List<StoredExecutionToken>> executions = executionTokenRepository == null
+                ? Map.of()
+                : executionTokenRepository.findByInstanceIds(missing).stream()
+                .collect(Collectors.groupingBy(StoredExecutionToken::instanceId));
+        for (Long instanceId : missing) {
+            ProcessInstanceEntity instance = instances.get(instanceId);
+            InstanceDefRef ref = (instance != null && instance.getProcessDefId() != null)
+                    ? new InstanceDefRef(
+                            instance.getProcessDefId(),
+                            instance.getProcessDefVersion() == null ? 0 : instance.getProcessDefVersion())
+                    : resolveInstanceDef(instanceId);
+            if (ref == null) {
+                // 实例在 DB 与 pendingChangeStore 均暂不可见：本轮跳过且不负缓存
+                continue;
+            }
+            Set<Long> tokenIds = new LinkedHashSet<>();
+            executions.getOrDefault(instanceId, List.of())
+                    .forEach(stored -> tokenIds.add(stored.token().tokenId()));
+            tokenIds.addAll(collectPendingTokenIds(instanceId));
+            Map<Long, String> mapping = nodeKeyMapFor(ref.processDefId(), ref.definitionVersion(), tokenIds);
+            if (!mapping.isEmpty()) {
+                nodeKeyCache.put(instanceId, mapping);
+            }
+        }
+    }
+
+    /** 收集尚未刷入 execution_token 表的在途 Token ID，覆盖异步窗口期节点名反解。 */
+    private Set<Long> collectPendingTokenIds(Long instanceId) {
+        if (instanceId == null || pendingChangeStore == null) {
+            return Set.of();
+        }
+        Set<Long> tokenIds = new LinkedHashSet<>();
+        for (var cs : pendingChangeStore.getAll(instanceId)) {
+            if (cs.getInstanceStartChange() != null && cs.getInstanceStartChange().rootTokenId() > 0) {
+                tokenIds.add(cs.getInstanceStartChange().rootTokenId());
+            }
+            cs.getTokenSnapshots().forEach(snap -> {
+                if (snap != null) {
+                    tokenIds.add(snap.tokenId());
+                }
+            });
+        }
+        return tokenIds;
+    }
+
+    /** 方法说明：构建"节点聚合 ID → 节点 key"映射（实例定义 + 该实例全部活跃/在途 Token 组合），
+     * 供批量预热与单实例回源共用，避免两份推导逻辑漂移。 */
+    private Map<Long, String> nodeKeyMapFor(long processDefId, int version, Collection<Long> tokenIds) {
+        Map<Long, String> mapping = new HashMap<>();
+        if (processDefinitionRegistry == null || tokenIds == null || tokenIds.isEmpty()) {
+            return mapping;
+        }
+        CompiledDefinition definition = processDefinitionRegistry
+                .find(processDefId, version)
+                .orElse(null);
+        if (definition == null) {
+            return mapping;
+        }
+        Set<String> nodeKeys = definition.graph().nodes().keySet();
+        for (Long tokenId : tokenIds) {
+            if (tokenId == null) {
+                continue;
+            }
+            for (String nodeKey : nodeKeys) {
+                mapping.putIfAbsent(nodeIdFor(tokenId, nodeKey), nodeKey);
+            }
+        }
+        return mapping;
+    }
+
+    /**
+     * 方法说明：合并内存待办源补差——只补 DB 尚不存在的"未落库新任务"（以任务 ID 去重）。
+     *
+     * <p>为什么需要：WAL 确认到 DB 落库有 50-500ms 异步窗口，纯 DB 查询在此窗口内
+     * 读不到刚发起的任务；内存源只承载未完成任务、登记于 WAL ACK 时（零落库延迟），
+     * 按分配人精确过滤后合并为同一输出顺序，既补新鲜度又避免大表扫描。</p>
+     */
+    private void mergePendingFeed(List<TaskInstanceEntity> dbBaseline, Long assigneeId, Integer status,
+                                  Long beforeId, int limit) {
+        PendingTaskFeed feed = pendingTaskFeed;
+        if (feed == null) {
+            return;
+        }
+        Set<Long> known = new HashSet<>();
+        for (TaskInstanceEntity task : dbBaseline) {
+            known.add(task.getId());
+        }
+        boolean wantPending = status == null || status == 0;
+        if (!wantPending) {
+            return;
+        }
+        for (PendingTaskFeed.FeedTask item : feed.entries()) {
+            if (known.contains(item.taskId())) {
+                continue;
+            }
+            // 键集游标同样作用于内存增量，保证翻页不重复/不漏
+            if (beforeId != null && item.taskId() >= beforeId) {
+                continue;
+            }
+            if (assigneeId != null) {
+                // 内存登记里分配人为 null（早期注册/兼容路径）时不猜测归属，直接跳过；
+                // 必须用值比较（Long 包装类型 == / != 是引用比较，超出 JVM 缓存范围会误判）
+                if (!Objects.equals(item.assigneeId(), assigneeId)) {
+                    continue;
+                }
+            }
+            // 优先从 pendingChangeStore 补充真实 nodeId，保证刷盘窗口内 /tasks 也能反解节点名称
+            TaskInstanceEntity pendingEntity = null;
+            if (pendingChangeStore != null && item.instanceId() > 0) {
+                for (var cs : pendingChangeStore.getAll(item.instanceId())) {
+                    for (NewTask newTask : cs.getNewTasks()) {
+                        if (Objects.equals(item.taskId(), newTask.id())) {
+                            pendingEntity = newTaskEntity(item.instanceId(), newTask);
+                            break;
+                        }
+                    }
+                    if (pendingEntity != null) {
+                        break;
+                    }
+                }
+            }
+            dbBaseline.add(pendingEntity != null ? pendingEntity : PendingTaskFeed.toEntity(item));
+            if (dbBaseline.size() > limit * 4) {
+                break;
+            }
+        }
+    }
+
+    /** 方法说明：取任务的节点定义键（实例级共享缓存；缓存命中但缺少新派生 Token 节点时触发一次重建）。
+     * 空映射不写入缓存：实例/Token 可能仍在 WAL 异步落库窗口，负缓存会让
+     * nodeDefKey/nodeName 在窗口后的正常查询中持续为空（实测 10 分钟 TTL 内全部为 null）。 */
+    private String nodeKeyFor(Long instanceId, Long nodeId) {
+        if (instanceId == null || nodeId == null || nodeId == 0L) {
+            return null;
+        }
+        Map<Long, String> mapping = nodeKeyCache.getIfPresent(instanceId);
+        if (mapping != null && mapping.containsKey(nodeId)) {
+            return mapping.get(nodeId);
+        }
+        Map<Long, String> rebuilt = buildNodeKeyById(instanceId);
+        if (!rebuilt.isEmpty()) {
+            nodeKeyCache.put(instanceId, rebuilt);
+        }
+        return rebuilt.get(nodeId);
+    }
+
+    /** 方法说明：单实例回源：查实例定义 + DB 与在途全量 Token，构建"节点 ID → 节点 key"映射。 */
+    private Map<Long, String> buildNodeKeyById(Long instanceId) {
+        if (instanceId == null) {
+            return Map.of();
+        }
+        InstanceDefRef ref = resolveInstanceDef(instanceId);
+        if (ref == null) {
+            return Map.of();
+        }
+        Set<Long> tokenIds = new LinkedHashSet<>();
+        if (executionTokenRepository != null) {
+            executionTokenRepository.findByInstanceId(instanceId)
+                    .forEach(stored -> tokenIds.add(stored.token().tokenId()));
+        }
+        tokenIds.addAll(collectPendingTokenIds(instanceId));
+        return nodeKeyMapFor(ref.processDefId(), ref.definitionVersion(), tokenIds);
+    }
+
+    /** 方法说明：与 Workflow Kernel 的 nodeIdFor 保持一致，用于节点 ID 反解。 */
+    private static long nodeIdFor(long tokenId, String nodeKey) {
+        return NodeIdCodec.nodeIdFor(tokenId, nodeKey);
+    }
+
+    /** 方法说明：转换持久化实体为稳定的 API 视图（附带设计图节点名称与流程定义元数据）。 */
+    private TaskView toView(TaskInstanceEntity task, String nodeDefKey) {
+        InstanceDefRef ref = resolveInstanceDef(task.getInstanceId());
+        DefinitionMeta meta = ref != null ? resolveDefinitionMeta(ref.processDefId()) : null;
+        String nodeName = (meta != null && nodeDefKey != null) ? meta.nodeNames().get(nodeDefKey) : null;
+        Long processDefId = ref != null ? ref.processDefId() : null;
+        String processDefKey = meta != null ? meta.keyName() : null;
+        String processDefName = meta != null ? meta.name() : null;
+        Integer definitionVersion = ref != null ? Integer.valueOf(ref.definitionVersion())
+                : (meta != null ? Integer.valueOf(meta.version()) : null);
+        return new TaskView(
+                task.getId(),
+                task.getInstanceId(),
+                task.getNodeId(),
+                nodeDefKey,
+                nodeName,
+                task.getAssigneeId(),
+                task.getStatus(),
+                task.getVersion(),
+                task.getCreatedAt(),
+                task.getFinishedAt(),
+                processDefId,
+                processDefKey,
+                processDefName,
+                definitionVersion);
+    }
+
+    /** 方法说明：解析实例所属流程定义引用（优先走批量预热缓存，未命中回源 DB 或未落库启动变更，不负缓存）。 */
+    private InstanceDefRef resolveInstanceDef(Long instanceId) {
+        if (instanceId == null) {
+            return null;
+        }
+        InstanceDefRef cached = instanceDefCache.getIfPresent(instanceId);
+        if (cached != null) {
+            return cached;
+        }
+        InstanceDefRef resolved = null;
+        if (workflowInstanceMapper != null) {
+            resolved = workflowInstanceMapper.findInstanceById(instanceId)
+                    .filter(instance -> instance.getProcessDefId() != null)
+                    .map(instance -> new InstanceDefRef(
+                            instance.getProcessDefId(),
+                            instance.getProcessDefVersion() == null ? 0 : instance.getProcessDefVersion()))
+                    .orElse(null);
+        }
+        if (resolved == null && pendingChangeStore != null) {
+            resolved = pendingChangeStore.getAll(instanceId).stream()
+                    .map(com.workflow.changeset.ChangeSet::getInstanceStartChange)
+                    .filter(Objects::nonNull)
+                    .map(start -> new InstanceDefRef(start.processDefId(), start.definitionVersion()))
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (resolved != null) {
+            instanceDefCache.put(instanceId, resolved);
+        }
+        return resolved;
+    }
+
+    /** 方法说明：按 processDefId 加载并缓存流程定义元数据（Key/名称/版本/节点展示名表）。 */
+    private DefinitionMeta resolveDefinitionMeta(long processDefId) {
+        if (definitionRepository == null) {
+            return null;
+        }
+        DefinitionMeta cached = definitionMetaCache.getIfPresent(processDefId);
+        if (cached != null) {
+            return cached;
+        }
+        DefinitionMeta loaded = loadDefinitionMeta(processDefId);
+        if (loaded != null) {
+            definitionMetaCache.put(processDefId, loaded);
+        }
+        return loaded;
+    }
+
+    /** 方法说明：回读定义仓库并一次性提取 Key、名称、版本与节点名称表，避免重复反序列化 JSON。 */
+    private DefinitionMeta loadDefinitionMeta(long processDefId) {
+        try {
+            return definitionRepository.findById(processDefId)
+                    .map(entity -> {
+                        Map<String, String> names = new HashMap<>();
+                        if (objectMapper != null && entity.getDefinitionJson() != null) {
+                            try {
+                                var root = objectMapper.readTree(entity.getDefinitionJson());
+                                root.path("nodes").forEach(node -> {
+                                    String key = node.path("key").asText(null);
+                                    String name = node.path("name").asText(null);
+                                    if (key != null && name != null && !name.isBlank()) {
+                                        names.put(key, name);
+                                    }
+                                });
+                            } catch (Exception parseError) {
+                                log.warn("解析定义节点名称失败 defId={} error={}", processDefId, parseError.getMessage());
+                            }
+                        }
+                        return new DefinitionMeta(
+                                processDefId,
+                                entity.getKeyName(),
+                                entity.getName(),
+                                entity.getVersion(),
+                                Map.copyOf(names));
+                    })
+                    .orElse(null);
+        } catch (RuntimeException error) {
+            log.warn("读取定义元数据失败 defId={} error={}", processDefId, error.getMessage());
+            return null;
+        }
+    }
+}

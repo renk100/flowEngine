@@ -1,0 +1,195 @@
+<svg viewBox="0 0 1200 520" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="editorial" data-quality-profile="showcase">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#172554}.a-default{stroke:#64748b;fill:none}.a-emphasis{stroke:#0284c7;fill:none}.a-security{stroke:#be123c;fill:none}.a-dashed{stroke:#64748b;fill:none;stroke-dasharray:5 4}.m-default{fill:#64748b}.m-emphasis{fill:#0284c7}.m-security{fill:#be123c}.m-dashed{fill:#64748b}.c-backend{fill:#dbeafe;stroke:#2563eb}.c-database{fill:#dcfce7;stroke:#16a34a}.c-messagebus{fill:#fef3c7;stroke:#d97706}.c-cloud{fill:#e0f2fe;stroke:#0284c7}.c-external{fill:#f1f5f9;stroke:#64748b}</style>
+        <title id="archify-diagram-title">启动与审批业务链路</title>
+        <desc id="archify-diagram-description">启动快路径只跳过一次 Worker 排队；审批始终按流程实例串行</desc>
+        <!-- Definitions -->
+        <defs>
+          <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-default" />
+          </marker>
+          <marker id="arrowhead-emphasis" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-emphasis" />
+          </marker>
+          <marker id="arrowhead-security" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-security" />
+          </marker>
+          <marker id="arrowhead-dashed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-dashed" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" class="c-grid" stroke-width="0.5"/>
+          </pattern>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <!-- Boundaries (behind everything) -->
+
+
+        <!-- Connection paths (before components for correct z-order) -->
+        <path data-edge-from="start" data-edge-to="service" data-edge-label="启动" data-edge-key="0" data-composition-points="170,140;210,140;210,250;250,250" d="M 170 140 L 202 140 Q 210 140 210 148 L 210 242 Q 210 250 218 250 L 250 250" class="a-default" data-animate="edge" style="--step:0" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="approval" data-edge-to="service" data-edge-label="审批" data-edge-key="1" data-composition-points="170,370;210,370;210,264;250,264" d="M 170 370 L 202 370 Q 210 370 210 362 L 210 272 Q 210 264 218 264 L 250 264" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="service" data-edge-to="kernel" data-edge-label="开关开启时直入" data-edge-key="2" data-composition-points="410,257;555,257;555,140;700,140" d="M 410 257 L 547 257 Q 555 257 555 249 L 555 148 Q 555 140 563 140 L 700 140" class="a-emphasis" data-animate="edge" style="--step:2" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="service" data-edge-to="router" data-edge-label="常规路由" data-edge-key="3" data-composition-points="410,257;445,257;445,370;480,370" d="M 410 257 L 437 257 Q 445 257 445 265 L 445 362 Q 445 370 453 370 L 480 370" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="router" data-edge-to="worker" data-edge-label="按实例投递" data-edge-key="4" data-composition-points="630,370;700,370" d="M 630 370 L 700 370" class="a-security" data-animate="edge" style="--step:4" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="worker" data-edge-to="kernel" data-edge-label="串行推进" data-edge-key="5" data-composition-points="777.5,340;777.5,340;777.5,170;777.5,170" d="M 777.5 340 L 777.5 340 L 777.5 170 L 777.5 170" class="a-security" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="kernel" data-edge-to="wal" data-edge-label="ChangeSet" data-edge-key="6" data-composition-points="855,140;930,140" d="M 855 140 L 930 140" class="a-emphasis" data-animate="edge" style="--step:6" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="wal" data-edge-to="visible" data-edge-label="durable 后批量写入" data-edge-key="7" data-composition-points="1070,140;1070,255;930,255;930,370" d="M 1070 140 L 1070 247 Q 1070 255 1062 255 L 938 255 Q 930 255 930 263 L 930 370" class="a-emphasis" data-animate="edge" style="--step:7" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+
+        <!-- Components -->
+        <g id="node-start" data-node-id="start" data-node-label="启动请求" tabindex="0" role="button" aria-label="聚焦启动请求，新流程实例, 架构组件" aria-pressed="false" data-node-kind="external" data-node-sublabel="新流程实例" data-node-context="架构组件">
+          <title>启动请求 · 新流程实例 · 架构组件</title>
+          <rect x="40" y="110" width="130" height="60" rx="6" class="c-mask"/>
+          <rect x="40" y="110" width="130" height="60" rx="6" class="c-external" data-animate="node" style="--step:0" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(46 116) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="105" y="138" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">启动请求</text>
+        <text data-detail="context" x="105" y="154" class="t-muted" font-size="9" text-anchor="middle">新流程实例</text>
+        </g>
+
+        <g id="node-approval" data-node-id="approval" data-node-label="审批请求" tabindex="0" role="button" aria-label="聚焦审批请求，已有流程实例, 架构组件" aria-pressed="false" data-node-kind="external" data-node-sublabel="已有流程实例" data-node-context="架构组件">
+          <title>审批请求 · 已有流程实例 · 架构组件</title>
+          <rect x="40" y="340" width="130" height="60" rx="6" class="c-mask"/>
+          <rect x="40" y="340" width="130" height="60" rx="6" class="c-external" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(46 346) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="105" y="368" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">审批请求</text>
+        <text data-detail="context" x="105" y="384" class="t-muted" font-size="9" text-anchor="middle">已有流程实例</text>
+        </g>
+
+        <g id="node-service" data-node-id="service" data-node-label="服务层" tabindex="0" role="button" aria-label="聚焦服务层，校验、定义加载、幂等, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="校验、定义加载、幂等" data-node-context="架构组件">
+          <title>服务层 · 校验、定义加载、幂等 · 架构组件</title>
+          <rect x="250" y="225" width="160" height="64" rx="6" class="c-mask"/>
+          <rect x="250" y="225" width="160" height="64" rx="6" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(256 231) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="330" y="255" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">服务层</text>
+        <text data-detail="context" x="330" y="271" class="t-muted" font-size="9" text-anchor="middle">校验、定义加载、幂等</text>
+        </g>
+
+        <g id="node-router" data-node-id="router" data-node-label="命令路由" tabindex="0" role="button" aria-label="聚焦命令路由，实例 → shard, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="实例 → shard" data-node-tag="审批必经" data-node-context="架构组件">
+          <title>命令路由 · 实例 → shard · 架构组件 · 审批必经</title>
+          <rect x="480" y="340" width="150" height="60" rx="6" class="c-mask"/>
+          <rect x="480" y="340" width="150" height="60" rx="6" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(486 346) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="555" y="368" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">命令路由</text>
+        <text data-detail="context" x="555" y="384" class="t-muted" font-size="9" text-anchor="middle">实例 → shard</text>
+        <text data-detail="fine" x="555" y="392" class="t-backend" font-size="7" text-anchor="middle">审批必经</text>
+        </g>
+
+        <g id="node-worker" data-node-id="worker" data-node-label="Shard Worker" tabindex="0" role="button" aria-label="聚焦Shard Worker，同实例 FIFO, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="同实例 FIFO" data-node-tag="一致性边界" data-node-context="架构组件">
+          <title>Shard Worker · 同实例 FIFO · 架构组件 · 一致性边界</title>
+          <rect x="700" y="340" width="155" height="60" rx="6" class="c-mask"/>
+          <rect x="700" y="340" width="155" height="60" rx="6" class="c-backend" data-animate="node" style="--step:5" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(706 346) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="777.5" y="368" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Shard Worker</text>
+        <text data-detail="context" x="777.5" y="384" class="t-muted" font-size="9" text-anchor="middle">同实例 FIFO</text>
+        <text data-detail="fine" x="777.5" y="392" class="t-backend" font-size="7" text-anchor="middle">一致性边界</text>
+        </g>
+
+        <g id="node-kernel" data-node-id="kernel" data-node-label="Workflow Kernel" tabindex="0" role="button" aria-label="聚焦Workflow Kernel，节点执行、ChangeSet, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="节点执行、ChangeSet" data-node-context="架构组件">
+          <title>Workflow Kernel · 节点执行、ChangeSet · 架构组件</title>
+          <rect x="700" y="110" width="155" height="60" rx="6" class="c-mask"/>
+          <rect x="700" y="110" width="155" height="60" rx="6" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(706 116) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="777.5" y="138" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Workflow Kernel</text>
+        <text data-detail="context" x="777.5" y="154" class="t-muted" font-size="9" text-anchor="middle">节点执行、ChangeSet</text>
+        </g>
+
+        <g id="node-wal" data-node-id="wal" data-node-label="WAL durable" tabindex="0" role="button" aria-label="聚焦WAL durable，Group Commit, 架构组件" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="Group Commit" data-node-tag="可恢复确认" data-node-context="架构组件">
+          <title>WAL durable · Group Commit · 架构组件 · 可恢复确认</title>
+          <rect x="930" y="110" width="140" height="60" rx="6" class="c-mask"/>
+          <rect x="930" y="110" width="140" height="60" rx="6" class="c-messagebus" data-animate="node" style="--step:7" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(936 116) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="1000" y="138" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">WAL durable</text>
+        <text data-detail="context" x="1000" y="154" class="t-muted" font-size="9" text-anchor="middle">Group Commit</text>
+        <text data-detail="fine" x="1000" y="162" class="t-messagebus" font-size="7" text-anchor="middle">可恢复确认</text>
+        </g>
+
+        <g id="node-visible" data-node-id="visible" data-node-label="MySQL / 待办可见" tabindex="0" role="button" aria-label="聚焦MySQL / 待办可见，异步批量落库, 架构组件" aria-pressed="false" data-node-kind="database" data-node-sublabel="异步批量落库" data-node-context="架构组件">
+          <title>MySQL / 待办可见 · 异步批量落库 · 架构组件</title>
+          <rect x="930" y="340" width="170" height="60" rx="6" class="c-mask"/>
+          <rect x="930" y="340" width="170" height="60" rx="6" class="c-database" data-animate="node" style="--step:8" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(936 346) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="1015" y="368" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">MySQL / 待办可见</text>
+        <text data-detail="context" x="1015" y="384" class="t-muted" font-size="9" text-anchor="middle">异步批量落库</text>
+        </g>
+
+        <!-- Connection labels -->
+        <g data-detail="context" data-edge-from="start" data-edge-to="service" data-edge-label="启动" data-edge-key="0">
+          <rect x="195" y="175" width="30" height="14" rx="3" class="c-mask"/>
+          <text x="210" y="185" class="t-muted" font-size="8" text-anchor="middle">启动</text>
+        </g>
+        <g data-detail="context" data-edge-from="approval" data-edge-to="service" data-edge-label="审批" data-edge-key="1">
+          <rect x="195" y="297" width="30" height="14" rx="3" class="c-mask"/>
+          <text x="210" y="307" class="t-muted" font-size="8" text-anchor="middle">审批</text>
+        </g>
+        <g data-detail="context" data-edge-from="service" data-edge-to="kernel" data-edge-label="开关开启时直入" data-edge-key="2">
+          <rect x="516.4" y="178.5" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="555" y="188.5" class="t-backend" font-size="8" text-anchor="middle">开关开启时直入</text>
+        </g>
+        <g data-detail="context" data-edge-from="service" data-edge-to="router" data-edge-label="常规路由" data-edge-key="3">
+          <rect x="420.8" y="293.5" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="445" y="303.5" class="t-muted" font-size="8" text-anchor="middle">常规路由</text>
+        </g>
+        <g data-detail="context" data-edge-from="router" data-edge-to="worker" data-edge-label="按实例投递" data-edge-key="4">
+          <rect x="636" y="350" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="665" y="360" class="t-security" font-size="8" text-anchor="middle">按实例投递</text>
+        </g>
+        <g data-detail="context" data-edge-from="worker" data-edge-to="kernel" data-edge-label="串行推进" data-edge-key="5">
+          <rect x="753.3" y="235" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="777.5" y="245" class="t-security" font-size="8" text-anchor="middle">串行推进</text>
+        </g>
+        <g data-detail="context" data-edge-from="kernel" data-edge-to="wal" data-edge-label="ChangeSet" data-edge-key="6">
+          <rect x="865.9" y="120" width="53.199999999999996" height="14" rx="3" class="c-mask"/>
+          <text x="892.5" y="130" class="t-backend" font-size="8" text-anchor="middle">ChangeSet</text>
+        </g>
+        <g data-detail="context" data-edge-from="wal" data-edge-to="visible" data-edge-label="durable 后批量写入" data-edge-key="7">
+          <rect x="951.8" y="235" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="1000" y="245" class="t-backend" font-size="8" text-anchor="middle">durable 后批量写入</text>
+        </g>
+
+        <!-- Boundary labels (foreground masks keep routes out of titles) -->
+
+
+        <!-- Legend -->
+        <g data-legend="" data-legend-bridge="">
+          <text x="40" y="484" class="t-primary" font-size="12" font-weight="650">图例</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="后端" data-legend-x="40" data-legend-baseline="504" data-legend-width="63">
+            <rect x="40" y="495" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="62" y="504" class="t-muted" font-size="10" font-weight="500">后端</text>
+          </g>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="数据库" data-legend-x="125" data-legend-baseline="504" data-legend-width="73">
+            <rect x="125" y="495" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="147" y="504" class="t-muted" font-size="10" font-weight="500">数据库</text>
+          </g>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="消息总线" data-legend-x="220" data-legend-baseline="504" data-legend-width="83">
+            <rect x="220" y="495" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="242" y="504" class="t-muted" font-size="10" font-weight="500">消息总线</text>
+          </g>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="外部系统" data-legend-x="325" data-legend-baseline="504" data-legend-width="83">
+            <rect x="325" y="495" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="347" y="504" class="t-muted" font-size="10" font-weight="500">外部系统</text>
+          </g>
+        </g>
+      </svg>

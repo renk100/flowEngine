@@ -1,0 +1,167 @@
+spring:
+  application:
+    name: workflow-engine
+  web:
+    resources:
+      cache:
+        cachecontrol:
+          no-cache: true
+          must-revalidate: true
+  # 本地私有配置（不入库）：在项目根目录创建 application-local.yml 覆盖数据库/Redis 等环境相关项，
+  # 例如公司内网数据库地址与凭据。文件缺失时静默跳过，开箱即用的默认值保持"本地 compose"语义。
+  config:
+    import: optional:file:./application-local.yml
+  datasource:
+    # 开启 tcpKeepAlive=true + 显式建连/读包超时（connectTimeout/socketTimeout），防止网络瞬断导致握手/读包长期挂起
+    url: jdbc:mysql://${WORKFLOW_DB_HOST:127.0.0.1}:${WORKFLOW_DB_PORT:3306}/${WORKFLOW_DB_NAME:flow_engine}?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&tcpKeepAlive=true&connectTimeout=3000&socketTimeout=30000
+    username: ${WORKFLOW_DB_USERNAME:root}
+    password: ${WORKFLOW_DB_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${WORKFLOW_DB_POOL_MAX_SIZE:100}
+      # 最小空闲保持 2 条热连接（按需瞬时扩容至 max-size），避免过多冷连接沉在 LIFO 栈底被对端静默关闭
+      minimum-idle: ${WORKFLOW_DB_POOL_MIN_IDLE:2}
+      # 借用连接超时（ms）：略大于多次坏连接探活淘汰时间，确保能顺利新建兜底连接
+      connection-timeout: ${WORKFLOW_DB_POOL_CONNECTION_TIMEOUT_MS:5000}
+      # 连接活性校验超时（ms）：匹配 JDBC4 isValid(int seconds) 1s 粒度
+      validation-timeout: ${WORKFLOW_DB_POOL_VALIDATION_TIMEOUT_MS:1000}
+      # 空闲连接保活探测间隔（ms，Hikari 最小值 30000 且需 < max-lifetime）：每 30 秒主动发轻量探活，补偿 macOS 默认 2 小时 TCP keepalive 并赶在 60s~120s 断连前保活
+      keepalive-time: ${WORKFLOW_DB_POOL_KEEPALIVE_TIME_MS:30000}
+      # 空闲连接回收阈值（ms）：超过最小空闲数的富余连接闲置 2 分钟自动收缩
+      idle-timeout: ${WORKFLOW_DB_POOL_IDLE_TIMEOUT_MS:120000}
+      # 连接最大生命周期（ms）：4 分钟平滑轮换重建，赶在外部网络/DB wait_timeout 静默回收之前主动换新
+      max-lifetime: ${WORKFLOW_DB_POOL_MAX_LIFETIME_MS:240000}
+      leak-detection-threshold: ${WORKFLOW_DB_POOL_LEAK_DETECTION_MS:0}
+  data:
+    redis:
+      host: ${WORKFLOW_REDIS_HOST:127.0.0.1}
+      port: ${WORKFLOW_REDIS_PORT:6379}
+      password: ${WORKFLOW_REDIS_PASSWORD:}
+  # Flyway 接管 schema 生命周期：新库执行 V1 全量基线 + V2..Vn 增量；
+  # 存量库（已有表但无 flyway_schema_history）以 baseline-version=1 纳管，
+  # V2..Vn 全部为幂等 DDL（IF NOT EXISTS / MODIFY），可安全重放。
+  flyway:
+    enabled: ${WORKFLOW_FLYWAY_ENABLED:true}
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    baseline-version: 1
+    validate-on-migrate: true
+mybatis:
+  configuration:
+    map-underscore-to-camel-case: true
+server:
+  port: 8080
+  # 定义列表等大 JSON 响应开启压缩，跨网传输体积可降 10x 以上
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain,text/html
+    min-response-size: 1024
+  tomcat:
+    # 高并发入口显式扩大连接接收和工作线程上限，真正的业务背压仍由流程有界队列控制。
+    threads:
+      max: ${WORKFLOW_TOMCAT_MAX_THREADS:512}
+      min-spare: ${WORKFLOW_TOMCAT_MIN_SPARE_THREADS:32}
+    accept-count: ${WORKFLOW_TOMCAT_ACCEPT_COUNT:2000}
+    max-connections: ${WORKFLOW_TOMCAT_MAX_CONNECTIONS:10000}
+workflow:
+  shard-count: ${WORKFLOW_SHARD_COUNT:4096}
+  node-id: ${WORKFLOW_NODE_ID:0}
+  node-count: ${WORKFLOW_NODE_COUNT:1}
+  worker-count: ${WORKFLOW_WORKER_COUNT:32}
+  # 子流程（独立实例模式）最大嵌套深度，超过上限拒绝启动，防止定义无限递归
+  subprocess-max-depth: ${WORKFLOW_SUBPROCESS_MAX_DEPTH:8}
+  # 异步流转（ASYNC）激活意图恢复扫描周期：兜底"即时触发丢失/崩溃残留/失败退避到期"
+  async-continuation-scan-interval-ms: ${WORKFLOW_ASYNC_CONTINUATION_SCAN_INTERVAL_MS:5000}
+  # 网关 fork 组残留清理：只清理已终态/不存在实例且超过保留天数的行；
+  # RUNNING 实例无论等待多久都保留，避免误删长时间审批中的并行汇聚。
+  fork-group-retention-days: ${WORKFLOW_FORK_GROUP_RETENTION_DAYS:7}
+  command-queue-capacity: ${WORKFLOW_COMMAND_QUEUE_CAPACITY:8000}
+  instance-command-quota: ${WORKFLOW_INSTANCE_COMMAND_QUOTA:32}
+  # 活动实例节点状态 Holder 上限；淘汰只影响命中率，未命中仍从 MySQL/WAL 恢复。
+  state-holder-max-instances: ${WORKFLOW_STATE_HOLDER_MAX_INSTANCES:100000}
+  # Execution Token L1 缓存条目上限（read-after-write 主键缓存，淘汰后回源 DB）。
+  token-cache-entries: ${WORKFLOW_TOKEN_CACHE_ENTRIES:${WORKFLOW_EXECUTION_CACHE_ENTRIES:200000}}
+  # 幂等存储本地缓存条目上限与 TTL（分钟）；Redis 不可用时本地缓存独立承担幂等。
+  idempotency-local-entries: ${WORKFLOW_IDEMPOTENCY_LOCAL_ENTRIES:100000}
+  idempotency-local-ttl-minutes: ${WORKFLOW_IDEMPOTENCY_LOCAL_TTL_MINUTES:10}
+  # 幂等结果异步写 Redis 的队列容量（满时降级为同步写/丢弃由实现决定）。
+  idempotency-write-queue-capacity: ${WORKFLOW_IDEMPOTENCY_WRITE_QUEUE_CAPACITY:10000}
+  # 接入层短窗口请求防抖：同一接口 + 相同参数及关键 Header 在窗口期内重复请求拦截（WF-1053）
+  request-dedup-enabled: ${WORKFLOW_REQUEST_DEDUP_ENABLED:true}
+  request-dedup-window-ms: ${WORKFLOW_REQUEST_DEDUP_WINDOW_MS:2000}
+  request-dedup-max-entries: ${WORKFLOW_REQUEST_DEDUP_MAX_ENTRIES:100000}
+  # WAL 通道数：每个通道独立 fsync 流（同步 ACK 批碎化下 1 通道吞吐受 fsync 周期限制），
+  # 多通道按分片分摊提升持续吞吐；单盘 SSD 建议 4，多盘可到 8。
+  wal-channel-count: ${WORKFLOW_WAL_CHANNEL_COUNT:4}
+  # WAL GroupCommit：默认 batch=200、linger=5ms；本地文件 benchmark 可单独使用更短窗口。
+  wal-batch-size: ${WORKFLOW_WAL_BATCH_SIZE:200}
+  wal-linger-ms: ${WORKFLOW_WAL_LINGER_MS:5}
+  wal-gc-interval-ms: ${WORKFLOW_WAL_GC_INTERVAL_MS:10000}
+  wal-directory: ${WORKFLOW_WAL_DIRECTORY:./data/wal}
+  # WAL 达到硬上限或磁盘剩余空间低于此值时拒绝新写入，保护已有日志和恢复能力。
+  wal-max-bytes: ${WORKFLOW_WAL_MAX_BYTES:107374182400}
+  wal-min-free-bytes: ${WORKFLOW_WAL_MIN_FREE_BYTES:10737418240}
+  # 生产默认以 MySQL 事务提交作为 ACK；本地 WAL 仅保留给恢复/兼容链路。
+  # 当前真实 MySQL/HTTP A/B：32 并发使用 8 通道；64 并发可显式切到 16，32 通道无收益。
+  storage-commit-channel-count: ${WORKFLOW_STORAGE_COMMIT_CHANNEL_COUNT:8}
+  storage-commit-queue-capacity: ${WORKFLOW_STORAGE_COMMIT_QUEUE_CAPACITY:2000}
+  storage-commit-batch-size: ${WORKFLOW_STORAGE_COMMIT_BATCH_SIZE:200}
+  # 20ms 在真实远程 MySQL 的 32/64 并发 A/B 中保持吞吐并降低 P99；仍受环境变量覆盖。
+  storage-commit-linger-ms: ${WORKFLOW_STORAGE_COMMIT_LINGER_MS:20}
+  # MYSQL 强一致默认保持已验证的每分片 FIFO 线程模型；CROSS_CHANNEL 仅作为有界实验开关。
+  # 真实 A/B 中最多聚合 2 个通道，避免大事务串行化。
+  # 自定义 StorageSink 使用 CROSS_CHANNEL 时必须显式 supportsCrossShardBatching=true。
+  storage-commit-batching-mode: ${WORKFLOW_STORAGE_COMMIT_BATCHING_MODE:PER_CHANNEL}
+  storage-commit-batch-workers: ${WORKFLOW_STORAGE_COMMIT_BATCH_WORKERS:4}
+  storage-commit-max-channels-per-batch: ${WORKFLOW_STORAGE_COMMIT_MAX_CHANNELS_PER_BATCH:2}
+  # ASYNC 为高吞吐生产默认：ACK 进入 WAL/WriteBuffer；MYSQL 用于强一致事务验收。
+  storage-ack-mode: ${WORKFLOW_STORAGE_ACK_MODE:ASYNC}
+  # 新建实例尚无同实例前序命令；MYSQL 强一致等待移到 HTTP 请求线程，避免占满分片 Worker。
+  # 后续审批命令仍严格走实例所属 Worker，保持实例内顺序。
+  mysql-start-bypass-worker: ${WORKFLOW_MYSQL_START_BYPASS_WORKER:true}
+  # ASYNC 新实例绕过 Worker 仍需真实 HTTP/故障 A-B 后开启；默认保留原有 Worker 路径。
+  async-start-bypass-worker: ${WORKFLOW_ASYNC_START_BYPASS_WORKER:true}
+  # 仅压测诊断时开启；默认不创建报告线程，避免观测影响生产基线。
+  runtime-metrics-log-interval-ms: ${WORKFLOW_RUNTIME_METRICS_LOG_INTERVAL_MS:0}
+  # MySQL 异步批量刷盘参数：按数据库 TPS、Hikari 等待和业务延迟压测校准。
+  write-buffer-flush-size: ${WORKFLOW_WRITE_BUFFER_FLUSH_SIZE:200}
+  write-buffer-queue-capacity: ${WORKFLOW_WRITE_BUFFER_QUEUE_CAPACITY:2000}
+  write-buffer-flush-linger-ms: ${WORKFLOW_WRITE_BUFFER_FLUSH_LINGER_MS:50}
+  # MyBatis Sink 的跨分片异步真批量边界；同时受 ChangeSet 数量和估算工作单元限制。
+  write-buffer-cross-shard-max-change-sets: ${WORKFLOW_WRITE_BUFFER_CROSS_SHARD_MAX_CHANGESETS:32}
+  write-buffer-cross-shard-max-entities: ${WORKFLOW_WRITE_BUFFER_CROSS_SHARD_MAX_ENTITIES:256}
+  write-buffer-cross-shard-linger-ms: ${WORKFLOW_WRITE_BUFFER_CROSS_SHARD_LINGER_MS:50}
+  write-buffer-cross-shard-enabled: ${WORKFLOW_WRITE_BUFFER_CROSS_SHARD_ENABLED:true}
+  write-buffer-cross-shard-concurrency: ${WORKFLOW_WRITE_BUFFER_CROSS_SHARD_CONCURRENCY:4}
+  # 路由索引本地优先：ACK 后先命中本节点缓存，Redis 更新由有界单写者异步重试。
+  route-index-local-cache-max-entries: ${WORKFLOW_ROUTE_INDEX_LOCAL_CACHE_MAX_ENTRIES:100000}
+  route-index-local-cache-ttl-ms: ${WORKFLOW_ROUTE_INDEX_LOCAL_CACHE_TTL_MS:1800000}
+  route-index-update-threads: ${WORKFLOW_ROUTE_INDEX_UPDATE_THREADS:1}
+  route-index-update-queue-capacity: ${WORKFLOW_ROUTE_INDEX_UPDATE_QUEUE_CAPACITY:10000}
+  # 纯本地路由索引（单节点部署）：true 时不建 Redis 客户端（无重连告警、无 Redis 依赖），
+  # 热点由本地 LRU 承担、未命中回退 DB 兜底；多节点部署必须保持 false（Redis 是跨节点共享源）。
+  route-index-local-only: ${WORKFLOW_ROUTE_INDEX_LOCAL_ONLY:false}
+  # 节点心跳：同一 nodeId 双实例检测（fail-fast）。租约过期后允许新实例接管（宕机恢复无需人工清理）。
+  node-heartbeat-lease-seconds: ${WORKFLOW_NODE_HEARTBEAT_LEASE_SECONDS:30}
+  node-heartbeat-interval-seconds: ${WORKFLOW_NODE_HEARTBEAT_INTERVAL_SECONDS:10}
+  # 领取租约：Job/Event 领取后崩溃的残留回收（超时重置重投/重调度）。
+  job-claim-lease-seconds: ${WORKFLOW_JOB_CLAIM_LEASE_SECONDS:300}
+  event-claim-lease-seconds: ${WORKFLOW_EVENT_CLAIM_LEASE_SECONDS:60}
+  # 事件 Outbox 批量派发参数：领取批量上限、轮询周期、派发线程数（批量回调，不阻塞 Kernel）。
+  event-dispatch-batch-limit: ${WORKFLOW_EVENT_DISPATCH_BATCH_LIMIT:200}
+  event-dispatch-poll-interval-ms: ${WORKFLOW_EVENT_DISPATCH_POLL_INTERVAL_MS:100}
+  event-dispatch-threads: ${WORKFLOW_EVENT_DISPATCH_THREADS:3}
+  # 动作级撤回台账保留与定期清理策略（按索引分批删除并保护仍在 RUNNING 中的长周期实例）。
+  recall:
+    recalled-retention-days: ${WORKFLOW_RECALL_RECALLED_RETENTION_DAYS:7}
+    active-retention-days: ${WORKFLOW_RECALL_ACTIVE_RETENTION_DAYS:30}
+    purge-batch-size: ${WORKFLOW_RECALL_PURGE_BATCH_SIZE:1000}
+    purge-max-batches: ${WORKFLOW_RECALL_PURGE_MAX_BATCHES:200}
+    purge-interval-minutes: ${WORKFLOW_RECALL_PURGE_INTERVAL_MINUTES:5}
+    purge-time-budget-ms: ${WORKFLOW_RECALL_PURGE_TIME_BUDGET_MS:15000}
+  security:
+    # 生产环境强制以认证网关透传头 X-Operator-Id 为操作人身份源；仅无网关本地联调时可显式改为 true。
+    allow-body-operator-fallback: ${WORKFLOW_SECURITY_ALLOW_BODY_OPERATOR_FALLBACK:false}
+  permission:
+    # 内置运行控台使用 0（审批命令）和 88（发起人）；生产环境必须通过环境变量替换为真实用户白名单。
+    allowed-operator-ids: ${WORKFLOW_ALLOWED_OPERATOR_IDS:0,88}
