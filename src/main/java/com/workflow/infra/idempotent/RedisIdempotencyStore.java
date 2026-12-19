@@ -2,8 +2,8 @@
 package com.workflow.infra.idempotent;
 
 import com.workflow.api.dto.ApiResponse;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.Duration;
@@ -48,7 +48,7 @@ public Optional<IdempotencyRecord> get(String commandId) {
         }
         try {
             return Optional.of(objectMapper.readValue(value, StoredRecord.class).toRecord());
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Invalid idempotency record for commandId=" + commandId, error);
         }
     }
@@ -75,7 +75,7 @@ public Optional<IdempotencyRecord> getOrCreateProcessing(String commandId, Strin
         }
         try {
             return Optional.of(objectMapper.readValue(String.valueOf(result), StoredRecord.class).toRecord());
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Invalid idempotency record for commandId=" + commandId, error);
         }
     }
@@ -122,7 +122,7 @@ public void markFailed(String commandId, String payloadHash, ApiResponse<?> resp
                                          ObjectMapper objectMapper) {
         try {
             return objectMapper.writeValueAsString(new StoredRecord(payloadHash, status, response));
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize idempotency record", error);
         }
     }

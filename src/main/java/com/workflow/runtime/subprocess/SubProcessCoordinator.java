@@ -24,8 +24,8 @@ import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.runtime.node.RouteTableReader;
 import com.workflow.runtime.model.ExecutionToken;
 import com.workflow.runtime.model.TokenState;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -157,7 +157,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         this.formVariableMapper = formVariableMapper;
         this.instanceIdGenerator = instanceIdGenerator;
         this.maxDepth = Math.max(1, maxDepth);
-        this.objectMapper = objectMapper == null ? new ObjectMapper() : objectMapper;
+        this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
         // 恢复重试调度器：daemon 单线程，仅用于"关系未落库"的重试投递，不阻塞分片 Worker
         this.resumeRetryScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "subprocess-resume-retry");

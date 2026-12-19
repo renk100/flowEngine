@@ -1,7 +1,7 @@
 /** 模块说明：为运行控台提供实例任务查询接口。 */
 package com.workflow.api.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.api.dto.ApiResponse;
@@ -595,8 +595,8 @@ public class TaskQueryController {
                             try {
                                 var root = objectMapper.readTree(entity.getDefinitionJson());
                                 root.path("nodes").forEach(node -> {
-                                    String key = node.path("key").asText(null);
-                                    String name = node.path("name").asText(null);
+                                    String key = node.path("key").asString(null);
+                                    String name = node.path("name").asString(null);
                                     if (key != null && name != null && !name.isBlank()) {
                                         names.put(key, name);
                                     }

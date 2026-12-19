@@ -29,7 +29,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
     /** 连接失败后的退避窗口：窗口内写入直接丢弃（派生数据可重建），避免每写一次就试连风暴。 */
     private static final long RECONNECT_BACKOFF_MS = 5_000L;
 
-    private final org.springframework.boot.autoconfigure.data.redis.RedisProperties properties;
+    private final org.springframework.boot.data.redis.autoconfigure.DataRedisProperties properties;
     private final Object connectLock = new Object();
     /** 已建立的客户端与命令通道；null 表示尚未连接（懒初始化）。 */
     private volatile AutoCloseable client;
@@ -46,7 +46,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
     }
 
     /** 方法说明：保存配置；连接延迟到首次写入时建立（Redis 不可用不影响应用启动）。 */
-    public RedisAsyncWriter(org.springframework.boot.autoconfigure.data.redis.RedisProperties properties) {
+    public RedisAsyncWriter(org.springframework.boot.data.redis.autoconfigure.DataRedisProperties properties) {
         if (properties == null) {
             throw new IllegalArgumentException("redis properties are required");
         }
@@ -98,7 +98,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
         }
         RedisURI.Builder builder = RedisURI.Builder.redis(properties.getHost(), properties.getPort());
         if (properties.getPassword() != null && !properties.getPassword().isEmpty()) {
-            builder.withPassword(properties.getPassword());
+            builder.withPassword(properties.getPassword().toCharArray());
         }
         io.lettuce.core.RedisClient standalone = io.lettuce.core.RedisClient.create(builder.build());
         io.lettuce.core.api.async.RedisAsyncCommands<byte[], byte[]> standaloneAsync =

@@ -1,7 +1,7 @@
 /** 模块说明：管理动作级撤回台账的 L1 缓存与强一致叠加查询（DB + PendingChangeStore + Caffeine）。 */
 package com.workflow.runtime.recall;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.changeset.ActionRecallRecord;
@@ -87,7 +87,7 @@ public class RecallRecordStore implements AutoCloseable {
         this.pendingChangeStore = pendingChangeStore;
         this.mapper = mapper;
         this.objectMapper = objectMapper == null
-                ? new ObjectMapper().findAndRegisterModules()
+                ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build()
                 : objectMapper;
     }
 

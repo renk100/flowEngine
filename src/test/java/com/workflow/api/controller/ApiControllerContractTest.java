@@ -1,6 +1,6 @@
 package com.workflow.api.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.workflow.TestDoubles;
 import com.workflow.api.dto.Command;
 import com.workflow.api.dto.ProcessDefinitionView;
@@ -31,8 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.http.MediaType;
-import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
-import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
+import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -58,9 +57,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class ApiControllerContractTest {
-    private final ObjectMapper objectMapper = Jackson2ObjectMapperBuilder.json().build();
-    private final MappingJackson2HttpMessageConverter jsonConverter =
-            new MappingJackson2HttpMessageConverter(objectMapper);
+    private final JsonMapper objectMapper = JsonMapper.builder().findAndAddModules().build();
+    private final JacksonJsonHttpMessageConverter jsonConverter =
+            new JacksonJsonHttpMessageConverter(objectMapper);
 
     @Test
     void processDefinitionEndpointsExposeExpectedPayloads() throws Exception {
@@ -489,7 +488,7 @@ class ApiControllerContractTest {
 
         TaskQueryController richController = new TaskQueryController(
                 metaMapper, null, instanceMapper, execRepo, registry, null);
-        richController.setDefinitionNameDependencies(defRepo, new ObjectMapper());
+        richController.setDefinitionNameDependencies(defRepo, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         MockMvc richMvc = standalone(richController);
 
         richMvc.perform(get("/api/v1/tasks?assigneeId=7&status=0&limit=20"))
@@ -574,7 +573,7 @@ class ApiControllerContractTest {
         TaskQueryController controller = new TaskQueryController(
                 taskMapper, pendingStore, instanceMapper, execRepo, registry, null);
         controller.setSubProcessRelationMapper(relationMapper);
-        controller.setDefinitionNameDependencies(defRepo, new ObjectMapper());
+        controller.setDefinitionNameDependencies(defRepo, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         MockMvc taskMvc = standalone(controller);
 
         // 1) 未刷盘窗口下返回父子两条任务，且两者的 nodeDefKey/nodeName 都解析完整
@@ -701,7 +700,7 @@ class ApiControllerContractTest {
         auditController.setExecutionTokenRepository(execRepo);
         auditController.setProcessDefinitionRegistry(registry);
         auditController.setDefinitionRepository(defRepo);
-        auditController.setObjectMapper(new ObjectMapper());
+        auditController.setObjectMapper(tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         MockMvc auditMvc = standalone(auditController);
 
         auditMvc.perform(get("/api/v1/instances/101/audit-logs?includeSubProcess=true"))

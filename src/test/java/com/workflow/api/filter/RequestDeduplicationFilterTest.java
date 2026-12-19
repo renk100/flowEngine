@@ -1,7 +1,7 @@
 /** 模块说明：验证 2 秒请求指纹防抖过滤器的窗口拦截、Header 区分、易变链路头忽略与 GET 放行语义。 */
 package com.workflow.api.filter;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.workflow.api.controller.WorkflowInstanceController;
 import com.workflow.api.dto.StartWorkflowHttpRequest;
 import com.workflow.infra.idempotent.InMemoryRequestDeduplicationStore;
@@ -10,8 +10,7 @@ import com.workflow.instance.WorkflowInstanceService;
 import com.workflow.instance.WorkflowInstanceView;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
-import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
-import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -33,7 +32,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class RequestDeduplicationFilterTest {
-    private final ObjectMapper objectMapper = Jackson2ObjectMapperBuilder.json().build();
+    private final JsonMapper objectMapper = JsonMapper.builder().findAndAddModules().build();
 
     private MockMvc buildMvc(WorkflowInstanceService service,
                              InstanceQueryService queryService,
@@ -42,7 +41,7 @@ class RequestDeduplicationFilterTest {
         var filter = new RequestDeduplicationFilter(store, Duration.ofSeconds(2), objectMapper);
         var controller = new WorkflowInstanceController(service, queryService);
         return MockMvcBuilders.standaloneSetup(controller)
-                .setMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper))
+                .setMessageConverters(new JacksonJsonHttpMessageConverter(objectMapper))
                 .addFilters(filter)
                 .build();
     }
@@ -161,7 +160,7 @@ class RequestDeduplicationFilterTest {
         var controller = new WorkflowInstanceController(service, queryService);
         MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new com.workflow.api.controller.WorkflowExceptionHandler())
-                .setMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper))
+                .setMessageConverters(new JacksonJsonHttpMessageConverter(objectMapper))
                 .addFilters(filter)
                 .build();
 

@@ -42,7 +42,7 @@ import com.workflow.wal.WalGroupCommitDispatcher;
 import com.workflow.wal.WalRepository;
 import com.workflow.writebuffer.StorageSink;
 import com.workflow.writebuffer.WriteBuffer;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -147,7 +147,7 @@ class SubProcessInstanceFlowTest {
 
         coordinator = new SubProcessCoordinator(
                 defRepo, registry, new SubProcessResolverRegistry(), relationMapper,
-                instanceRepo, variableMapper, new AtomicLong(5000L)::incrementAndGet, 8, new ObjectMapper());
+                instanceRepo, variableMapper, new AtomicLong(5000L)::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         coordinator.setPendingChangeStore(pendingChangeStore);
 
         wal = WalGroupCommitDispatcher.inMemory(sink.walRepository(), 1, 8, Duration.ofMillis(1));

@@ -8,7 +8,7 @@ import com.workflow.resolver.CommandResolver;
 import com.workflow.resolver.ResolveResult;
 import com.workflow.runtime.kernel.WorkflowInstanceTerminalException;
 import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -21,7 +21,7 @@ class TimeoutJobHandlerTest {
     /** 方法说明：验证 `convertsTimeoutPayloadToCommand` 场景下的业务结果和边界行为。 */
     void convertsTimeoutPayloadToCommand() {
         CapturingResolver resolver = new CapturingResolver();
-        TimeoutJobHandler handler = new TimeoutJobHandler(resolver, new ObjectMapper());
+        TimeoutJobHandler handler = new TimeoutJobHandler(resolver, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         ScheduledJobEntity job = new ScheduledJobEntity();
         job.setPayloadJson("{\"taskId\":101,\"expectedVersion\":7,\"strategy\":\"AUTO_REJECT\"}");
 
@@ -37,7 +37,7 @@ class TimeoutJobHandlerTest {
     /** 方法说明：验证同一节点多个超时任务只提交一次 Resolver，任务 ID 通过批量载荷传递。 */
     void keepsNodeTimeoutTasksInOneCommand() {
         CapturingResolver resolver = new CapturingResolver();
-        TimeoutJobHandler handler = new TimeoutJobHandler(resolver, new ObjectMapper());
+        TimeoutJobHandler handler = new TimeoutJobHandler(resolver, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         ScheduledJobEntity job = new ScheduledJobEntity();
         job.setPayloadJson("{\"instanceId\":1,\"nodeId\":10,\"taskIds\":[101,102],"
                 + "\"strategy\":\"NOTIFY\",\"notify\":true}");
@@ -58,7 +58,7 @@ class TimeoutJobHandlerTest {
             CommandResolver throwingResolver = cmd -> {
                 throw terminalEx;
             };
-            TimeoutJobHandler handler = new TimeoutJobHandler(throwingResolver, new ObjectMapper());
+            TimeoutJobHandler handler = new TimeoutJobHandler(throwingResolver, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
             ScheduledJobEntity job = new ScheduledJobEntity();
             job.setId(88L);
             job.setPayloadJson("{\"instanceId\":1,\"nodeId\":10,\"taskIds\":[101,102],"

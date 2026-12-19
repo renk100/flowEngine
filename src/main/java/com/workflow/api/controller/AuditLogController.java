@@ -1,7 +1,7 @@
 /** 模块说明：流程实例审计与审批操作记录查询端点，叠加未落库缓冲并支持子流程聚合与节点/处理人反解。 */
 package com.workflow.api.controller;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.api.dto.ApiResponse;
@@ -543,13 +543,13 @@ public class AuditLogController {
                         if (objectMapper != null && entity.getDefinitionJson() != null) {
                             try {
                                 var root = objectMapper.readTree(entity.getDefinitionJson());
-                                String rawStart = root.path("startNodeKey").asText(null);
+                                String rawStart = root.path("startNodeKey").asString(null);
                                 if (rawStart != null && !rawStart.isBlank()) {
                                     startKey = rawStart;
                                 }
                                 root.path("nodes").forEach(node -> {
-                                    String key = node.path("key").asText(null);
-                                    String name = node.path("name").asText(null);
+                                    String key = node.path("key").asString(null);
+                                    String name = node.path("name").asString(null);
                                     if (key != null && name != null && !name.isBlank()) {
                                         names.put(key, name);
                                     }

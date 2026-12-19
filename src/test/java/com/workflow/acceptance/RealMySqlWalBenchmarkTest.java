@@ -454,7 +454,7 @@ class RealMySqlWalBenchmarkTest {
 
     private static double averagePayloadBytes(List<ChangeSet> changes) {
         return ApplicationBenchmarkWorkload.averageSerializedBytes(
-                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(), changes);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), changes);
     }
 
     /** 方法说明：将统一运行时延迟分位数转换为毫秒，便于与压测 P50/P95/P99 对照。 */

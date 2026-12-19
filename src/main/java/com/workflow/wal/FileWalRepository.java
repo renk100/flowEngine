@@ -2,8 +2,8 @@
 package com.workflow.wal;
 
 import com.workflow.changeset.ChangeSet;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -122,7 +122,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
                     byte[] payload;
                     try {
                         payload = objectMapper.writeValueAsBytes(changeSet);
-                    } catch (JsonProcessingException error) {
+                    } catch (JacksonException error) {
                         throw new IllegalStateException("Failed to serialize ChangeSet WAL payload", error);
                     }
                     if (payload.length > MAX_PAYLOAD_BYTES) {

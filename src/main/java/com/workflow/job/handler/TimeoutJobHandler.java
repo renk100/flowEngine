@@ -9,8 +9,7 @@ import com.workflow.persistence.entity.ScheduledJobEntity;
 import com.workflow.resolver.CommandResolver;
 import com.workflow.runtime.kernel.WorkflowInstanceTerminalException;
 import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.util.List;
@@ -56,7 +55,7 @@ public class TimeoutJobHandler implements JobHandler {
         } catch (WorkflowNodeTerminalException | WorkflowInstanceTerminalException error) {
             log.debug("超时任务对应节点或实例已终态/流转，幂等跳过 jobId={} message={}", job.getId(), error.getMessage());
             return JobResult.success();
-        } catch (JsonProcessingException | RuntimeException error) {
+        } catch (RuntimeException error) {
             log.warn("超时任务处理失败 jobId={} message={}", job.getId(), error.getMessage());
             return JobResult.failure();
         }

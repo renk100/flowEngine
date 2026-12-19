@@ -1,7 +1,7 @@
 /** 模块说明：端到端验证任务/动作级撤回（RECALL），覆盖会签/或签/驳回/转办/加签/退回/跳审、父子流程回滚复活与终态复活。 */
 package com.workflow.runtime.recall;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.workflow.TestDoubles;
 import com.workflow.api.dto.Command;
 import com.workflow.changeset.ActionRecallRecord;
@@ -106,7 +106,7 @@ class RecallServiceTest {
     private static final long OP_301 = 301L;
     private static final long OP_401 = 401L;
 
-    private final ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+    private final ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
     private final AtomicLong idSeq = new AtomicLong(10_000L);
 
     private InMemoryProcessDefinitionRegistry registry;

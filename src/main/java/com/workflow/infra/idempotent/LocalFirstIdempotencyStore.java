@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.workflow.infra.redis.RedisAsyncWriter;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 
 /**
@@ -59,7 +59,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
         }
         this.delegate = delegate;
         this.asyncWriter = asyncWriter;
-        this.objectMapper = objectMapper == null ? new ObjectMapper() : objectMapper;
+        this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
         this.local = Caffeine.newBuilder()
                 .maximumSize(maxLocalEntries)
                 .expireAfterWrite(localTtl)

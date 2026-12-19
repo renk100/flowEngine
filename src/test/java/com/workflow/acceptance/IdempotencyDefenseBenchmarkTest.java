@@ -1,7 +1,7 @@
 /** 模块说明：独立压测四道幂等防线（businessKey、2s 指纹防抖、任务状态校验）在不同 RTT 下的应用层吞吐与延迟影响。 */
 package com.workflow.acceptance;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.workflow.TestDoubles;
 import com.workflow.api.dto.ApiResponse;
 import com.workflow.api.dto.Command;
@@ -115,7 +115,7 @@ class IdempotencyDefenseBenchmarkTest {
     @Test
     /** 方法说明：对比请求指纹防抖过滤器在纯内存、拦截热键、以及 1ms/10ms Redis SET NX 下的开销。 */
     void benchmarksRequestDeduplicationFilterOverhead() throws Exception {
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         byte[] sampleBody = ("{\"processDefId\":9001,\"definitionVersion\":1,\"startedBy\":88,"
                 + "\"variables\":{\"orderId\":\"ORD-2026-0001\",\"amount\":1280.5,\"dept\":\"ops\"}}")
                 .getBytes(StandardCharsets.UTF_8);
@@ -176,7 +176,7 @@ class IdempotencyDefenseBenchmarkTest {
                               CompiledDefinition compiled,
                               InMemoryProcessDefinitionRegistry registry) throws Exception {
         Path walDir = Files.createTempDirectory("workflow-idem-bench-");
-        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper mapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong lsnGen = new AtomicLong(1L);
         FileWalRepository walRepo = new FileWalRepository(walDir, Constants.SHARD_COUNT, 4, mapper, lsnGen::incrementAndGet);
         WalGroupCommitDispatcher walDispatcher = WalGroupCommitDispatcher.inMemory(

@@ -4,7 +4,7 @@ package com.workflow.runtime.token;
 import com.workflow.persistence.entity.ExecutionTokenEntity;
 import com.workflow.persistence.mapper.ExecutionTokenMapper;
 import com.workflow.runtime.model.ExecutionToken;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.Optional;

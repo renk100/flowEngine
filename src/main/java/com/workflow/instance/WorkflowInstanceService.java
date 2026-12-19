@@ -80,8 +80,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CompletionException;
 
 import com.workflow.runtime.model.TokenState;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 
 /**
@@ -1656,7 +1656,7 @@ public class WorkflowInstanceService {
     }
 
     private static final ObjectMapper WRITEBACK_MAPPER =
-            new ObjectMapper().findAndRegisterModules();
+            tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
 
     /**
      * 方法说明：暴露仓库给测试验证边界；生产代码不应绕过 Service。

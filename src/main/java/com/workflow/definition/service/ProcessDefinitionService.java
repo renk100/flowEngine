@@ -8,8 +8,8 @@ import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessDefinitionEntity;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.slf4j.Logger;
@@ -29,7 +29,7 @@ public class ProcessDefinitionService {
     private final ProcessDefinitionRegistry registry;
     private final JsonDefinitionCompiler compiler;
     private final LongSupplier idGenerator;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
     /** 定义列表快照缓存：deploy/delete 已主动失效缓存，60 秒 TTL 避免控制台切页反复回源。 */
     private final Cache<String, List<ProcessDefinitionView>> listCache = Caffeine.newBuilder()
             .maximumSize(1)
@@ -186,7 +186,7 @@ public class ProcessDefinitionService {
                 if (entity.getStartNodeKey() == null) {
                     var startNode = root.path("startNodeKey");
                     if (!startNode.isMissingNode() && startNode.isTextual()) {
-                        startNodeKey = startNode.asText();
+                        startNodeKey = startNode.asString();
                     }
                 }
                 if (entity.getNodeCount() == null) {

@@ -23,8 +23,8 @@ import java.util.List;
 import java.util.function.LongSupplier;
 import java.util.Map;
 import java.time.LocalDateTime;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.util.HashMap;
@@ -69,7 +69,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
             PlannedActionApplier applier,
             NodeDefinitionProvider nodeDefinitionProvider,
         LongSupplier taskIdGenerator) {
-        this(planner, applier, nodeDefinitionProvider, taskIdGenerator, new ObjectMapper());
+        this(planner, applier, nodeDefinitionProvider, taskIdGenerator, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
     }
 
     /** 方法说明：注入 JSON 编码器，用于把节点级超时任务写入持久化调度载荷。 */
@@ -92,7 +92,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         this.applier = applier;
         this.nodeDefinitionProvider = nodeDefinitionProvider;
         this.taskIdGenerator = taskIdGenerator;
-        this.objectMapper = objectMapper == null ? new ObjectMapper() : objectMapper;
+        this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
     }
 
     /** 跨实例退回/跳转时待写入的实例终态（REJECTED/CANCELED）；每次执行前重置。 */
@@ -250,7 +250,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                     "notify", policy.notifyEnabled()));
             changeSet.addScheduledJobChange(new ScheduledJobChange(
                     "TIMEOUT", payload, LocalDateTime.now().plusSeconds(policy.afterSeconds()), 5));
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("failed to serialize timeout payload", error);
         }
     }

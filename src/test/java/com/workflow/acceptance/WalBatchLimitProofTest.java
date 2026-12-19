@@ -8,7 +8,7 @@ import com.workflow.changeset.ChangeSet;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import com.workflow.wal.FileWalRepository;
 import com.workflow.wal.WalGroupCommitDispatcher;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -27,7 +27,7 @@ class WalBatchLimitProofTest {
 
     @Test
     void provesBatchSizeEqualsInFlightConcurrency() throws Exception {
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         int total = 3000;
         int channels = 1;
         int maxBatch = 200;

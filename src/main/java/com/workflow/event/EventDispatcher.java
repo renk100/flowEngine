@@ -3,8 +3,8 @@ package com.workflow.event;
 
 import com.workflow.persistence.entity.EventOutboxEntity;
 import com.workflow.persistence.mapper.EventOutboxMapper;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -86,7 +86,7 @@ public class EventDispatcher implements AutoCloseable {
         }
         this.mapper = mapper;
         this.transactionTemplate = transactionTemplate;
-        this.objectMapper = objectMapper == null ? new ObjectMapper() : objectMapper;
+        this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
         this.batchLimit = batchLimit;
         this.pollIntervalMs = pollIntervalMs;
         this.claimLeaseSeconds = claimLeaseSeconds;

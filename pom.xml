@@ -7,37 +7,42 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.5.3</version>
+        <version>4.2.1</version>
         <relativePath/>
     </parent>
 
     <groupId>com.workflow</groupId>
     <artifactId>workflow-engine</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
     <name>workflow-engine</name>
     <description>High-throughput workflow engine runtime</description>
 
     <properties>
+        <!-- 目标字节码保持 LTS 21：兼容 IntelliJ IDEA 2025.1（LanguageLevel 上限为 24，识别不了 27 会回退 -source 8），同时完全支持在 JDK 27 + Boot 4.2.1 运行 -->
         <java.version>21</java.version>
-        <mybatis.spring.boot.version>3.0.4</mybatis.spring.boot.version>
-        <mysql.connector.version>9.2.0</mysql.connector.version>
+        <maven.compiler.source>${java.version}</maven.compiler.source>
+        <maven.compiler.target>${java.version}</maven.compiler.target>
+        <maven.compiler.release>${java.version}</maven.compiler.release>
+        <mybatis.spring.boot.version>4.1.0</mybatis.spring.boot.version>
+        <mysql.connector.version>9.7.0</mysql.connector.version>
+        <springdoc.version>3.3.0</springdoc.version>
     </properties>
 
     <dependencies>
-        <!-- Spring Boot Web 提供流程审批 REST API。 -->
+        <!-- Spring Boot WebMVC 提供流程审批 REST API。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
         </dependency>
         <!-- Bean Validation 用于请求 DTO 和后续流程定义校验。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-validation</artifactId>
         </dependency>
-        <!-- Spring AOP 将命令幂等边界统一织入写命令端点，避免每个 Controller 手工包裹。 -->
+        <!-- Spring AspectJ 将命令幂等边界统一织入写命令端点，避免每个 Controller 手工包裹。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-aop</artifactId>
+            <artifactId>spring-boot-starter-aspectj</artifactId>
         </dependency>
         <!-- Redis 保存幂等记录和高速路由索引。 -->
         <dependency>
@@ -48,16 +53,16 @@
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-            <version>2.8.9</version>
+            <version>${springdoc.version}</version>
         </dependency>
-        <!-- Flyway 接管数据库 schema 生命周期：新库 V1 全量建表，存量库 baseline-on-migrate 后幂等重放增量。
-             MariaDB 方言模块（生产/开发实际使用 MariaDB 10.11）。 -->
+        <!-- Flyway 接管数据库 schema 生命周期：Boot 4 模块化后需显式引入 starter 激活自动配置；
+             新库执行 V1 全量基线 + V2..Vn 增量，存量库以 baseline-version=1 纳管。 -->
         <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-core</artifactId>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
         </dependency>
         <dependency>
-            <!-- Flyway 11 的 MySQL 方言模块同时支持 MariaDB（生产/开发实际使用 MariaDB 10.11） -->
+            <!-- Flyway MySQL 方言模块同时支持 MariaDB（生产/开发实际使用 MariaDB 10.11） -->
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-mysql</artifactId>
         </dependency>
@@ -85,13 +90,42 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Spring Boot 4 拆分测试模块：提供 MockMvc / WebMVC 测试支持。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Spring Boot 4 拆分测试模块：提供 org.springframework.boot.resttestclient.TestRestTemplate。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-resttestclient</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
         <plugins>
             <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <source>${java.version}</source>
+                    <target>${java.version}</target>
+                    <release>${java.version}</release>
+                    <parameters>true</parameters>
+                </configuration>
+            </plugin>
+            <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>-javaagent:${settings.localRepository}/net/bytebuddy/byte-buddy-agent/${byte-buddy.version}/byte-buddy-agent-${byte-buddy.version}.jar</argLine>
+                </configuration>
             </plugin>
         </plugins>
     </build>

@@ -4,9 +4,9 @@ package com.workflow.persistence.entity;
 import com.workflow.runtime.model.ExecutionToken;
 import com.workflow.runtime.model.ScopeType;
 import com.workflow.runtime.model.TokenState;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -84,7 +84,7 @@ public class ExecutionTokenEntity {
     private static String writeChildIds(List<Long> childTokenIds, ObjectMapper objectMapper) {
         try {
             return objectMapper.writeValueAsString(childTokenIds == null ? List.of() : childTokenIds);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize child token ids", error);
         }
     }
@@ -94,7 +94,7 @@ public class ExecutionTokenEntity {
         try {
             return objectMapper.readValue(raw == null || raw.isBlank() ? "[]" : raw, new TypeReference<>() {
             });
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to deserialize child token ids", error);
         }
     }

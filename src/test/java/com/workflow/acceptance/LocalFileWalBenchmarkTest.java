@@ -6,7 +6,7 @@ import com.workflow.wal.FileWalRepository;
 import com.workflow.wal.WalEntry;
 import com.workflow.wal.WalGroupCommitDispatcher;
 import com.workflow.runtime.metrics.EngineMetrics;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
@@ -35,7 +35,7 @@ class LocalFileWalBenchmarkTest {
      */
     void measuresLocalFileWalDurableThroughput() throws Exception {
         Path directory = Files.createTempDirectory("workflow-local-wal-benchmark-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong lsn = new AtomicLong(1_000_000L);
         FileWalRepository repository = new FileWalRepository(
                 directory, 4096, walChannels(), objectMapper, lsn::incrementAndGet);
@@ -78,7 +78,7 @@ class LocalFileWalBenchmarkTest {
      */
     void measuresWalDispatcherPathWithoutApplicationFlow() throws Exception {
         Path directory = Files.createTempDirectory("workflow-local-wal-dispatcher-benchmark-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         FileWalRepository delegate = new FileWalRepository(
                 directory, 4096, walChannels(), objectMapper,
                 new java.util.concurrent.atomic.AtomicLong(2_000_000L)::incrementAndGet);
@@ -135,7 +135,7 @@ class LocalFileWalBenchmarkTest {
      */
     void measuresLongRunningGroupCommitStabilityAndRecovery() throws Exception {
         Path directory = Files.createTempDirectory("workflow-long-wal-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong lsn = new AtomicLong(100_000_000L);
         FileWalRepository repository = new FileWalRepository(
                 directory, 4096, walChannels(), objectMapper, lsn::incrementAndGet);
@@ -243,7 +243,7 @@ class LocalFileWalBenchmarkTest {
         List<ChangeSet> applicationChanges = ApplicationBenchmarkWorkload.create(
                 total, 30_000_000_000L, "benchmark-wal-shape-application");
         Path applicationDirectory = Files.createTempDirectory("workflow-wal-shape-application-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         RecordingWalRepository recordingRepository = new RecordingWalRepository(new FileWalRepository(
                 applicationDirectory, 4096, walChannels(), objectMapper,
                 new AtomicLong(3_000_000L)::incrementAndGet));

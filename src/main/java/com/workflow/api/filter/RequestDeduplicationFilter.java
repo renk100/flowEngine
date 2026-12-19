@@ -1,7 +1,7 @@
 /** 模块说明：接入层短时间窗口重复请求防抖过滤器，在 2 秒内拦截同一接口+参数+关键 Header 的重复提交。 */
 package com.workflow.api.filter;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.workflow.api.dto.ApiResponse;
 import com.workflow.infra.idempotent.RequestDeduplicationStore;
 import jakarta.servlet.FilterChain;

@@ -39,7 +39,7 @@ import com.workflow.persistence.mapper.ShardFlushOffsetMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.TaskInstanceMapper;
 import com.workflow.persistence.mapper.WorkflowInstanceMapper;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -143,7 +143,7 @@ class ChangeSetBatchTest {
         ShardFlushOffsetMapper offsetMapper = recordingMapper(ShardFlushOffsetMapper.class);
         MyBatisStorageSink sink = new MyBatisStorageSink(
                 transactionTemplate, null, null, null, null, pendingMapper,
-                offsetMapper, null, null, null, null, null, new ObjectMapper(), eventMapper, null);
+                offsetMapper, null, null, null, null, null, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), eventMapper, null);
 
         sink.write(0, List.of(
                 eventChangeSet(30L, 1L), eventChangeSet(31L, 2L), eventChangeSet(32L, 3L)));
@@ -195,7 +195,7 @@ class ChangeSetBatchTest {
         MyBatisStorageSink sink = new MyBatisStorageSink(
                 transactionTemplate, null, null, null, null, pendingMapper,
                 offsetMapper, null, null, null, null, workflowMapper,
-                new ObjectMapper().findAndRegisterModules(), null, null, null);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), null, null, null);
 
         sink.write(0, List.of(controlPlaneChangeSet(40L), controlPlaneChangeSet(41L)));
 
@@ -232,7 +232,7 @@ class ChangeSetBatchTest {
         MyBatisStorageSink sink = new MyBatisStorageSink(
                 transactionTemplate, null, null, null, null, recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class), null, null, null, null, mapperWithConflict,
-                new ObjectMapper().findAndRegisterModules(), null, null, null);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), null, null, null);
 
         // 1) 不同 instanceId=41L 携带已被 40L 占用的 businessKey -> 抛出 OptimisticConflictException 且子表未写入
         assertThrows(MyBatisStorageSink.OptimisticConflictException.class,
@@ -481,7 +481,7 @@ class ChangeSetBatchTest {
                 recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class),
                 null, null, null, null, workflowMapper,
-                new ObjectMapper().findAndRegisterModules(), null, null, null);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), null, null, null);
 
         ChangeSet approve = new ChangeSet();
         approve.setInstanceId(21L);
@@ -569,7 +569,7 @@ class ChangeSetBatchTest {
                 recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class),
                 null, null, null, null, null,
-                new ObjectMapper().findAndRegisterModules(), null, null, null, relationMapper);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), null, null, null, relationMapper);
 
         ChangeSet cs = new ChangeSet();
         cs.setInstanceId(100L);
@@ -762,7 +762,7 @@ class ChangeSetBatchTest {
         MyBatisStorageSink sink = new MyBatisStorageSink(
                 new ImmediateTransactionTemplate(), taskMapper, null, null, null, pendingMapper,
                 offsetMapper, null, null, null, null, instanceMapper,
-                new ObjectMapper().findAndRegisterModules(),
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(),
                 null, null,
                 recordingMapper(com.workflow.persistence.mapper.ExecutionTokenMapper.class),
                 null);
@@ -819,7 +819,7 @@ class ChangeSetBatchTest {
                 recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class),
                 null, null, joinMapper, null, null,
-                new ObjectMapper().findAndRegisterModules());
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         ChangeSet arrive = new ChangeSet();
         arrive.setInstanceId(500L);
@@ -867,7 +867,7 @@ class ChangeSetBatchTest {
                 recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class),
                 null, null, null, null, null,
-                new ObjectMapper().findAndRegisterModules());
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         ChangeSet first = new ChangeSet();
         first.setInstanceId(100L);
@@ -908,7 +908,7 @@ class ChangeSetBatchTest {
                 recordingMapper(PendingChangeMapper.class),
                 recordingMapper(ShardFlushOffsetMapper.class),
                 null, null, null, null, null,
-                new ObjectMapper().findAndRegisterModules());
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         ChangeSet first = new ChangeSet();
         first.setInstanceId(100L);

@@ -1,8 +1,8 @@
 /** 模块说明：流程变量落库编解码——统一 JSON 序列化，读侧无损还原类型。 */
 package com.workflow.common;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.JsonProcessingException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
 
 
 /**
@@ -14,7 +14,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
  * 解码对历史"纯文本"数据做兼容回退。</p>
  */
 public final class VariableCodec {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
 
     private VariableCodec() {
     }
@@ -26,7 +26,7 @@ public final class VariableCodec {
         }
         try {
             return MAPPER.writeValueAsString(value);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalArgumentException("无法编码流程变量: " + value, error);
         }
     }

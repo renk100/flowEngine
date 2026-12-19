@@ -8,8 +8,8 @@ import com.workflow.changeset.InstanceStartChange;
 import com.workflow.changeset.NewTask;
 import com.workflow.changeset.TransitionLogChange;
 import com.workflow.runtime.model.ExecutionToken;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -96,7 +96,7 @@ final class ApplicationBenchmarkWorkload {
         for (ChangeSet changeSet : changeSets) {
             try {
                 totalBytes += objectMapper.writeValueAsBytes(changeSet).length;
-            } catch (JsonProcessingException error) {
+            } catch (JacksonException error) {
                 throw new IllegalStateException("Failed to serialize benchmark ChangeSet", error);
             }
         }

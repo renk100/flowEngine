@@ -5,7 +5,7 @@ import com.workflow.persistence.entity.ExecutionTokenEntity;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.ForkGroupChange;
 import com.workflow.changeset.ForkGroupRemoval;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -17,7 +17,7 @@ class ExecutionTokenSerializationTest {
     @Test
     /** 方法说明：验证 ExecutionToken 可保留父子 Token、Scope、计数器和 LSN 信息。 */
     void mapsExecutionTokenToEntityAndBack() {
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         ExecutionToken token = new ExecutionToken(
                 9001L,
                 8001L,
@@ -46,7 +46,7 @@ class ExecutionTokenSerializationTest {
     @Test
     /** 方法说明：验证旧 WAL 中的 scope 字段仍可反序列化为 scopeType。 */
     void readsLegacyScopeFieldFromOlderWalSnapshot() throws Exception {
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         ExecutionToken token = ExecutionToken.root(9001L, "start", 200L, 3);
         String legacyJson = objectMapper.writeValueAsString(token).replace("\"scopeType\"", "\"scope\"");
 
@@ -58,7 +58,7 @@ class ExecutionTokenSerializationTest {
     @Test
     /** 方法说明：验证 Token 快照可随 ChangeSet 序列化进 WAL 并恢复。 */
     void serializesTokenSnapshotsInsideChangeSet() throws Exception {
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(1001L);
         ExecutionToken token = ExecutionToken.root(9001L, "start", 200L, 3);
@@ -72,7 +72,7 @@ class ExecutionTokenSerializationTest {
     @Test
     /** 方法说明：验证 fork 组配额变更与收敛删除可随 ChangeSet 序列化进 WAL 并恢复。 */
     void serializesForkGroupMutationsInsideChangeSet() throws Exception {
-        ObjectMapper objectMapper = new ObjectMapper();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(1001L);
         ForkGroupChange change = new ForkGroupChange(1001L, 9001L, 3, 1);

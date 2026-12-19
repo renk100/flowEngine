@@ -71,7 +71,7 @@ class JobSchedulerTest {
         foreignJob.setPayloadJson("{\"instanceId\":" + foreign + "}");
         InMemoryScheduledJobRepository repository = new InMemoryScheduledJobRepository(foreignJob);
         JobScheduler scheduler = new JobScheduler(repository, Map.of("TIMEOUT", ignored -> JobResult.success()));
-        scheduler.setOwnershipFilter(ownership, new com.fasterxml.jackson.databind.ObjectMapper());
+        scheduler.setOwnershipFilter(ownership, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         scheduler.pollOnce(10);
 

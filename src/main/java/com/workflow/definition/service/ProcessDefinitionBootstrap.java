@@ -6,8 +6,8 @@ import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessDefinitionEntity;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
@@ -32,7 +32,7 @@ public class ProcessDefinitionBootstrap implements ApplicationRunner {
     private final ProcessDefinitionRepository repository;
     private final ProcessDefinitionRegistry registry;
     private final JsonDefinitionCompiler compiler;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
 
     /** 方法说明：注入仓库、注册中心和编译器，创建启动引导器。 */
     public ProcessDefinitionBootstrap(

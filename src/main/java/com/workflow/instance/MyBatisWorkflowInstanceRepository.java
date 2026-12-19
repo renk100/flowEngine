@@ -6,9 +6,9 @@ import com.workflow.persistence.entity.NodeTransitionLogEntity;
 import com.workflow.persistence.entity.ProcessInstanceEntity;
 import com.workflow.persistence.entity.TrajectorySummaryEntity;
 import com.workflow.persistence.mapper.WorkflowInstanceMapper;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -233,7 +233,7 @@ public class MyBatisWorkflowInstanceRepository implements WorkflowInstanceReposi
     private String writeVariables(Map<String, Object> variables) {
         try {
             return objectMapper.writeValueAsString(variables == null ? Map.of() : variables);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize instance variables", error);
         }
     }
@@ -246,7 +246,7 @@ public class MyBatisWorkflowInstanceRepository implements WorkflowInstanceReposi
         try {
             return Map.copyOf(objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {
             }));
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             log.warn("流程实例变量 JSON 解析失败，按空帧处理 instanceId={}", raw, error);
             return Map.of();
         }

@@ -2,7 +2,7 @@ package com.workflow.wal;
 
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.InstanceStartChange;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -26,7 +26,7 @@ class FileWalRepositoryTest {
     @Test
     void appendsSnowflakeRecordsAndReplaysAfterReopen() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(1000L);
         FileWalRepository first = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
 
@@ -50,7 +50,7 @@ class FileWalRepositoryTest {
     @Test
     void truncatesIncompleteTailAndKeepsCompletedRecords() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-tail-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(3000L);
         FileWalRepository writer = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
         writer.appendBatch(0, List.of(changeSet(21L)));
@@ -67,7 +67,7 @@ class FileWalRepositoryTest {
     /** 方法说明：多个 WAL 段可以并行追加，重启扫描仍按实例分片完整重放。 */
     void replaysSegmentedWalFiles() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-segments-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(5000L);
         FileWalRepository writer = new FileWalRepository(directory, 4096, 2, objectMapper, ids::incrementAndGet);
         writer.appendBatch(0, List.of(changeSet(31L)));
@@ -86,7 +86,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证不同 WAL 段可并行追加且重启后全部记录可恢复，防止仓库级锁重新串行化。 */
     void appendsDifferentSegmentsConcurrently() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-concurrent-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(10_000L);
         FileWalRepository repository = new FileWalRepository(directory, 4096, 2,
                 objectMapper, ids::incrementAndGet);
@@ -112,7 +112,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证 GC 只删除同一分片中已被 checkpoint 覆盖的连续前缀。 */
     void garbageCollectsConfirmedPrefixAndRetainsUnflushedSuffix() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-gc-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(7000L);
         FileWalRepository repository = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
 
@@ -134,7 +134,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证没有对应分片 checkpoint 时 GC 不会越权删除 WAL。 */
     void garbageCollectDoesNotDeleteUnknownShardRecords() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-gc-safe-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(8000L);
         FileWalRepository repository = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
         repository.appendBatch(0, List.of(changeSet(5L)));
@@ -149,7 +149,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证整段 WAL 完成刷盘后优先清空复用，后续追加仍可正常恢复。 */
     void recyclesFullyFlushedSegmentForNextAppend() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-recycle-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(8500L);
         FileWalRepository repository = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
         List<Long> firstLsns = repository.appendBatch(0, List.of(changeSet(15L)));
@@ -169,7 +169,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证 WAL 达到硬上限时在写入前拒绝，避免先写坏文件再暴露满盘错误。 */
     void rejectsBatchBeforeWalCapacityIsExceeded() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-capacity-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         FileWalRepository repository = new FileWalRepository(directory, 4096, 1,
                 objectMapper, () -> 9000L, 1L, 0L);
 
@@ -183,7 +183,7 @@ class FileWalRepositoryTest {
     /** 方法说明：验证 WAL 中 InstanceStartChange.businessKey 经刷盘序列化与重启扫描后完整保留。 */
     void preservesInstanceStartBusinessKeyAcrossWalReopen() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-bizkey-");
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
         AtomicLong ids = new AtomicLong(8000L);
         FileWalRepository writer = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
 

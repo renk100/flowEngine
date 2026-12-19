@@ -20,7 +20,7 @@ import com.workflow.persistence.mapper.FormVariableMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.runtime.model.ExecutionToken;
 import com.workflow.runtime.model.TokenState;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -102,7 +102,7 @@ class SubProcessCoordinatorTest {
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 },
                 new InMemoryFormVariableMapper(),
-                childIds::incrementAndGet, 8, new ObjectMapper());
+                childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         parentView = new WorkflowInstanceView(
                 7001L, 100L, 1, 7002L, "RUNNING", 88L, Map.of(), LocalDateTime.now(), null);
     }
@@ -181,7 +181,7 @@ class SubProcessCoordinatorTest {
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
-                }, null, childIds::incrementAndGet, 1, new ObjectMapper());
+                }, null, childIds::incrementAndGet, 1, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         WorkflowInstanceView nested = new WorkflowInstanceView(
                 7001L, 100L, 1, 7002L, "RUNNING", 88L, Map.of(), LocalDateTime.now(), null,
                 6001L, 555L, 1);
@@ -256,7 +256,7 @@ class SubProcessCoordinatorTest {
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
-                }, null, childIds::incrementAndGet, 8, new ObjectMapper());
+                }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         registry.registerJson("""
                 {"processDefId":300,"version":1,"startNodeKey":"start",
                  "nodes":[{"key":"start","type":"START","edges":[{"target":"sub"}]},
@@ -311,7 +311,7 @@ class SubProcessCoordinatorTest {
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
-                }, null, childIds::incrementAndGet, 8, new ObjectMapper());
+                }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         var failed = waitCoordinator.prepareResume(resume(5003L, "TERMINATED"), parentView);
         assertEquals("", failed.moveTo());
         assertFalse(failed.terminateParent());
@@ -390,7 +390,7 @@ class SubProcessCoordinatorTest {
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
-                }, null, childIds::incrementAndGet, 8, new ObjectMapper());
+                }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         var decision = policyCoordinator.prepareResume(resume(5001L, "TERMINATED"), parentView);
 
@@ -412,7 +412,7 @@ class SubProcessCoordinatorTest {
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
-                }, null, childIds::incrementAndGet, 8, new ObjectMapper());
+                }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
         var decision = policyCoordinator.prepareResume(resume(5001L, "TERMINATED"), parentView);
 

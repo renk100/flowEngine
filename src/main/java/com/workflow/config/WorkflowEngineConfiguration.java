@@ -107,7 +107,7 @@ import com.workflow.event.EventDispatcher;
 import com.workflow.event.SubProcessCompletionListener;
 import com.workflow.runtime.subprocess.SubProcessCoordinator;
 import com.workflow.runtime.subprocess.SubProcessResolverRegistry;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -275,7 +275,7 @@ public class WorkflowEngineConfiguration {
             NodeDefinitionProvider nodeDefinitionProvider,
             SnowflakeGenerator snowflakeGenerator) {
         return approvalNodeExecutor(planner, applier, nodeDefinitionProvider, snowflakeGenerator,
-                new ObjectMapper(), 0);
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), 0);
     }
 
     @Bean
@@ -402,7 +402,7 @@ public class WorkflowEngineConfiguration {
     /** 方法说明：独立连接的 Redis 异步写器，供路由索引与幂等结果副本批量落 Redis
      * （fire-and-forget；共享连接在命令并发下实测被串行化，独立连接保持微秒级分发）。 */
     public RedisAsyncWriter redisAsyncWriter(
-            org.springframework.boot.autoconfigure.data.redis.RedisProperties redisProperties) {
+            org.springframework.boot.data.redis.autoconfigure.DataRedisProperties redisProperties) {
         return new RedisAsyncWriter(redisProperties);
     }
 

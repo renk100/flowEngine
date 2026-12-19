@@ -47,8 +47,8 @@ import com.workflow.persistence.entity.ScheduledJobEntity;
 import com.workflow.persistence.entity.ShardFlushOffsetEntity;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.support.TransactionTemplate;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -132,7 +132,7 @@ public class MyBatisStorageSink implements StorageSink {
             JoinArrivalMapper joinArrivalMapper) {
         this(transactionTemplate, taskMapper, nodeMapper, auditMapper, variableMapper,
                 pendingMapper, offsetMapper, deadLetterMapper, instanceFlagMapper,
-                joinArrivalMapper, null, null, new ObjectMapper().findAndRegisterModules(), null, null);
+                joinArrivalMapper, null, null, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), null, null);
     }
 
     /** 方法说明：注入完整控制面持久化依赖，支持启动 ChangeSet 和任务关系原子落库。 */
@@ -429,7 +429,7 @@ public class MyBatisStorageSink implements StorageSink {
     private String serializeChangeSet(ChangeSet changeSet) {
         try {
             return objectMapper.writeValueAsString(changeSet);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize WAL mirror", error);
         }
     }
@@ -643,7 +643,7 @@ public class MyBatisStorageSink implements StorageSink {
     private String serializeVariablesAsString(List<String> values) {
         try {
             return objectMapper.writeValueAsString(values == null ? List.of() : values);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("无法序列化子流程回写变量列表", error);
         }
     }
@@ -700,7 +700,7 @@ public class MyBatisStorageSink implements StorageSink {
     private String serializeJson(Object value) {
         try {
             return objectMapper.writeValueAsString(value);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize outbox JSON", error);
         }
     }
@@ -740,7 +740,7 @@ public class MyBatisStorageSink implements StorageSink {
         }
         try {
             return objectMapper.writeValueAsString(variables == null ? Map.of() : variables);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             throw new IllegalStateException("Failed to serialize startup variables", error);
         }
     }

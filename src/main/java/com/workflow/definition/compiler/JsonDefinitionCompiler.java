@@ -12,8 +12,8 @@ import com.workflow.definition.compiler.pipeline.CompilerPipeline;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.model.TimeoutPolicy;
 import com.workflow.definition.model.ExecutionGraph;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
@@ -46,7 +46,7 @@ public class JsonDefinitionCompiler {
 
     /** 方法说明：初始化 JSON DSL 编译器及其默认对象映射器和编译流水线。 */
     public JsonDefinitionCompiler() {
-        this(new ObjectMapper(), CompilerPipeline.defaultPipeline());
+        this(tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), CompilerPipeline.defaultPipeline());
     }
 
     /** 方法说明：初始化 JSON DSL 编译器及其自定义对象映射器。 */
@@ -78,7 +78,7 @@ public class JsonDefinitionCompiler {
     private DefinitionDocument parse(String json) {
         try {
             return objectMapper.readValue(json, DefinitionDocument.class);
-        } catch (JsonProcessingException error) {
+        } catch (JacksonException error) {
             log.warn("JSON 流程定义解析失败", error);
             throw new DefinitionCompileException("invalid definition json", error);
         }
