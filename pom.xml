@@ -24,8 +24,9 @@
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <maven.compiler.release>${java.version}</maven.compiler.release>
         <mybatis.spring.boot.version>4.1.0</mybatis.spring.boot.version>
-        <mysql.connector.version>9.7.0</mysql.connector.version>
         <springdoc.version>3.3.0</springdoc.version>
+        <!-- 安全修复：覆盖 Boot 4.2.1 默认的 jackson-bom 3.1.9，修复 jackson-core DoS 漏洞 CVE-2026-142547 -->
+        <jackson-bom.version>3.1.10</jackson-bom.version>
     </properties>
 
     <dependencies>
@@ -77,18 +78,23 @@
             <artifactId>mybatis-spring-boot-starter</artifactId>
             <version>${mybatis.spring.boot.version}</version>
         </dependency>
-        <!-- MySQL 是本项目当前唯一支持的本地开发数据库。 -->
+        <!-- MySQL 驱动版本交给 Spring Boot 4.2.1 BOM 托管（26.10.0），修复 9.7.x 的 CVE-2026-60586/60623/60624/61082 -->
         <dependency>
             <groupId>com.mysql</groupId>
             <artifactId>mysql-connector-j</artifactId>
-            <version>${mysql.connector.version}</version>
             <scope>runtime</scope>
         </dependency>
-        <!-- Spring Boot Test 提供 JUnit 5 和 AssertJ 运行时正确性测试能力。 -->
+        <!-- Spring Boot Test 提供 JUnit 5 和 AssertJ 运行时正确性测试能力；排除未使用的 jsonassert/android-json（CVE-2026-110974 无修复版）。 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.skyscreamer</groupId>
+                    <artifactId>jsonassert</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <!-- Spring Boot 4 拆分测试模块：提供 MockMvc / WebMVC 测试支持。 -->
         <dependency>
