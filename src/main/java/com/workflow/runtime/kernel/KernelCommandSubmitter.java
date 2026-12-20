@@ -28,7 +28,14 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.delegation.DelegationForbiddenException;
+import com.workflow.delegation.DelegationRequest;
+import com.workflow.delegation.DelegationResolver;
+import com.workflow.delegation.DelegationRule;
 import com.workflow.identity.PermissionPolicy;
+import com.workflow.persistence.entity.TaskInstanceEntity;
+import com.workflow.persistence.mapper.TaskInstanceMapper;
+import com.workflow.tenant.TenantContext;
 import com.workflow.instance.StartSubProcessRequest;
 import com.workflow.instance.WorkflowInstanceNotFoundException;
 import com.workflow.instance.WorkflowInstanceRepository;
@@ -137,8 +144,22 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     private InstanceFlagMapper instanceFlagMapper;
     private RecallRecordStore recallRecordStore;
     private RuntimeOverrideLoader runtimeOverrideLoader;
+    private DelegationResolver delegationResolver;
+    private TaskInstanceMapper taskInstanceMapper;
+    private boolean strictTaskOwnership = false;
     private LongSupplier recallRecordIdGenerator = new AtomicLong(1L)::incrementAndGet;
     private final AtomicLong scopeTransitionSeq = new AtomicLong();
+
+    /** 方法说明：注入单跳委托解析器与任务表 Mapper（可选；绑定后启用委托代办与独占委托拦截）。 */
+    public void setDelegationResolver(DelegationResolver delegationResolver, TaskInstanceMapper taskInstanceMapper) {
+        this.delegationResolver = delegationResolver;
+        this.taskInstanceMapper = taskInstanceMapper;
+    }
+
+    /** 方法说明：是否开启严格任务归属校验（true 时仅本人或有效单跳代理人可操作任务）。 */
+    public void setStrictTaskOwnership(boolean strictTaskOwnership) {
+        this.strictTaskOwnership = strictTaskOwnership;
+    }
 
     /** 方法说明：注入动态指派与退回路由运行时覆盖加载器。 */
     public void setRuntimeOverrideLoader(RuntimeOverrideLoader runtimeOverrideLoader) {
@@ -360,8 +381,14 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     @Override
     public boolean submit(Command command) {
         if (serialShardExecutor != null) {
+            // 跨分片线程传递租户上下文，防止 Worker 线程丢失请求头租户并误回退到 legacy
+            String callerTenant = TenantContext.currentOrLegacy();
             try {
-                return serialShardExecutor.submit(command, () -> submitDirect(command))
+                return serialShardExecutor.submit(command, () -> {
+                            try (TenantContext.Scope ignored = TenantContext.open(callerTenant)) {
+                                return submitDirect(command);
+                            }
+                        })
                         .orTimeout(Constants.COMMAND_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         .join();
             } catch (CompletionException error) {
@@ -738,10 +765,104 @@ public class KernelCommandSubmitter implements CommandSubmitter {
      * 方法说明：命令级权限与持久化背压校验——未通过直接抛错，不做任何状态变更。
      */
     private void validateCommand(Command command) {
-        boolean permissionGranted = permissionPolicy == null
-                || (command.getOperatorId() == null
-                ? permissionPolicy.canSystemExecute(command.getAction())
-                : permissionPolicy.canExecute(command.getOperatorId(), command.getAction()));
+        boolean delegatedAuthorized = false;
+        Long operatorId = command.getOperatorId();
+        ActionType action = command.getAction();
+        boolean isTaskScopedHuman = command.getTaskId() != null
+                && operatorId != null && operatorId > 0L
+                && action != null && action != ActionType.TIMEOUT_TRIGGER
+                && action != ActionType.SUB_PROCESS_RESUME;
+        boolean permissionGranted;
+        if (delegationResolver != null && isTaskScopedHuman && command.getInstanceId() != null) {
+            String tenantId = TenantContext.currentOrLegacy();
+            TaskAuthMeta meta = resolveTaskAuthorizationMeta(command.getInstanceId(), command.getTaskId());
+            if (meta.principalUserId() != null && meta.principalUserId() > 0L) {
+                long principalId = meta.principalUserId();
+                boolean autoTransfer = Boolean.TRUE.equals(command.getExtra().get("delegationAutoTransfer"));
+                if (autoTransfer && action == ActionType.TRANSFER) {
+                    // 新建独占委托规则触发的在途自动转办：内部系统动作，放行并保留委托审计字段
+                    permissionGranted = true;
+                    delegatedAuthorized = true;
+                } else if (meta.delegatorId() != null && meta.delegatorId() > 0L
+                        && operatorId == meta.delegatorId()) {
+                    // 实际派给代理人的任务也可能被原审批人通过 taskId 访问。
+                    // 独占模式必须按逻辑原审批人拦截，不能退化到通用权限策略而绕过委托约束。
+                    Optional<DelegationRule> blocking = delegationResolver.findBlockingExclusiveRule(
+                            tenantId, meta.delegatorId(), meta.processDefId(), action);
+                    if (blocking.isPresent()) {
+                        log.warn("委托授权拒绝（独占委托阻塞原审批人访问代理任务） tenantId={} actorUserId={} principalUserId={} ruleId={} action={}",
+                                tenantId, operatorId, meta.delegatorId(), blocking.get().id(), action);
+                        throw new DelegationForbiddenException(
+                                "当前任务已独占委托给用户 " + blocking.get().delegateUserId()
+                                        + "，委托生效期间原审批人不可操作");
+                    }
+                    // 双方可办模式下保留原审批人的处理权；不写代理审计身份，操作人即原审批人本身。
+                    permissionGranted = permissionPolicy == null
+                            || permissionPolicy.canExecute(operatorId, action)
+                            || delegationResolver.hasAnyActiveRuleAsPrincipal(
+                            tenantId, meta.delegatorId(), meta.processDefId(), action);
+                } else if (operatorId == principalId && meta.delegatorId() != null && meta.delegatorId() > 0L) {
+                    // Case A0：运行时已直接派发给代理人的委托任务（assignee=代理人, delegator=原审批人）
+                    permissionGranted = true;
+                    delegatedAuthorized = true;
+                    command.getExtra().put("delegationPrincipalUserId", meta.delegatorId());
+                    if (meta.delegationRuleId() != null) {
+                        command.getExtra().put("delegationRuleId", meta.delegationRuleId());
+                    }
+                } else if (meta.delegatorId() != null && meta.delegatorId() > 0L) {
+                    // 已派发的代理任务只能由原审批人或第一跳代理人处理；
+                    // 不得再把“代理人的任务”当作新的委托源，防止 A -> B -> C 链式越权。
+                    log.warn("委托授权拒绝（禁止链式代理） tenantId={} actorUserId={} principalUserId={} delegateUserId={} action={}",
+                            tenantId, operatorId, meta.delegatorId(), principalId, action);
+                    throw new DelegationForbiddenException("委托任务仅允许原审批人或第一跳代理人处理，禁止链式转委托");
+                } else if (operatorId == principalId) {
+                    // Case A：原审批人亲自处理——先检查是否存在生效中的独占委托规则
+                    Optional<DelegationRule> blocking = delegationResolver.findBlockingExclusiveRule(
+                            tenantId, principalId, meta.processDefId(), action);
+                    if (blocking.isPresent()) {
+                        log.warn("委托授权拒绝（独占委托阻塞原审批人） tenantId={} actorUserId={} principalUserId={} ruleId={} action={}",
+                                tenantId, operatorId, principalId, blocking.get().id(), action);
+                        throw new DelegationForbiddenException(
+                                "当前任务已独占委托给用户 " + blocking.get().delegateUserId()
+                                        + "，委托生效期间原审批人不可操作");
+                    }
+                    permissionGranted = permissionPolicy == null
+                            || permissionPolicy.canExecute(operatorId, action)
+                            || delegationResolver.hasAnyActiveRuleAsPrincipal(
+                            tenantId, principalId, meta.processDefId(), action);
+                } else {
+                    // Case B：非任务原审批人操作——优先判定单跳委托规则
+                    Optional<DelegationRule> matched = delegationResolver.resolveMatch(
+                            new DelegationRequest(tenantId, operatorId, principalId, meta.processDefId(), action));
+                    if (matched.isPresent()) {
+                        permissionGranted = true;
+                        delegatedAuthorized = true;
+                        command.getExtra().put("delegationPrincipalUserId", principalId);
+                        command.getExtra().put("delegationRuleId", matched.get().id());
+                    } else if (strictTaskOwnership) {
+                        log.warn("委托授权拒绝（严格归属模式下未命中有效委托规则） tenantId={} actorUserId={} principalUserId={} action={}",
+                                tenantId, operatorId, principalId, action);
+                        throw new DelegationForbiddenException(
+                                "当前操作人无权代办用户 " + principalId + " 的任务（未命中有效单跳委托规则）");
+                    } else {
+                        permissionGranted = permissionPolicy == null
+                                || permissionPolicy.canExecute(operatorId, action);
+                        if (!permissionGranted) {
+                            log.warn("委托授权拒绝（未命中委托规则且不在白名单） tenantId={} actorUserId={} principalUserId={} action={}",
+                                    tenantId, operatorId, principalId, action);
+                        }
+                    }
+                }
+            } else {
+                permissionGranted = permissionPolicy == null
+                        || permissionPolicy.canExecute(operatorId, action);
+            }
+        } else {
+            permissionGranted = permissionPolicy == null
+                    || (operatorId == null
+                    ? permissionPolicy.canSystemExecute(action)
+                    : permissionPolicy.canExecute(operatorId, action));
+        }
         if (!permissionGranted) {
             throw new SecurityException("操作人未被授权执行命令 commandId=" + command.getCommandId());
         }
@@ -768,11 +889,62 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             metrics.databasePool(pool.active(), pool.idle(), pool.total(), pool.waiting());
         }
         if (permissionPolicy != null
-                && (command.getAction() == ActionType.ADD_SIGN || command.getAction() == ActionType.TRANSFER)
-                && !permissionPolicy.canAssign(command.getOperatorId(), command.getTargetAssigneeId(), command.getAction())) {
-            throw new SecurityException("操作人未被授权将任务交给目标用户 commandId=" + command.getCommandId());
+                && (action == ActionType.ADD_SIGN || action == ActionType.TRANSFER)) {
+            if (delegatedAuthorized) {
+                if (command.getTargetAssigneeId() == null) {
+                    throw new SecurityException("操作人未被授权将任务交给目标用户 commandId=" + command.getCommandId());
+                }
+            } else if (!permissionPolicy.canAssign(operatorId, command.getTargetAssigneeId(), action)) {
+                throw new SecurityException("操作人未被授权将任务交给目标用户 commandId=" + command.getCommandId());
+            }
         }
     }
+
+    /** 方法说明：解析任务鉴权元数据（优先从 PendingChangeStore 读取未落库新任务与启动定义）。 */
+    private TaskAuthMeta resolveTaskAuthorizationMeta(Long instanceId, Long taskId) {
+        Long principalUserId = null;
+        Long processDefId = null;
+        Long delegatorId = null;
+        Long delegationRuleId = null;
+        if (pendingChangeStore != null && instanceId != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                if (processDefId == null && cs.getInstanceStartChange() != null) {
+                    processDefId = cs.getInstanceStartChange().processDefId();
+                }
+                if (principalUserId == null && taskId != null) {
+                    for (NewTask nt : cs.getNewTasks()) {
+                        if (Objects.equals(nt.id(), taskId)) {
+                            principalUserId = nt.assigneeId();
+                            delegatorId = nt.delegatorId();
+                            delegationRuleId = nt.delegationRuleId();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (principalUserId == null && taskInstanceMapper != null && taskId != null) {
+            TaskInstanceEntity taskEntity = taskInstanceMapper.selectById(taskId);
+            if (taskEntity != null) {
+                principalUserId = taskEntity.getAssigneeId();
+                delegatorId = taskEntity.getDelegatorId();
+                delegationRuleId = taskEntity.getDelegationRuleId();
+                if (processDefId == null) {
+                    processDefId = taskEntity.getProcessDefId();
+                }
+            }
+        }
+        if (processDefId == null && workflowInstanceRepository != null && instanceId != null) {
+            WorkflowInstanceView view = workflowInstanceRepository.findById(instanceId).orElse(null);
+            if (view != null) {
+                processDefId = view.processDefId();
+            }
+        }
+        return new TaskAuthMeta(principalUserId, processDefId, delegatorId, delegationRuleId);
+    }
+
+    /** 任务鉴权最小元数据（当前办理人、流程定义 ID、派发被代理人与命中的委托规则 ID）。 */
+    private record TaskAuthMeta(Long principalUserId, Long processDefId, Long delegatorId, Long delegationRuleId) { }
 
     /**
      * 方法说明：加载实例视图与目标 Token，并拒绝终态实例/过期任务命令。
@@ -1230,11 +1402,16 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             return;
         }
         if (serialShardExecutor != null) {
+            String callerTenant = TenantContext.currentOrLegacy();
             try {
                 Command internal = new Command();
                 internal.setAction(ActionType.AUTO_ACTIVATE);
                 internal.setInstanceId(instanceId);
-                serialShardExecutor.submit(internal, () -> processPendingActivations(instanceId));
+                serialShardExecutor.submit(internal, () -> {
+                    try (TenantContext.Scope ignored = TenantContext.open(callerTenant)) {
+                        return processPendingActivations(instanceId);
+                    }
+                });
             } catch (RejectedExecutionException error) {
                 log.warn("异步续跑入队失败，等待恢复扫描补投 instanceId={} message={}",
                         instanceId, error.getMessage());
@@ -1860,6 +2037,18 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 nodeState.registerTask(task.id());
             }
         }
+        for (var task : changeSet.getNewTasks()) {
+            if (Objects.equals(task.nodeId(), nodeState.getNodeId()) && task.delegationPeerTaskId() != null
+                    && nodeState.hasTask(task.id()) && nodeState.hasTask(task.delegationPeerTaskId())) {
+                nodeState.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+            }
+        }
+        for (var link : changeSet.getTaskPeerLinkChanges()) {
+            if (link.taskId() != null && link.peerTaskId() != null
+                    && nodeState.hasTask(link.taskId()) && nodeState.hasTask(link.peerTaskId())) {
+                nodeState.registerDelegationPeer(link.taskId(), link.peerTaskId());
+            }
+        }
         if (reactivated) {
             log.debug("节点重新激活，重置终止标记并注册新周期任务 instanceId={} nodeId={} newTasks={}",
                     nodeState.getInstanceId(), nodeState.getNodeId(), changeSet.getNewTasks().size());
@@ -1880,6 +2069,18 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         state.resetTasksForReactivation();
                     }
                     state.registerTask(task.id());
+                }
+            });
+            pending.getNewTasks().forEach(task -> {
+                if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
+                        && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
+                    state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                }
+            });
+            pending.getTaskPeerLinkChanges().forEach(link -> {
+                if (link.taskId() != null && link.peerTaskId() != null
+                        && state.hasTask(link.taskId()) && state.hasTask(link.peerTaskId())) {
+                    state.registerDelegationPeer(link.taskId(), link.peerTaskId());
                 }
             });
             pending.getTaskChanges().forEach(change -> {
@@ -2734,11 +2935,45 @@ public class KernelCommandSubmitter implements CommandSubmitter {
 
     /** 方法说明：校验 RECALL 命令权限与持久层背压。 */
     public void validateRecallPermission(Long operatorId) {
+        validateRecallPermission(operatorId, null, null);
+    }
+
+    /** 方法说明：校验任务级 RECALL 权限（允许原操作人、任务原审批人及有效单跳代理人通过）与持久层背压。 */
+    public void validateRecallPermission(Long operatorId, Long taskId, Long instanceId) {
         Command check = new Command();
         check.setAction(ActionType.RECALL);
         check.setOperatorId(operatorId == null ? 0L : operatorId);
+        check.setTaskId(taskId);
+        check.setInstanceId(instanceId);
         check.setCommandId("recall-perm-check");
-        validateCommand(check);
+        // 撤回时即使原审批人被独占委托阻塞了新审批，按业务约定（A2）双方均可撤回，故这里单独校验而不走独占拒绝
+        boolean granted = permissionPolicy == null
+                || (operatorId != null && permissionPolicy.canExecute(operatorId, ActionType.RECALL));
+        if (!granted && delegationResolver != null && taskId != null && instanceId != null
+                && operatorId != null && operatorId > 0L) {
+            TaskAuthMeta meta = resolveTaskAuthorizationMeta(instanceId, taskId);
+            if (meta.principalUserId() != null) {
+                if (Objects.equals(meta.principalUserId(), operatorId)
+                        || Objects.equals(meta.delegatorId(), operatorId)) {
+                    granted = true;
+                } else {
+                    granted = delegationResolver.canAct(new DelegationRequest(
+                            TenantContext.currentOrLegacy(), operatorId, meta.principalUserId(),
+                            meta.processDefId(), ActionType.RECALL));
+                }
+            }
+        }
+        if (!granted) {
+            throw new SecurityException("操作人未被授权执行撤回 commandId=" + check.getCommandId());
+        }
+        if ((durableCommitter != null && durableCommitter.isBackpressured())
+                || (walDispatcher != null && durableCommitter == null && walDispatcher.isBackpressured())
+                || (writeBuffer != null && writeBuffer.isBackpressured())
+                || (databasePoolPressure != null && databasePoolPressure.isBackpressured())) {
+            metrics.backpressureRejected();
+            throw new SystemBusyException(
+                    "workflow persistence pipeline is backpressured; retry with the same commandId");
+        }
     }
 
     /** 方法说明：读取实例当前全部 Token 快照（DB + L1 缓存 + 未刷盘 ChangeSet 合并最新值）。 */
@@ -2777,6 +3012,138 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 .orElseGet(() -> NodeState.freshInit(instanceId, nodeId, nodeDefKey, 1));
         mergePendingNodeChanges(state, instanceId, nodeId);
         return state;
+    }
+
+    /**
+     * 方法说明：在双方均可处理委托规则创建时，为已有在途待办派生一条互斥配对的委托待办（按实例分片串行执行，幂等防重）。
+     */
+    public Optional<Long> spawnDelegatedPeerTask(long instanceId, long nodeId, long sourceTaskId,
+                                                 long principalUserId, long delegateUserId, long delegationRuleId) {
+        if (serialShardExecutor != null) {
+            String callerTenant = TenantContext.currentOrLegacy();
+            Command routing = new Command();
+            routing.setInstanceId(instanceId);
+            routing.setNodeId(nodeId);
+            routing.setTaskId(sourceTaskId);
+            routing.setAction(ActionType.TRANSFER);
+            routing.setCommandId("del-peer-" + delegationRuleId + "-" + sourceTaskId);
+            java.util.concurrent.atomic.AtomicReference<Optional<Long>> ref =
+                    new java.util.concurrent.atomic.AtomicReference<>(Optional.empty());
+            try {
+                serialShardExecutor.submit(routing, () -> {
+                    try (TenantContext.Scope ignored = TenantContext.open(callerTenant)) {
+                        ref.set(spawnDelegatedPeerTaskDirect(
+                                instanceId, nodeId, sourceTaskId, principalUserId, delegateUserId, delegationRuleId));
+                        return true;
+                    }
+                }).orTimeout(Constants.COMMAND_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS).join();
+            } catch (CompletionException error) {
+                Throwable cause = error.getCause() == null ? error : error.getCause();
+                if (cause instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                throw error;
+            }
+            return ref.get();
+        }
+        return spawnDelegatedPeerTaskDirect(
+                instanceId, nodeId, sourceTaskId, principalUserId, delegateUserId, delegationRuleId);
+    }
+
+    /** 方法说明：在分片单写者内校验源任务仍待办且未配对，然后原子提交配对任务与双向互斥链接。 */
+    private Optional<Long> spawnDelegatedPeerTaskDirect(long instanceId, long nodeId, long sourceTaskId,
+                                                        long principalUserId, long delegateUserId, long delegationRuleId) {
+        // ① 终态实例直接跳过
+        if (nodeStateContainerManager != null) {
+            Optional<String> status = nodeStateContainerManager.status(instanceId);
+            if (status.isPresent() && isTerminalStatus(status.get())) {
+                return Optional.empty();
+            }
+        }
+        if (workflowInstanceRepository != null) {
+            WorkflowInstanceView view = workflowInstanceRepository.findById(instanceId).orElse(null);
+            if (view != null && isTerminalStatus(view.status())) {
+                return Optional.empty();
+            }
+        }
+        // ② 加载节点状态并检查源任务仍为 PENDING 且尚未存在配对任务
+        NodeState nodeState = loadNodeStateForRecall(instanceId, nodeId, null);
+        if (nodeState.isTerminated() || !nodeState.hasTask(sourceTaskId)
+                || nodeState.getStatus(sourceTaskId) != TaskStatus.PENDING
+                || nodeState.delegationPeerOf(sourceTaskId).isPresent()) {
+            return Optional.empty();
+        }
+        long peerTaskId = recallRecordIdGenerator.getAsLong();
+        nodeState.registerTask(peerTaskId);
+        nodeState.registerDelegationPeer(sourceTaskId, peerTaskId);
+
+        ChangeSet changeSet = new ChangeSet();
+        changeSet.setInstanceId(instanceId);
+        changeSet.setNodeId(nodeId);
+        changeSet.getNewTasks().add(new NewTask(
+                peerTaskId, nodeId, delegateUserId, principalUserId, delegationRuleId, sourceTaskId));
+        changeSet.addTaskPeerLinkChange(new com.workflow.changeset.TaskPeerLinkChange(sourceTaskId, peerTaskId));
+
+        CommandContext dummyCtx = new CommandContext(null, null);
+        Command dummyCmd = new Command();
+        dummyCmd.setInstanceId(instanceId);
+        dummyCmd.setNodeId(nodeId);
+        dummyCmd.setTaskId(sourceTaskId);
+        dummyCmd.setAction(ActionType.ADD_SIGN);
+        dummyCmd.setCommandId("del-peer-" + delegationRuleId + "-" + sourceTaskId);
+        long lsn = commitChangeSet(dummyCmd, instanceId, dummyCtx, changeSet, System.nanoTime());
+
+        if (lsn > 0) {
+            nodeState.advanceLsn(lsn);
+        }
+        if (pendingChangeStore != null) {
+            pendingChangeStore.update(instanceId, changeSet);
+        }
+        // 此路径不经过常规 persistAndPublish：WAL 确认后仍必须投递 WriteBuffer，
+        // 否则配对任务和源任务的 peer 链接只留在内存/WAL，进程重启后会丢失。
+        if (writeBuffer != null) {
+            WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);
+            if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {
+                // WAL 已持久化，恢复任务会按 LSN 重放；这里仅记录可观测告警，不能回滚已确认的配对关系。
+                log.warn("在途委托配对任务写缓冲暂满，将由 WAL 恢复落库 instanceId={} nodeId={} sourceTaskId={} peerTaskId={} lsn={}",
+                        instanceId, nodeId, sourceTaskId, peerTaskId, lsn);
+            }
+        }
+        if (nodeStateContainerManager != null) {
+            nodeStateContainerManager.publish(nodeState, lsn);
+        }
+        if (pendingTaskFeed != null) {
+            pendingTaskFeed.register(peerTaskId, instanceId, nodeId, delegateUserId);
+        }
+        if (routeIndex != null) {
+            Long ownerTokenId = loadInstanceTokens(instanceId).stream()
+                    .filter(candidate -> candidate.currentNodeKey() != null
+                            && nodeIdFor(candidate.tokenId(), candidate.currentNodeKey()) == nodeId)
+                    .map(ExecutionToken::tokenId)
+                    .findFirst()
+                    .orElseGet(() -> executionTokenCache != null
+                            ? executionTokenCache.get(instanceId).map(ExecutionToken::tokenId).orElse(instanceId)
+                            : instanceId);
+            routeIndex.putTaskRoute(peerTaskId, new RouteInfo(instanceId, nodeId, ownerTokenId));
+        }
+        log.info("在途任务派生双发委托配对待办 instanceId={} nodeId={} sourceTaskId={} peerTaskId={} delegate={} ruleId={}",
+                instanceId, nodeId, sourceTaskId, peerTaskId, delegateUserId, delegationRuleId);
+        return Optional.of(peerTaskId);
+    }
+
+    /** 方法说明：从 PendingChangeStore 或实例仓库解析流程定义 ID，供待办 Feed 索引使用。 */
+    private Long resolveProcessDefIdForTask(long instanceId) {
+        if (pendingChangeStore != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                if (cs.getInstanceStartChange() != null) {
+                    return cs.getInstanceStartChange().processDefId();
+                }
+            }
+        }
+        if (workflowInstanceRepository != null) {
+            return workflowInstanceRepository.findById(instanceId).map(WorkflowInstanceView::processDefId).orElse(null);
+        }
+        return null;
     }
 
     /** 方法说明：强一致读取实例当前运行状态（Holder -> PendingChangeStore -> DB）。 */

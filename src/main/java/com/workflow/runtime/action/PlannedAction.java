@@ -47,6 +47,13 @@ public record PlannedAction(
         return new PlannedAction(PlannedActionType.ADD_TASK, null, null, newTaskId, assigneeId, null, null, 0, null);
     }
 
+    /** 方法说明：创建携带委托代办与互斥配对元数据的任务创建计划动作。 */
+    public static PlannedAction addTask(Long newTaskId, Long assigneeId,
+                                        Long delegatorId, Long delegationRuleId, Long peerTaskId) {
+        return new PlannedAction(PlannedActionType.ADD_TASK, null, null, newTaskId, assigneeId, null, null, 0,
+                new DelegatedTaskMeta(delegatorId, delegationRuleId, peerTaskId));
+    }
+
     /** 方法说明：创建带原任务关系与明确顺序策略的加签计划动作。 */
     public static PlannedAction addSignTask(Long parentTaskId, Long newTaskId, Long assigneeId,
                                             String position, String strategy, String rejectPolicy) {
@@ -81,12 +88,31 @@ public record PlannedAction(
                 "TERMINATE", null));
     }
 
+    /** 方法说明：创建由委托规则触发的转办计划动作，在新任务上保留被代理人与规则 ID。 */
+    public static PlannedAction transferTask(Long taskId, Long newTaskId, Long assigneeId,
+                                             Long delegatorId, Long delegationRuleId) {
+        return new PlannedAction(PlannedActionType.TRANSFER_TASK, taskId, null, newTaskId, assigneeId,
+                null, "AFTER", 0, new TaskRelationSpec("TRANSFER", "AFTER", "PARALLEL",
+                "TERMINATE", null, delegatorId, delegationRuleId));
+    }
+
+    /** 委托派发任务元数据（用于 ADD_TASK 携带被代理人、规则 ID 与互斥对端任务 ID）。 */
+    public record DelegatedTaskMeta(Long delegatorId, Long delegationRuleId, Long peerTaskId) {
+    }
+
     /** 任务关系计划动作附带的持久化关系类型和插入位置。 */
     public record TaskRelationSpec(String relationType, String position, String strategy,
-                                   String rejectPolicy, Long decisionAssigneeId) {
+                                   String rejectPolicy, Long decisionAssigneeId,
+                                   Long delegatorId, Long delegationRuleId) {
+        /** 兼容旧 5 参构造（无委托元数据）。 */
+        public TaskRelationSpec(String relationType, String position, String strategy,
+                                String rejectPolicy, Long decisionAssigneeId) {
+            this(relationType, position, strategy, rejectPolicy, decisionAssigneeId, null, null);
+        }
+
         /** 兼容旧调用，转办及旧关系均采用并行策略。 */
         public TaskRelationSpec(String relationType, String position) {
-            this(relationType, position, "PARALLEL", "TERMINATE", null);
+            this(relationType, position, "PARALLEL", "TERMINATE", null, null, null);
         }
     }
 }

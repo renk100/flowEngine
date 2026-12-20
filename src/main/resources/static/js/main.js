@@ -8,6 +8,7 @@ import * as Definitions from './definitions.js';
 import * as Designer from './designer.js';
 import * as Instances from './instances.js';
 import * as Tasks from './tasks.js';
+import * as Delegations from './delegations.js';
 import * as Records from './records.js';
 import * as Admin from './admin.js';
 
@@ -16,6 +17,7 @@ register('definitions', Definitions.render);
 register('designer', Designer.render);
 register('instances', Instances.render);
 register('tasks', Tasks.render);
+register('delegations', Delegations.render);
 register('records', Records.render);
 register('admin', Admin.render);
 

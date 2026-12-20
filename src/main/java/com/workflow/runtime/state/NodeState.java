@@ -51,8 +51,39 @@ public class NodeState {
     private int pendingBlockingAddSignCount;
     /** 当前待处理的最终决定任务数，通常最多一条。 */
     private int pendingAddSignDecisionCount;
+    /** 双方均可处理模式下互斥配对任务（双向映射 taskA <-> taskB）：每对只计 1 个签核槽位。 */
+    private final Map<Long, Long> delegationPeers = new HashMap<>();
     private int taskCount;
     private boolean terminated;
+
+    /** 方法说明：登记一对互斥委托任务（双方均可处理模式）；两任务均已存在时建立双向映射。 */
+    public void registerDelegationPeer(long taskA, long taskB) {
+        if (taskA == taskB || !taskIdToOrdinal.containsKey(taskA) || !taskIdToOrdinal.containsKey(taskB)) {
+            return;
+        }
+        delegationPeers.put(taskA, taskB);
+        delegationPeers.put(taskB, taskA);
+    }
+
+    /** 方法说明：查询任务的互斥委托配对任务 ID（无配对返回 empty）。 */
+    public java.util.Optional<Long> delegationPeerOf(long taskId) {
+        return java.util.Optional.ofNullable(delegationPeers.get(taskId));
+    }
+
+    /** 方法说明：返回逻辑签核槽位数（扣除互斥委托配对的冗余任务，避免比例签分母膨胀）。 */
+    public int effectiveTaskCount() {
+        return Math.max(0, taskCount - (delegationPeers.size() / 2));
+    }
+
+    /** 方法说明：若指定任务存在仍待办的互斥委托配对任务，将其标记 VOIDED 并返回该对端任务 ID。 */
+    public java.util.Optional<Long> voidPendingDelegationPeer(long taskId) {
+        Long peerId = delegationPeers.get(taskId);
+        if (peerId != null && taskIdToOrdinal.containsKey(peerId) && getStatus(peerId) == TaskStatus.PENDING) {
+            setStatus(peerId, TaskStatus.VOIDED);
+            return java.util.Optional.of(peerId);
+        }
+        return java.util.Optional.empty();
+    }
 
     /** 加签关系值对象：记录原任务和三种可执行顺序策略。 */
     public record TaskRelation(long parentTaskId, AddSignStrategy strategy,
@@ -414,6 +445,7 @@ public void advanceLsn(long lsn) {
         afterAddSignChildren.clear();
         pendingBlockingAddSignCount = 0;
         pendingAddSignDecisionCount = 0;
+        delegationPeers.clear();
         Arrays.fill(statusBitmap, 0L);
         taskCount = 0;
         terminated = false;
@@ -437,6 +469,7 @@ public void advanceLsn(long lsn) {
         afterAddSignChildren.forEach((parent, children) -> copy.afterAddSignChildren.put(parent, new HashSet<>(children)));
         copy.pendingBlockingAddSignCount = pendingBlockingAddSignCount;
         copy.pendingAddSignDecisionCount = pendingAddSignDecisionCount;
+        copy.delegationPeers.putAll(delegationPeers);
         copy.taskCount = taskCount;
         copy.terminated = terminated;
         return copy;

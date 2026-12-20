@@ -18,16 +18,21 @@ import java.util.List;
 public interface TaskInstanceMapper {
 
     /** 方法说明：单条插入任务实例。 */
-    @Insert("INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) "
-            + "VALUES(#{id}, (SELECT tenant_id FROM process_instance WHERE id=#{instanceId}), #{instanceId}, #{processDefId}, #{nodeId}, #{assigneeId}, #{status}, #{version}, NOW())")
+    @Insert("INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, "
+            + "delegator_id, delegation_rule_id, delegation_peer_task_id, created_at) "
+            + "VALUES(#{id}, (SELECT tenant_id FROM process_instance WHERE id=#{instanceId}), #{instanceId}, #{processDefId}, "
+            + "#{nodeId}, #{assigneeId}, #{status}, #{version}, #{delegatorId}, #{delegationRuleId}, #{delegationPeerTaskId}, NOW())")
     /** 方法说明：插入单个审批任务实例。 */
     int insert(TaskInstanceEntity entity);
 
     /** 方法说明：批量插入任务实例，一条 SQL 写入多条记录。 */
     @Insert("<script>"
-            + "INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) VALUES "
+            + "INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, "
+            + "delegator_id, delegation_rule_id, delegation_peer_task_id, created_at) VALUES "
             + "<foreach collection='list' item='item' separator=','>"
-            + "(#{item.id}, (SELECT tenant_id FROM process_instance WHERE id=#{item.instanceId}), #{item.instanceId}, #{item.processDefId}, #{item.nodeId}, #{item.assigneeId}, #{item.status}, #{item.version}, NOW())"
+            + "(#{item.id}, (SELECT tenant_id FROM process_instance WHERE id=#{item.instanceId}), #{item.instanceId}, #{item.processDefId}, "
+            + "#{item.nodeId}, #{item.assigneeId}, #{item.status}, #{item.version}, "
+            + "#{item.delegatorId}, #{item.delegationRuleId}, #{item.delegationPeerTaskId}, NOW())"
             + "</foreach> ON DUPLICATE KEY UPDATE id=id"
             + "</script>")
     /** 方法说明：批量插入审批任务，供 WriteBuffer 高吞吐落库。 */
@@ -59,7 +64,7 @@ public interface TaskInstanceMapper {
     /** 方法说明：按流程定义查询任务（主键 UNION ALL：常规分支直命中 idx_task_def_id/status_id；rolling 兼容分支扫描 process_def_id IS NULL 旧版本写入行）。 */
     @Select("<script>"
             + "SELECT * FROM ("
-            + "(SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
+            + "(SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance "
             + "WHERE process_def_id = #{processDefId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "<if test='assigneeId != null'>AND assignee_id = #{assigneeId} </if>"
@@ -67,7 +72,7 @@ public interface TaskInstanceMapper {
             + "<if test='beforeId != null'>AND id &lt; #{beforeId} </if>"
             + "ORDER BY id DESC LIMIT #{limit}) "
             + "UNION ALL "
-            + "(SELECT t.id, t.instance_id, p.process_def_id, t.node_id, t.assignee_id, t.status, t.version, t.created_at, t.finished_at "
+            + "(SELECT t.id, t.instance_id, p.process_def_id, t.node_id, t.assignee_id, t.status, t.version, t.delegator_id, t.delegation_rule_id, t.delegation_peer_task_id, t.created_at, t.finished_at "
             + "FROM task_instance t "
             + "INNER JOIN process_instance p ON p.id = t.instance_id "
             + "WHERE t.process_def_id IS NULL AND p.process_def_id = #{processDefId} AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
@@ -85,14 +90,14 @@ public interface TaskInstanceMapper {
 
     /** 方法说明：按任务 ID 列表批量查询任务，供审计日志等视图批量反解处理人。 */
     @Select("<script>"
-            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
+            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND id IN "
             + "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
             + "</script>")
     List<TaskInstanceEntity> selectByIds(@Param("ids") List<Long> ids);
 
     /** 方法说明：按流程实例查询任务，供运行控台展示待办和历史任务。 */
-    @Select("SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
+    @Select("SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance WHERE instance_id=#{instanceId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' ORDER BY created_at, id")
     List<TaskInstanceEntity> selectByInstanceId(@Param("instanceId") Long instanceId);
 
@@ -102,7 +107,7 @@ public interface TaskInstanceMapper {
      * 强制走有序索引后为毫秒级；status 可选时用 (assignee_id, id) 保证 id 有序，status 指定时用 (assignee_id, status, id)。
      * beforeId 为键集游标（翻页）：id &lt; beforeId 稳定翻页，避免 OFFSET 深翻扫描。 */
     @Select("<script>"
-            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
+            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance "
             + "<choose>"
             + "<when test='status != null'>FORCE INDEX (idx_task_assignee_status_id)</when>"
@@ -118,7 +123,7 @@ public interface TaskInstanceMapper {
 
     /** 方法说明：查询全量任务，可按状态过滤（0 待办 / 非 0 已完成）；语义同 selectByAssignee（id 序 + 键集游标）。 */
     @Select("<script>"
-            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
+            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance "
             + "<where>"
             + "<if test='status != null'> AND status=#{status} </if> AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
@@ -182,6 +187,29 @@ public interface TaskInstanceMapper {
             + "<foreach collection='it.excludeIds' item='eid' open='(' separator=',' close=')'>#{eid}</foreach></if>)"
             + "</foreach>)</script>")
     int batchVoidPendingByNodesExcluding(@Param("items") List<?> items);
+
+    /** 批量更新在途任务互斥配对委托任务 ID 的值对象。 */
+    record PeerLinkUpdate(Long instanceId, Long taskId, Long peerTaskId) { }
+
+    /** 方法说明：更新已有在途任务的互斥配对委托任务 ID（基于实例表租户子查询，兼容后台无 ThreadLocal 刷盘线程）。 */
+    @Update("UPDATE task_instance SET delegation_peer_task_id=#{peerTaskId} "
+            + "WHERE id=#{taskId} AND tenant_id=(SELECT p.tenant_id FROM process_instance p WHERE p.id=task_instance.instance_id)")
+    int updateDelegationPeerTaskId(@Param("taskId") Long taskId, @Param("peerTaskId") Long peerTaskId);
+
+    /** 方法说明：批量更新在途任务的互斥配对委托任务 ID，消除异步刷盘逐条 IO 并保持实例租户一致性。 */
+    @Update("<script>UPDATE task_instance SET delegation_peer_task_id = CASE id "
+            + "<foreach collection='items' item='item'>WHEN #{item.taskId} THEN #{item.peerTaskId}</foreach>"
+            + " ELSE delegation_peer_task_id END "
+            + "WHERE id IN "
+            + "<foreach collection='items' item='item' open='(' separator=',' close=')'>#{item.taskId}</foreach>"
+            + " AND tenant_id=(SELECT p.tenant_id FROM process_instance p WHERE p.id=task_instance.instance_id)"
+            + " AND ("
+            + "<foreach collection='items' item='item' separator=' OR '>"
+            + "(id=#{item.taskId}"
+            + "<if test='item.instanceId != null'> AND instance_id=#{item.instanceId}</if>)"
+            + "</foreach>"
+            + ")</script>")
+    int batchUpdateDelegationPeerTaskIds(@Param("items") List<PeerLinkUpdate> items);
 
     /** 方法说明：批量作废多个终态实例的剩余待办任务，一条 SQL 更新全部实例。 */
     @Update("<script>UPDATE task_instance SET status=4, version=version+1, finished_at=NOW() "

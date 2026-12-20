@@ -120,6 +120,26 @@ class DelegationResolverTest {
         assertTrue(resolver.canAct(new DelegationRequest("tenant-a", 20L, 10L, null, ActionType.ADD_SIGN)));
     }
 
+    @Test
+    /** 方法说明：独占委托（principalCanAct=false）在生效范围内阻塞原审批人；双方均可模式不阻塞。 */
+    void enforcesExclusiveDelegationAndResolvesMatchedRule() {
+        LocalDateTime from = LocalDateTime.of(2026, 12, 20, 9, 0);
+        LocalDateTime to = LocalDateTime.of(2026, 12, 20, 11, 0);
+        DelegationRule exclusive = new DelegationRule(7L, "tenant-a", 10L, 20L, 99L,
+                List.of(ActionType.APPROVE), true, from, to, false);
+        DelegationRule both = new DelegationRule(8L, "tenant-a", 11L, 21L, null,
+                List.of(), true, from, to, true);
+        DelegationResolver resolver = new DelegationResolver(new FixedRepository(exclusive, both), CLOCK);
+
+        assertTrue(resolver.findBlockingExclusiveRule("tenant-a", 10L, 99L, ActionType.APPROVE).isPresent());
+        assertTrue(resolver.findBlockingExclusiveRule("tenant-a", 10L, 99L, ActionType.REJECT).isEmpty());
+        assertTrue(resolver.findBlockingExclusiveRule("tenant-a", 10L, 100L, ActionType.APPROVE).isEmpty());
+        assertTrue(resolver.findBlockingExclusiveRule("tenant-a", 11L, 99L, ActionType.APPROVE).isEmpty());
+        assertTrue(resolver.hasAnyActiveRuleAsPrincipal("tenant-a", 11L, 99L, ActionType.APPROVE));
+        assertTrue(resolver.resolveMatch(new DelegationRequest("tenant-a", 20L, 10L, 99L, ActionType.APPROVE))
+                .map(r -> r.id() == 7L).orElse(false));
+    }
+
     private static DelegationRule rule(long id, String tenantId, long principal, long delegate, Long definitionId,
                                        List<ActionType> actions, boolean enabled, LocalDateTime from, LocalDateTime to) {
         return new DelegationRule(id, tenantId, principal, delegate, definitionId, actions, enabled, from, to);
@@ -129,6 +149,9 @@ class DelegationResolverTest {
         private FixedRepository(DelegationRule... rules) { this(List.of(rules)); }
         @Override public List<DelegationRule> findActiveByDelegate(String tenantId, long delegateUserId, LocalDateTime now) {
             return rules.stream().filter(rule -> rule.tenantId().equals(tenantId) && rule.delegateUserId() == delegateUserId).toList();
+        }
+        @Override public List<DelegationRule> findActiveByPrincipal(String tenantId, long principalUserId, LocalDateTime now) {
+            return rules.stream().filter(rule -> rule.tenantId().equals(tenantId) && rule.principalUserId() == principalUserId).toList();
         }
         @Override public Optional<DelegationRule> findById(String tenantId, long ruleId) { return Optional.empty(); }
         @Override public void save(DelegationRule rule) { throw new UnsupportedOperationException(); }

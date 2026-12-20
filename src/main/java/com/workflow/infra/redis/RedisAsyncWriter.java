@@ -36,6 +36,8 @@ public final class RedisAsyncWriter implements AutoCloseable {
     private volatile Commands commands;
     /** 下次允许尝试连接的时间（毫秒），退避窗口内直接丢弃写入。 */
     private volatile long nextAttemptAtMs = 0L;
+    /** 是否曾发生过连接失败或降级：区分“启动后首次懒连接”与“故障后重连恢复”。 */
+    private volatile boolean degraded = false;
 
     /** 命令通道快照：单通道覆盖 string/set/key 全部命令（standalone 与 cluster 实现同一接口）。 */
     private record Commands(io.lettuce.core.cluster.api.async.RedisClusterAsyncCommands<byte[], byte[]> channel) {
@@ -75,10 +77,16 @@ public final class RedisAsyncWriter implements AutoCloseable {
                 Connection connection = connect();
                 this.client = connection.client();
                 this.commands = connection.commands();
-                log.info("Redis 异步写客户端已连接（派生缓存写入恢复）");
+                if (degraded) {
+                    degraded = false;
+                    log.info("Redis 异步写客户端已重连（派生缓存写入恢复）");
+                } else {
+                    log.info("Redis 异步写客户端已连接");
+                }
                 return connection.commands();
             } catch (RuntimeException error) {
                 // 连接失败进入退避窗口并返回 null，由调用方丢弃本次派生数据写入
+                degraded = true;
                 nextAttemptAtMs = System.currentTimeMillis() + RECONNECT_BACKOFF_MS;
                 log.warn("Redis 异步写客户端连接失败，派生缓存写入暂不可用（{}ms 后重试）: {}",
                         RECONNECT_BACKOFF_MS, error.getMessage());
@@ -184,6 +192,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
                 commands = null;
                 closeQuietly(client);
                 client = null;
+                degraded = true;
                 nextAttemptAtMs = System.currentTimeMillis() + RECONNECT_BACKOFF_MS;
             }
         }

@@ -2,9 +2,18 @@
 package com.workflow.acceptance;
 
 import com.workflow.api.controller.ApprovalController;
+import com.workflow.api.controller.AuditLogController;
+import com.workflow.api.controller.DelegationController;
 import com.workflow.api.controller.TaskQueryController;
 import com.workflow.api.controller.WorkflowExceptionHandler;
 import com.workflow.api.controller.WorkflowInstanceController;
+import com.workflow.changeset.AuditEntry;
+import com.workflow.common.AuditIdCodec;
+import com.workflow.delegation.DelegationResolver;
+import com.workflow.delegation.DelegationRule;
+import com.workflow.delegation.DelegationRuleRepository;
+import com.workflow.persistence.entity.AuditLogEntity;
+import com.workflow.persistence.mapper.AuditLogMapper;
 import com.workflow.api.security.OperatorId;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.EventChange;
@@ -204,6 +213,12 @@ class ComprehensiveApiEndToEndTest {
                     ns.setStatus(t.getId(), st);
                 }
             }
+            // 模拟生产恢复：双发委托任务重建后仍必须恢复互斥配对索引。
+            for (TaskInstanceEntity t : tasks) {
+                if (t.getDelegationPeerTaskId() != null && ns.hasTask(t.getDelegationPeerTaskId())) {
+                    ns.registerDelegationPeer(t.getId(), t.getDelegationPeerTaskId());
+                }
+            }
             return Optional.of(ns);
         };
         containerManager = new NodeStateContainerManager(10_000, nodeStateRepo, pendingChangeStore);
@@ -253,8 +268,49 @@ class ComprehensiveApiEndToEndTest {
         submitter.setRouteIndex(routeIndex);
         submitter.setFormVariableMapper(varMapper);
         submitter.setSubProcessCoordinator(coordinator);
+        InMemoryDelegationRepo delegationRepo = new InMemoryDelegationRepo();
+        DelegationResolver delegationResolver = new DelegationResolver(delegationRepo);
+        // 与生产装配保持一致：节点首次激活时按当前生效委托规则生成待办。
+        approvalExecutor.setDelegationResolver(delegationResolver);
+        AtomicLong delegationSeq = new AtomicLong(700_000L);
+        List<AuditLogEntity> auditRows = java.util.Collections.synchronizedList(new ArrayList<>());
+        sink.auditRows = auditRows;
+        AuditLogMapper auditLogMapper = (AuditLogMapper) java.lang.reflect.Proxy.newProxyInstance(
+                AuditLogMapper.class.getClassLoader(),
+                new Class<?>[]{AuditLogMapper.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ("findByInstanceId".equals(name) && args != null && args[0] instanceof Long iid) {
+                        synchronized (auditRows) {
+                            return auditRows.stream().filter(a -> Objects.equals(a.getInstanceId(), iid)).toList();
+                        }
+                    }
+                    if ("findByInstanceIds".equals(name) && args != null && args[0] instanceof List<?> iids) {
+                        synchronized (auditRows) {
+                            return auditRows.stream().filter(a -> iids.contains(a.getInstanceId())).toList();
+                        }
+                    }
+                    if ("findDelegatedRecords".equals(name) && args != null && args.length == 5) {
+                        Long delegatorId = (Long) args[1];
+                        Long operatorId = (Long) args[2];
+                        Long ruleId = (Long) args[3];
+                        int limit = (int) args[4];
+                        synchronized (auditRows) {
+                            return auditRows.stream()
+                                    .filter(a -> a.getDelegatorId() != null)
+                                    .filter(a -> delegatorId == null || delegatorId.equals(a.getDelegatorId()))
+                                    .filter(a -> operatorId == null || operatorId.equals(a.getOperatorId()))
+                                    .filter(a -> ruleId == null || ruleId.equals(a.getDelegationRuleId()))
+                                    .limit(limit)
+                                    .toList();
+                        }
+                    }
+                    return method.getReturnType().equals(int.class) ? 0 : List.of();
+                });
+
         submitter.setRecallRecordStore(recallRecordStore);
         submitter.setPendingTaskFeed(pendingTaskFeed);
+        submitter.setDelegationResolver(delegationResolver, taskMapper);
 
         instanceService = new WorkflowInstanceService(
                 instanceRepo, instanceSeq::incrementAndGet, tokenSeq::incrementAndGet,
@@ -326,8 +382,30 @@ class ComprehensiveApiEndToEndTest {
         taskQueryController.setSubProcessRelationMapper(relationMapper);
         taskQueryController.setDefinitionNameDependencies(defRepo, mapper);
         taskQueryController.setActionContextDependencies(overrideLoader, containerManager, planner);
+        taskQueryController.setDelegationResolver(delegationResolver);
 
-        mvc = MockMvcBuilders.standaloneSetup(instanceController, approvalController, taskQueryController)
+        DelegationController delegationController = new DelegationController(
+                delegationRepo, delegationResolver, delegationSeq::incrementAndGet);
+        delegationController.setAuditLogMapper(auditLogMapper);
+        delegationController.setPendingChangeStore(pendingChangeStore);
+        delegationController.setDefinitionRepository(defRepo);
+        delegationController.setWorkflowInstanceMapper(instanceMapper);
+        delegationController.setTaskInstanceMapper(taskMapper);
+        delegationController.setObjectMapper(mapper);
+        // 新建规则需要通过同一个 Kernel 分片串行地同步已有在途待办，不能绕过命令通道直接改库。
+        delegationController.setInFlightSyncDependencies(commandResolver, submitter, pendingTaskFeed);
+
+        AuditLogController auditLogController = new AuditLogController(auditLogMapper);
+        auditLogController.setPendingChangeStore(pendingChangeStore);
+        auditLogController.setTaskInstanceMapper(taskMapper);
+        auditLogController.setWorkflowInstanceMapper(instanceMapper);
+        auditLogController.setExecutionTokenRepository(tokenRepo);
+        auditLogController.setProcessDefinitionRegistry(registry);
+        auditLogController.setDefinitionRepository(defRepo);
+        auditLogController.setObjectMapper(mapper);
+
+        mvc = MockMvcBuilders.standaloneSetup(instanceController, approvalController, taskQueryController,
+                        delegationController, auditLogController)
                 .setControllerAdvice(new WorkflowExceptionHandler())
                 .setCustomArgumentResolvers(new TestOperatorIdResolver())
                 .setMessageConverters(new JacksonJsonHttpMessageConverter(mapper))
@@ -948,6 +1026,310 @@ class ComprehensiveApiEndToEndTest {
         assertTrue(pendingTasksOf(id).isEmpty(), "终态实例不得残留待办任务");
     }
 
+    // ==================== 场景 Z-02 / M-06：单跳委托（双方均可 & 独占模式）+ 代理待办 + 审计 + 双方可撤回 ====================
+
+    /** 方法说明：验证委托双方均可模式、独占模式阻塞原审批人、代理待办合并、审计记录与原审批人/代理人双撤回。 */
+    @Test
+    void delegationBothAndExclusiveModesWithAuditAndRecall() throws Exception {
+        String json = """
+                {
+                  "processDefId": 2800, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "ap1" }] },
+                    { "key": "ap1", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "ap2" }] },
+                    { "key": "ap2", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [101], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2800L, "delegation-e2e", 1, json);
+
+        // 1. 创建“双方均可处理”委托规则（100 -> 200，注意 200 不在白名单中）
+        Map<String, Object> bothRuleResp = postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L,
+                "delegateUserId", 200L,
+                "processDefId", 2800L,
+                "principalCanAct", true), 100L);
+        assertEquals(Boolean.TRUE, bothRuleResp.get("success"), bothRuleResp.toString());
+        long bothRuleId = num(map(bothRuleResp.get("data")).get("id"));
+
+        long id1 = startViaHttp(2800L, 1, Map.of());
+        long t1 = pendingTasksOfNode(id1, "ap1").getFirst().id();
+
+        // 2. 代理人查询待办（含代理）应能看到用户 100 的任务并带 delegated=true 标记
+        mvc.perform(get("/api/v1/tasks")
+                        .param("assigneeId", "200")
+                        .param("status", "0")
+                        .param("includeDelegated", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].id").value(t1))
+                .andExpect(jsonPath("$.data[0].delegated").value(true))
+                .andExpect(jsonPath("$.data[0].delegatedFromUserId").value(100))
+                .andExpect(jsonPath("$.data[0].delegationRuleId").value(bothRuleId));
+
+        // 3. 代理人 200 代办通过；检查委托审计记录包含 operatorId=200, delegatorId=100, delegationRuleId
+        approveTask(t1, 200L, "del-both-approve", "代审批通过");
+        flushAndWait();
+        assertEquals(1, pendingTasksOfNode(id1, "ap2").size());
+
+        mvc.perform(get("/api/v1/delegations/records").param("delegationRuleId", String.valueOf(bothRuleId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].operatorId").value(200))
+                .andExpect(jsonPath("$.data[0].delegatorId").value(100))
+                .andExpect(jsonPath("$.data[0].delegationRuleId").value(bothRuleId));
+
+        // 4. 原审批人 100 可以撤回代理人 200 的代办操作（满足 A2）
+        postJson("/api/v1/tasks/" + t1 + "/recall", Map.of(
+                "commandId", "del-principal-recall",
+                "reason", "原审批人撤回"), 100L);
+        flushAndWait();
+        assertEquals(1, pendingTasksOfNode(id1, "ap1").size(), "原审批人撤回后应恢复 ap1 待办");
+
+        // 5. 停用双方均可规则，创建独占委托规则（100 -> 200, principalCanAct=false）
+        postJson("/api/v1/delegations/" + bothRuleId + "/disable", Map.of(), 100L);
+        Map<String, Object> exclRuleResp = postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L,
+                "delegateUserId", 200L,
+                "processDefId", 2800L,
+                "principalCanAct", false), 100L);
+        assertEquals(Boolean.TRUE, exclRuleResp.get("success"), exclRuleResp.toString());
+
+        // 原审批人 100 亲自审批必须被 403 / WF-3403 拒绝
+        mvc.perform(post("/api/v1/tasks/" + t1 + "/approve")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Operator-Id", "100")
+                        .content(mapper.writeValueAsString(Map.of("commandId", "del-blocked", "opinion", "尝试自办"))))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.errorCode").value("WF-3403"));
+
+        // 代理人 200 仍可审批通过，并可由代理人自己撤回
+        approveTask(t1, 200L, "del-excl-approve", "独占代办");
+        flushAndWait();
+        assertEquals(1, pendingTasksOfNode(id1, "ap2").size());
+        postJson("/api/v1/tasks/" + t1 + "/recall", Map.of(
+                "commandId", "del-delegate-recall",
+                "reason", "代理人撤回"), 200L);
+        flushAndWait();
+        assertEquals(1, pendingTasksOfNode(id1, "ap1").size(), "代理人撤回后应恢复 ap1 待办");
+    }
+
+    /**
+     * 方法说明：规则在任务已到达审批节点后创建时，双方可办模式必须补发互斥代理待办；
+     * 任一方完成后对端任务须在同一变更集内作废，重复创建规则也不得把已配对任务二次派发。
+     */
+    @Test
+    void createsPeerTaskForInFlightDelegationAndPreventsDuplicateDispatch() throws Exception {
+        String json = """
+                {
+                  "processDefId": 2802, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "ap1" }] },
+                    { "key": "ap1", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2802L, "delegation-inflight", 1, json);
+        long instanceId = startViaHttp(2802L, 1, Map.of());
+        flushAndWait();
+        long principalTaskId = pendingTasksOfNode(instanceId, "ap1").getFirst().id();
+
+        Map<String, Object> created = postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L,
+                "delegateUserId", 200L,
+                "principalCanAct", true,
+                "includeInFlightTasks", true), 100L);
+        assertEquals(1L, num(map(created.get("data")).get("inFlightSyncedCount")), created.toString());
+        flushAndWait();
+
+        List<TaskInstanceEntity> pending = taskMapper.selectByInstanceId(instanceId).stream()
+                .filter(t -> Objects.equals(t.getStatus(), TaskStatus.PENDING.code))
+                .toList();
+        assertEquals(2, pending.size(), "规则创建后应有原审批人和代理人的一对待办");
+        TaskInstanceEntity delegateTask = pending.stream()
+                .filter(t -> Objects.equals(t.getAssigneeId(), 200L))
+                .findFirst().orElseThrow();
+        TaskInstanceEntity principalTask = taskMapper.selectById(principalTaskId);
+        assertEquals(100L, delegateTask.getDelegatorId());
+        assertNotNull(delegateTask.getDelegationRuleId());
+        assertEquals(delegateTask.getId(), principalTask.getDelegationPeerTaskId());
+        assertEquals(principalTaskId, delegateTask.getDelegationPeerTaskId());
+
+        // 同一在途任务已经建立配对关系，后续规则不得再向第二个代理人派发重复待办。
+        Map<String, Object> second = postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L,
+                "delegateUserId", 201L,
+                "principalCanAct", true,
+                "includeInFlightTasks", true), 100L);
+        assertEquals(0L, num(map(second.get("data")).get("inFlightSyncedCount")), second.toString());
+
+        approveTask(principalTaskId, 100L, "inflight-delegation-approve", "原审批人先处理");
+        flushAndWait();
+        assertEquals(TaskStatus.VOIDED.code, taskMapper.selectById(delegateTask.getId()).getStatus(),
+                "一方完成时代理配对任务必须作废，避免同一节点重复流转");
+    }
+
+    /** 方法说明：验证链式转委托（100->200->300）与自代理（100->100）均被拒绝。 */
+    @Test
+    void delegationRejectsChainedAndSelfDelegation() throws Exception {
+        String json = """
+                {
+                  "processDefId": 2801, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "ap1" }] },
+                    { "key": "ap1", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2801L, "delegation-chain", 1, json);
+
+        // 自代理返回 400 / WF-1001
+        mvc.perform(post("/api/v1/delegations")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(Map.of("principalUserId", 100L, "delegateUserId", 100L))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("WF-1001"));
+
+        // 链式委托 100 -> 200 且 200 -> 300：用户 300 不得代办 100 的任务
+        postJson("/api/v1/delegations", Map.of("principalUserId", 100L, "delegateUserId", 200L), 100L);
+        postJson("/api/v1/delegations", Map.of("principalUserId", 200L, "delegateUserId", 300L), 200L);
+
+        long id = startViaHttp(2801L, 1, Map.of());
+        long t1 = pendingTasksOfNode(id, "ap1").getFirst().id();
+        mvc.perform(post("/api/v1/tasks/" + t1 + "/approve")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Operator-Id", "300")
+                        .content(mapper.writeValueAsString(Map.of("commandId", "chain-try", "opinion", "试图链式"))))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.errorCode").value("WF-3403"));
+    }
+
+    /**
+     * 方法说明：复合验收 M-06 —— 覆盖独占委托在途自动转办 + 比例签(0.66, 3 槽位)叠加双发/独占委托
+     * + 未刷盘窗口 /tasks 保留 delegated 标记 + 跨节点 ALL_NODE_TASKS 撤回并重新审批完结。
+     */
+    @Test
+    void delegationExclusiveInFlightAutoTransferAndPercentageCompositeRecall() throws Exception {
+        // Part 1：独占委托创建时自动转办已有在途待办
+        String singleJson = """
+                {
+                  "processDefId": 2803, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "ap1" }] },
+                    { "key": "ap1", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2803L, "delegation-excl-inflight", 1, singleJson);
+        long exInst = startViaHttp(2803L, 1, Map.of());
+        flushAndWait();
+        long originalTaskId = pendingTasksOfNode(exInst, "ap1").getFirst().id();
+
+        Map<String, Object> exRuleResp = postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L,
+                "delegateUserId", 200L,
+                "processDefId", 2803L,
+                "principalCanAct", false,
+                "includeInFlightTasks", true), 100L);
+        assertEquals(1L, num(map(exRuleResp.get("data")).get("inFlightSyncedCount")), exRuleResp.toString());
+        long exRuleId = num(map(exRuleResp.get("data")).get("id"));
+        flushAndWait();
+
+        assertEquals(TaskStatus.TRANSFERRED.code, taskMapper.selectById(originalTaskId).getStatus(),
+                "独占委托在途自动转办后，原任务应置为 TRANSFERRED");
+        List<TaskInstanceEntity> afterTransferPending = pendingTasksOfNode(exInst, "ap1").stream()
+                .map(t -> taskMapper.selectById(t.id())).toList();
+        assertEquals(1, afterTransferPending.size());
+        assertEquals(200L, afterTransferPending.getFirst().getAssigneeId());
+        assertEquals(100L, afterTransferPending.getFirst().getDelegatorId());
+        assertEquals(exRuleId, afterTransferPending.getFirst().getDelegationRuleId());
+
+        approveTask(afterTransferPending.getFirst().getId(), 200L, "ex-inflight-approve", "独占自动转办后完成");
+        flushAndWait();
+        assertEquals("COMPLETED", instanceRepo.findById(exInst).orElseThrow().status());
+
+        // Part 2：比例签 0.66（3 槽位）+ 双发(100->200) + 独占(101->201) + 未刷盘查询不丢委托元数据 + 跨节点 ALL_NODE_TASKS 撤回
+        String pctJson = """
+                {
+                  "processDefId": 2804, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "pct" }] },
+                    { "key": "pct", "type": "APPROVAL", "strategy": "PERCENTAGE", "percentageThreshold": 0.66,
+                      "recallStrategy": "ALL_NODE_TASKS", "assignees": [100, 101, 102], "edges": [{ "target": "after" }] },
+                    { "key": "after", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [301], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2804L, "delegation-pct-composite", 1, pctJson);
+        postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 100L, "delegateUserId", 200L,
+                "processDefId", 2804L, "principalCanAct", true), 100L);
+        postJson("/api/v1/delegations", Map.of(
+                "principalUserId", 101L, "delegateUserId", 201L,
+                "processDefId", 2804L, "principalCanAct", false), 101L);
+
+        // 启动后故意不立刻 flushAndWait，检验未刷盘窗口 /tasks 查询仍保留 delegated 元数据
+        long pctInst = startViaHttp(2804L, 1, Map.of());
+        mvc.perform(get("/api/v1/tasks")
+                        .param("assigneeId", "200")
+                        .param("status", "0")
+                        .param("includeDelegated", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].delegated").value(true))
+                .andExpect(jsonPath("$.data[0].delegatedFromUserId").value(100));
+        mvc.perform(get("/api/v1/tasks")
+                        .param("assigneeId", "201")
+                        .param("status", "0")
+                        .param("includeDelegated", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].delegated").value(true))
+                .andExpect(jsonPath("$.data[0].delegatedFromUserId").value(101));
+
+        flushAndWait();
+        List<TaskInstanceEntity> pctTasks = taskMapper.selectByInstanceId(pctInst).stream()
+                .filter(t -> Objects.equals(t.getStatus(), TaskStatus.PENDING.code)).toList();
+        assertEquals(4, pctTasks.size(), "3 个逻辑槽位（1 双发配对 + 1 独占 + 1 普通）应生成 4 条物理待办");
+        long t200 = pctTasks.stream().filter(t -> Objects.equals(t.getAssigneeId(), 200L)).findFirst().orElseThrow().getId();
+        long t100 = pctTasks.stream().filter(t -> Objects.equals(t.getAssigneeId(), 100L)).findFirst().orElseThrow().getId();
+        long t201 = pctTasks.stream().filter(t -> Objects.equals(t.getAssigneeId(), 201L)).findFirst().orElseThrow().getId();
+        long t102 = pctTasks.stream().filter(t -> Objects.equals(t.getAssigneeId(), 102L)).findFirst().orElseThrow().getId();
+
+        // 单槽位代理通过仅 1/3 < 0.66，不得放行；对端 t100 自动作废
+        approveTask(t200, 200L, "pct-del-1", "双发代理通过");
+        flushAndWait();
+        assertEquals(TaskStatus.VOIDED.code, taskMapper.selectById(t100).getStatus());
+        assertEquals(0, pendingTasksOfNode(pctInst, "after").size());
+
+        // 独占代理 201 通过，达到 2/3 >= 0.66，推进到 after；t102 自动作废
+        approveTask(t201, 201L, "pct-del-2", "独占代理通过");
+        flushAndWait();
+        assertEquals(1, pendingTasksOfNode(pctInst, "after").size());
+
+        // 201 发起跨节点 ALL_NODE_TASKS 撤回：pct 节点 t200/t201 均恢复 PENDING，互斥失败方 t100 仍保持 VOIDED
+        postJson("/api/v1/tasks/" + t201 + "/recall", Map.of(
+                "commandId", "pct-del-recall",
+                "reason", "复合撤回验证"), 201L);
+        flushAndWait();
+        assertEquals(0, pendingTasksOfNode(pctInst, "after").size());
+        assertEquals(TaskStatus.PENDING.code, taskMapper.selectById(t200).getStatus());
+        assertEquals(TaskStatus.PENDING.code, taskMapper.selectById(t201).getStatus());
+        assertEquals(TaskStatus.VOIDED.code, taskMapper.selectById(t100).getStatus(),
+                "跨节点撤回不应复活双发竞争失败的对端任务");
+
+        // 重审两票后完成
+        approveTask(t200, 200L, "pct-re-1", "重审1");
+        approveTask(t102, 102L, "pct-re-2", "重审2");
+        flushAndWait();
+        long afterTask = pendingTasksOfNode(pctInst, "after").getFirst().id();
+        approveTask(afterTask, 301L, "pct-after-ok", "终审通过");
+        flushAndWait();
+        assertEquals("COMPLETED", instanceRepo.findById(pctInst).orElseThrow().status());
+    }
+
     // ==================== 辅助方法 ====================
 
     /** 方法说明：注册复刻拓扑所需的父流程与 3 个子流程测试定义。 */
@@ -1315,6 +1697,28 @@ class ComprehensiveApiEndToEndTest {
             for (Long iid : instanceIds) n += voidPendingByInstance(iid);
             return n;
         }
+        /** 方法说明：更新已存在任务的委托配对引用，模拟生产库持久化双向关系。 */
+        @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) {
+            TaskInstanceEntity task = byId.get(taskId);
+            if (task == null) return 0;
+            task.setDelegationPeerTaskId(peerTaskId);
+            return 1;
+        }
+        /** 方法说明：批量更新已存在任务的委托配对引用（内存测试替身）。 */
+        @Override public int batchUpdateDelegationPeerTaskIds(List<PeerLinkUpdate> items) {
+            int updated = 0;
+            if (items == null) return 0;
+            for (PeerLinkUpdate item : items) {
+                if (item != null && item.taskId() != null && item.peerTaskId() != null) {
+                    TaskInstanceEntity task = byId.get(item.taskId());
+                    if (task != null && (item.instanceId() == null || Objects.equals(task.getInstanceId(), item.instanceId()))) {
+                        task.setDelegationPeerTaskId(item.peerTaskId());
+                        updated++;
+                    }
+                }
+            }
+            return updated;
+        }
     }
 
     private static class InMemoryRelationMapper implements SubProcessRelationMapper {
@@ -1426,6 +1830,7 @@ class ComprehensiveApiEndToEndTest {
 
     private static class InMemorySink implements StorageSink {
         final List<ChangeSet> changeSets = new CopyOnWriteArrayList<>();
+        List<AuditLogEntity> auditRows = java.util.Collections.synchronizedList(new ArrayList<>());
         private final WorkflowInstanceRepository instanceRepo;
         private final ExecutionTokenRepository tokenRepo;
         private final InMemoryTaskMapper taskMapper;
@@ -1474,16 +1879,45 @@ class ComprehensiveApiEndToEndTest {
                     te.setInstanceId(iid);
                     te.setNodeId(nt.nodeId());
                     te.setAssigneeId(nt.assigneeId());
+                    te.setDelegatorId(nt.delegatorId());
+                    te.setDelegationRuleId(nt.delegationRuleId());
+                    te.setDelegationPeerTaskId(nt.delegationPeerTaskId());
                     te.setStatus(TaskStatus.PENDING.code);
                     te.setVersion(0L);
                     te.setCreatedAt(LocalDateTime.now());
                     taskMapper.insert(te);
+                }
+                List<TaskInstanceMapper.PeerLinkUpdate> peerUpdates = cs.getTaskPeerLinkChanges().stream()
+                        .filter(link -> link.taskId() != null && link.peerTaskId() != null)
+                        .map(link -> new TaskInstanceMapper.PeerLinkUpdate(iid, link.taskId(), link.peerTaskId()))
+                        .toList();
+                if (!peerUpdates.isEmpty()) {
+                    taskMapper.batchUpdateDelegationPeerTaskIds(peerUpdates);
                 }
                 for (TaskStatusChange tsc : cs.getTaskChanges()) {
                     taskMapper.updateStatusIfVersionMatch(tsc.taskId(), tsc.newStatus(), tsc.expectedVersion());
                 }
                 if (cs.getNodeStatusChange() != null && cs.getNodeStatusChange().newStatus() != NodeStatus.PENDING) {
                     taskMapper.voidPendingByNodeExcluding(cs.getNodeId(), cs.getNewTasks().stream().map(NewTask::id).toList());
+                }
+                for (int ai = 0; ai < cs.getAuditEntries().size(); ai++) {
+                    AuditEntry ae = cs.getAuditEntries().get(ai);
+                    AuditLogEntity row = new AuditLogEntity();
+                    row.setId(AuditIdCodec.deterministicId(
+                            cs.getLsn() == null ? 0L : cs.getLsn(), iid,
+                            ae.nodeId(), ae.taskId(), ae.action(), ae.operatorId(), ai));
+                    row.setInstanceId(iid);
+                    row.setNodeId(ae.nodeId());
+                    row.setTaskId(ae.taskId());
+                    row.setOperatorId(ae.operatorId() == null ? 0L : ae.operatorId());
+                    row.setAction(ae.action());
+                    row.setOpinion(ae.opinion());
+                    row.setEffective(ae.effective());
+                    row.setTraceId(cs.getTraceId() == null ? "" : cs.getTraceId());
+                    row.setDelegatorId(ae.delegatorId());
+                    row.setDelegationRuleId(ae.delegationRuleId());
+                    row.setCreatedAt(LocalDateTime.now());
+                    auditRows.add(row);
                 }
                 for (TransitionLogChange tr : cs.getTransitionLogChanges()) {
                     instanceRepo.appendRecord(new WorkflowRecordView(
@@ -1579,5 +2013,63 @@ class ComprehensiveApiEndToEndTest {
         @Override public void moveToDeadLetter(ChangeSet changeSet, String detail) { }
         /** 方法说明：返回分片检查点占位值 0。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
+    }
+
+    private static class InMemoryDelegationRepo implements DelegationRuleRepository {
+        private final Map<Long, DelegationRule> store = new ConcurrentHashMap<>();
+
+        @Override
+        public List<DelegationRule> findActiveByDelegate(String tenantId, long delegateUserId, LocalDateTime now) {
+            return store.values().stream()
+                    .filter(r -> r.tenantId().equals(tenantId) && r.delegateUserId() == delegateUserId && r.isActiveAt(now))
+                    .toList();
+        }
+
+        @Override
+        public List<DelegationRule> findActiveByPrincipal(String tenantId, long principalUserId, LocalDateTime now) {
+            return store.values().stream()
+                    .filter(r -> r.tenantId().equals(tenantId) && r.principalUserId() == principalUserId && r.isActiveAt(now))
+                    .toList();
+        }
+
+        @Override
+        public Optional<DelegationRule> findById(String tenantId, long ruleId) {
+            DelegationRule r = store.get(ruleId);
+            return (r != null && r.tenantId().equals(tenantId)) ? Optional.of(r) : Optional.empty();
+        }
+
+        @Override
+        public void save(DelegationRule rule) { store.put(rule.id(), rule); }
+
+        @Override
+        public boolean disable(String tenantId, long ruleId) {
+            DelegationRule r = store.get(ruleId);
+            if (r == null || !r.tenantId().equals(tenantId) || !r.enabled()) return false;
+            store.put(ruleId, new DelegationRule(r.id(), r.tenantId(), r.principalUserId(), r.delegateUserId(),
+                    r.processDefinitionId(), r.actions(), false, r.validFrom(), r.validTo(), r.principalCanAct()));
+            return true;
+        }
+
+        @Override
+        public boolean enable(String tenantId, long ruleId) {
+            DelegationRule r = store.get(ruleId);
+            if (r == null || !r.tenantId().equals(tenantId) || r.enabled()) return false;
+            store.put(ruleId, new DelegationRule(r.id(), r.tenantId(), r.principalUserId(), r.delegateUserId(),
+                    r.processDefinitionId(), r.actions(), true, r.validFrom(), r.validTo(), r.principalCanAct()));
+            return true;
+        }
+
+        @Override
+        public List<DelegationRule> list(String tenantId, Long principalUserId, Long delegateUserId,
+                                         Long processDefinitionId, Boolean enabled, int limit) {
+            return store.values().stream()
+                    .filter(r -> r.tenantId().equals(tenantId))
+                    .filter(r -> principalUserId == null || r.principalUserId() == principalUserId)
+                    .filter(r -> delegateUserId == null || r.delegateUserId() == delegateUserId)
+                    .filter(r -> processDefinitionId == null || processDefinitionId.equals(r.processDefinitionId()))
+                    .filter(r -> enabled == null || r.enabled() == enabled)
+                    .limit(limit)
+                    .toList();
+        }
     }
 }

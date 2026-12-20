@@ -1093,8 +1093,46 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
   .definitions-table .actions-col { width: auto; min-width: 0; }
   .definitions-table .row-actions { flex-wrap: wrap; }
 }
+/* 委托管理与代办徽章 */
+.delegation-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.delegation-tip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 11px 14px; border-radius: 12px;
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--line));
+  color: var(--text); font-size: 13px;
+}
+.delegation-tip.warn {
+  background: color-mix(in srgb, #d97706 10%, var(--surface));
+  border-color: color-mix(in srgb, #d97706 30%, var(--line));
+}
+.delegation-tip .icon { width: 18px; height: 18px; flex: 0 0 auto; color: var(--primary); }
+.delegation-tip.warn .icon { color: #d97706; }
+.inline-tabs { margin: 0; border-bottom: 0; }
+.toolbar-inline {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 12px 18px; border-bottom: 1px solid var(--line);
+}
+.check-inline {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; color: var(--text-soft); cursor: pointer; white-space: nowrap;
+}
+.radio-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.radio-card {
+  display: flex; align-items: flex-start; gap: 8px; cursor: pointer;
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface);
+}
+.radio-card strong { display: block; font-size: 13px; }
+.radio-card small { display: block; font-size: 12px; color: var(--text-soft); margin-top: 2px; }
+.checkbox-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 12px; padding-top: 4px; }
+.wrap-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.small-text { font-size: 12px; }
+.accent-text { color: var(--primary); }
+.pill.warn { background: color-mix(in srgb, #d97706 14%, transparent); color: #b45309; }
+
 @media (max-width: 620px) {
   .topbar-actions .global-search { display: none; }
+  .delegation-stats, .radio-cards, .checkbox-grid { grid-template-columns: 1fr; }
   .page-heading h1 { font-size: 17px; }
   .hero-copy h2 { font-size: 23px; }
   .stat-grid, .guide-grid { grid-template-columns: 1fr; }

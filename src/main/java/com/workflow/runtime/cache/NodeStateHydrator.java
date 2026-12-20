@@ -43,6 +43,18 @@ public final class NodeStateHydrator {
                     state.registerTask(task.id());
                 }
             });
+            pending.getNewTasks().forEach(task -> {
+                if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
+                        && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
+                    state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                }
+            });
+            pending.getTaskPeerLinkChanges().forEach(link -> {
+                if (link.taskId() != null && link.peerTaskId() != null
+                        && state.hasTask(link.taskId()) && state.hasTask(link.peerTaskId())) {
+                    state.registerDelegationPeer(link.taskId(), link.peerTaskId());
+                }
+            });
             pending.getTaskChanges().forEach(change -> {
                 if (state.hasTask(change.taskId()) || Objects.equals(nodeId, pending.getNodeId())) {
                     if (!state.hasTask(change.taskId())) {

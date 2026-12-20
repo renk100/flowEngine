@@ -153,6 +153,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
             /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
+            /** 方法说明：委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
+            /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
         };
 
         // 从持久层恢复节点状态，校验版本、LSN、任务计数与终止标志
@@ -247,6 +251,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
             /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
+            /** 方法说明：委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
+            /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
         };
 
         NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper)
@@ -318,6 +326,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
             /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
+            /** 方法说明：委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
+            /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
+            @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
         };
 
         NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper)
@@ -327,6 +339,52 @@ class MyBatisNodeStateRepositoryTest {
         assertEquals(1, restored.doneCount(TaskStatus.APPROVED));
         assertEquals(1, restored.doneCount(TaskStatus.PENDING));
         assertTrue(!restored.isTerminated());
+    }
+
+    @Test
+    /** 方法说明：模拟写完 WAL 未刷 DB 宕机重启后，NodeStateHydrator 合并 DB 基线与未落库配对变更仍保持逻辑槽位数与签核阈值准确。 */
+    void hydratesDelegationPeerLinksFromWalOverlayWithoutInflatingEffectiveSlots() {
+        TaskInstanceEntity slot1Principal = task(101L, 500L, 50L, TaskStatus.PENDING.code);
+        TaskInstanceEntity slot2 = task(102L, 500L, 50L, TaskStatus.PENDING.code);
+        TaskInstanceEntity slot3 = task(103L, 500L, 50L, TaskStatus.PENDING.code);
+        NodeAggregateMapper aggregateMapper = mock(NodeAggregateMapper.class);
+        TaskInstanceMapper taskMapper = mock(TaskInstanceMapper.class);
+        when(taskMapper.selectByNodeId(50L)).thenReturn(List.of(slot1Principal, slot2, slot3));
+
+        com.workflow.runtime.cache.PendingChangeStore pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        com.workflow.changeset.ChangeSet walCs = new com.workflow.changeset.ChangeSet();
+        walCs.setInstanceId(500L);
+        walCs.setNodeId(50L);
+        walCs.setLsn(88L);
+        walCs.getNewTasks().add(new com.workflow.changeset.NewTask(201L, 50L, 2001L, 1001L, 9001L, 101L));
+        walCs.addTaskPeerLinkChange(new com.workflow.changeset.TaskPeerLinkChange(101L, 201L));
+        pendingStore.update(500L, walCs);
+
+        NodeStateRepository repo = new MyBatisNodeStateRepository(aggregateMapper, taskMapper);
+        NodeState hydrated = new com.workflow.runtime.cache.NodeStateHydrator(repo, pendingStore)
+                .hydrate(500L, 50L, "pctAp");
+
+        assertEquals(4, hydrated.getTaskCount(), "物理任务数应包含原任务与新派生代理任务");
+        assertEquals(3, hydrated.effectiveTaskCount(), "互斥委托配对任务仅占 1 个逻辑签核槽位");
+        assertEquals(201L, hydrated.delegationPeerOf(101L).orElseThrow());
+        assertEquals(101L, hydrated.delegationPeerOf(201L).orElseThrow());
+
+        com.workflow.api.dto.Command approvePeer = new com.workflow.api.dto.Command();
+        approvePeer.setTaskId(201L);
+        approvePeer.setAction(com.workflow.common.enums.ActionType.APPROVE);
+        com.workflow.runtime.planner.StrategyResult pctResult =
+                new com.workflow.runtime.planner.strategy.PercentageSignStrategy(0.66)
+                        .evaluate(hydrated.copy(), List.of(approvePeer));
+        assertFalse(pctResult.terminated(), "3 槽位仅通过 1 票（1/3 < 0.66）不得提前终态");
+
+        com.workflow.api.dto.Command approveSlot2 = new com.workflow.api.dto.Command();
+        approveSlot2.setTaskId(102L);
+        approveSlot2.setAction(com.workflow.common.enums.ActionType.APPROVE);
+        com.workflow.runtime.planner.StrategyResult pctPass =
+                new com.workflow.runtime.planner.strategy.PercentageSignStrategy(0.66)
+                        .evaluate(hydrated.copy(), List.of(approvePeer, approveSlot2));
+        assertTrue(pctPass.terminated(), "3 槽位中代理任务与槽位 2 通过（2/3 >= 0.66）应按阈值通过");
+        assertEquals(NodeStatus.APPROVED, pctPass.terminalStatus());
     }
 
     /** 方法说明：构造指定 ID、实例、节点与状态的测试任务实体。 */

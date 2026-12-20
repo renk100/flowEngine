@@ -15,6 +15,8 @@ public class AuditLogEntity {
     private Boolean effective;
     private String traceId;
     private LocalDateTime createdAt;
+    private Long delegatorId;
+    private Long delegationRuleId;
 
 /** 方法说明：读取对象的 `id` 属性，向调用方提供当前运行时数据。 */
 public Long getId() { return id; }
@@ -56,4 +58,12 @@ public void setTraceId(String traceId) { this.traceId = traceId; }
 public LocalDateTime getCreatedAt() { return createdAt; }
 /** 方法说明：更新对象的 `createdAt` 属性，保持后续处理使用最新运行时状态。 */
 public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
+/** 方法说明：读取被代理人 ID（委托代办时非空）。 */
+public Long getDelegatorId() { return delegatorId; }
+/** 方法说明：设置被代理人 ID。 */
+public void setDelegatorId(Long delegatorId) { this.delegatorId = delegatorId; }
+/** 方法说明：读取命中的委托规则 ID。 */
+public Long getDelegationRuleId() { return delegationRuleId; }
+/** 方法说明：设置命中的委托规则 ID。 */
+public void setDelegationRuleId(Long delegationRuleId) { this.delegationRuleId = delegationRuleId; }
 }

@@ -10,6 +10,7 @@ import com.workflow.changeset.ForkGroupRemoval;
 import com.workflow.changeset.FormVariableChange;
 import com.workflow.changeset.InstanceStatusChange;
 import com.workflow.changeset.JoinArrivalChange;
+import com.workflow.changeset.NewTask;
 import com.workflow.changeset.JoinArrivalRemoval;
 import com.workflow.changeset.NodeStatusChange;
 import com.workflow.changeset.SubProcessRelationChange;
@@ -122,10 +123,7 @@ public class RecallService {
         if (normalizedOperator <= 0L) {
             throw new RecallNotAllowedException("撤回操作必须提供有效的非0操作人身份 taskId=" + taskId);
         }
-        // ① 权限与持久化背压前置校验
-        submitter.validateRecallPermission(normalizedOperator);
-
-        // ② 定位仍处于 ACTIVE 的最新操作台账，区分“已撤回”和“无操作记录”
+        // ① 定位仍处于 ACTIVE 的最新操作台账，区分“已撤回”和“无操作记录”
         ActionRecallRecord record = recallRecordStore.findLatestActiveByTaskId(taskId)
                 .orElseThrow(() -> {
                     Optional<ActionRecallRecord> latest = recallRecordStore.findLatestByTaskId(taskId);
@@ -135,7 +133,12 @@ public class RecallService {
                     return new RecallNotAllowedException("该任务无可撤回的操作记录 taskId=" + taskId);
                 });
 
-        // ③ 校验动作类型、原操作人（要求台账记录非空非 0 且与当前操作人严格一致）、不可逆副作用
+        // ② 权限与持久化背压前置校验（允许原操作人、原办理人、委托被代理人及有效单跳代理人）
+        Long taskAssigneeId = resolveTaskAssignee(record.instanceId(), taskId);
+        Long taskDelegatorId = resolveTaskDelegator(record.instanceId(), taskId);
+        submitter.validateRecallPermission(normalizedOperator, taskId, record.instanceId());
+
+        // ③ 校验动作类型、操作人资格（原操作人、任务原办理人或派发被代理人均可撤回，满足委托 A2 语义）、不可逆副作用
         ActionType sourceAction = parseAction(record.action());
         if (!ActionRecallRecord.isRecallableUserAction(sourceAction)) {
             throw new RecallNotAllowedException("不支持撤回该动作类型 action=" + record.action());
@@ -143,8 +146,11 @@ public class RecallService {
         if (record.operatorId() == null || record.operatorId() <= 0L) {
             throw new RecallNotAllowedException("原任务操作缺少有效操作人记录(operatorId=0)，禁止撤回 taskId=" + taskId);
         }
-        if (!Objects.equals(record.operatorId(), normalizedOperator)) {
-            throw new RecallNotAllowedException("仅原操作人可撤回该任务操作 taskId=" + taskId);
+        boolean isOriginalOperator = Objects.equals(record.operatorId(), normalizedOperator);
+        boolean isPrincipal = taskAssigneeId != null && Objects.equals(taskAssigneeId, normalizedOperator);
+        boolean isDelegator = taskDelegatorId != null && Objects.equals(taskDelegatorId, normalizedOperator);
+        if (!isOriginalOperator && !isPrincipal && !isDelegator) {
+            throw new RecallNotAllowedException("仅原操作人或任务原办理人可撤回该任务操作 taskId=" + taskId);
         }
         if (record.hasIrreversibleSideEffect()) {
             throw new RecallNotAllowedException("下游已触发不可逆自动节点或并行汇聚，无法撤回 taskId=" + taskId);
@@ -902,6 +908,16 @@ public class RecallService {
             for (ActionRecallRecord.TaskTransition t : record.taskTransitions()) {
                 TaskStatus expectedCurrent = TaskStatus.fromCode(t.newStatus());
                 TaskStatus targetOld = TaskStatus.fromCode(t.oldStatus());
+                // 双方可办委托的一方完成时，另一个配对任务会被同一 ChangeSet 自动作废。
+                // 撤回不能把该“竞争失败方”也恢复为待办，否则一个签核槽位会重新出现两人可同时办理。
+                boolean isAutoVoidedDelegationPeer = t.taskId() != record.taskId()
+                        && Objects.equals(resolveDelegationPeerTaskId(instanceId, t.taskId(), sourceState), record.taskId());
+                if (isAutoVoidedDelegationPeer) {
+                    log.debug("撤回保留委托互斥配对任务作废状态 instanceId={} actionTaskId={} peerTaskId={}",
+                            instanceId, record.taskId(), t.taskId());
+                    handledTaskIds.add(t.taskId());
+                    continue;
+                }
                 long tVer = sourceState.getTaskVersion(t.taskId());
                 if (sourceState.getStatus(t.taskId()) != expectedCurrent) {
                     throw new RecallNotAllowedException("任务当前状态已变化，无法撤回 taskId=" + t.taskId());
@@ -1020,9 +1036,19 @@ public class RecallService {
             }
             String recallOpinion = formatRecallAuditOpinion(
                     record, recallStrategy, tasksNeedingAssignees.size(), canceledChildren.size(), reason);
+            Long recallTaskAssignee = resolveTaskAssignee(instanceId, record.taskId());
+            Long recallTaskDelegator = resolveTaskDelegator(instanceId, record.taskId());
+            Long recallDelegatorId = null;
+            if (recallTaskDelegator != null && !Objects.equals(recallTaskDelegator, operatorId)) {
+                recallDelegatorId = recallTaskDelegator;
+            } else if (recallTaskAssignee != null && !Objects.equals(recallTaskAssignee, operatorId)) {
+                recallDelegatorId = recallTaskAssignee;
+            } else if (!Objects.equals(record.operatorId(), operatorId)) {
+                recallOpinion = recallOpinion + "（原办理人撤回代理操作）";
+            }
             changeSet.getAuditEntries().add(new AuditEntry(
                     record.nodeId(), record.taskId(), operatorId,
-                    ActionType.RECALL.name(), recallOpinion, true));
+                    ActionType.RECALL.name(), recallOpinion, true, recallDelegatorId, null));
             Map<String, Object> recallPayload = new LinkedHashMap<>();
             recallPayload.put("sourceAction", record.action());
             recallPayload.put("restoredNodeKey", record.beforeNodeKey());
@@ -1284,6 +1310,80 @@ public class RecallService {
             updatedNodes.add(targetState);
             voidedNodeIds.add(nid);
         }
+    }
+
+    /** 方法说明：解析任务原办理人 ID（优先 PendingChangeStore，未命中再查任务表）。 */
+    private Long resolveTaskAssignee(long instanceId, long taskId) {
+        if (pendingChangeStore != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                for (NewTask nt : cs.getNewTasks()) {
+                    if (nt.id() == taskId) {
+                        return nt.assigneeId();
+                    }
+                }
+            }
+        }
+        if (taskInstanceMapper != null) {
+            TaskInstanceEntity entity = taskInstanceMapper.selectById(taskId);
+            if (entity != null) {
+                return entity.getAssigneeId();
+            }
+        }
+        return null;
+    }
+
+    /** 方法说明：解析派发委托任务的原被代理人 ID（优先 PendingChangeStore，未命中再查任务表）。 */
+    private Long resolveTaskDelegator(long instanceId, long taskId) {
+        if (pendingChangeStore != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                for (NewTask nt : cs.getNewTasks()) {
+                    if (nt.id() == taskId && nt.delegatorId() != null) {
+                        return nt.delegatorId();
+                    }
+                }
+            }
+        }
+        if (taskInstanceMapper != null) {
+            TaskInstanceEntity entity = taskInstanceMapper.selectById(taskId);
+            if (entity != null) {
+                return entity.getDelegatorId();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 方法说明：解析双方可办委托的互斥配对任务；优先采用已加载聚合，其次叠加 WAL 未刷盘变更，
+     * 最后读取任务行，确保缓存淘汰或服务重启后撤回仍不会恢复竞争方待办。
+     */
+    private Long resolveDelegationPeerTaskId(long instanceId, long taskId, NodeState state) {
+        if (state != null) {
+            Optional<Long> peer = state.delegationPeerOf(taskId);
+            if (peer.isPresent()) {
+                return peer.get();
+            }
+        }
+        if (pendingChangeStore != null) {
+            for (ChangeSet changeSet : pendingChangeStore.getAll(instanceId)) {
+                for (NewTask task : changeSet.getNewTasks()) {
+                    if (task.id() == taskId && task.delegationPeerTaskId() != null) {
+                        return task.delegationPeerTaskId();
+                    }
+                }
+                for (var link : changeSet.getTaskPeerLinkChanges()) {
+                    if (link.taskId() != null && link.taskId() == taskId && link.peerTaskId() != null) {
+                        return link.peerTaskId();
+                    }
+                }
+            }
+        }
+        if (taskInstanceMapper != null) {
+            TaskInstanceEntity task = taskInstanceMapper.selectById(taskId);
+            if (task != null) {
+                return task.getDelegationPeerTaskId();
+            }
+        }
+        return null;
     }
 
     /** 方法说明：终态复活时同步作废终态自动节点（如 end）并发布其最新版本号到 Holder，防再次流转乐观锁冲突。 */

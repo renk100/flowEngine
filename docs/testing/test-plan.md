@@ -31,7 +31,7 @@
 | 退回与动态指派 | `runtime/node/ApprovalNodeExecutor.java`、`StartNodeExecutor.java`、动态指派规则持久化与路由优先级 |
 | 子流程同步/异步协调 | `runtime/subprocess/SubProcessCoordinator.java`（`ALL`/`ANY`/`M_OF_N`、`cancelRemainingOnComplete`、`waitForCompletion`） |
 | 运行图预览与批量审批 | `runtime/query/InstanceGraphPreviewService.java`、`resolver/BatchTaskApprovalService.java` |
-| 委托规则 | `delegation/`（单跳委托、有效期/动作作用域、禁链式/自代理/跨租户）、`DelegationRuleMapper.java` |
+| 委托规则 | `delegation/`（单跳委托、双方均可/独占配置、有效期/动作作用域、禁链式/自代理/跨租户）、`DelegationController.java`、`DelegationRuleMapper.java` |
 | 流程定义 DSL | `definition/compiler/ast/DefinitionAst.java`、`JsonDefinitionCompiler.java` |
 | 错误码与幂等 | `api/controller/WorkflowExceptionHandler.java`、`infra/idempotent/IdempotencyGuard.java` |
 | WAL / 异步落库 / 恢复 | `wal/`、`writebuffer/`、`recovery/RecoveryOrchestrator.java` |
@@ -258,7 +258,8 @@
 |---|---|---|---|---|
 | Q-01 | 安全 FEEL 子集、`BigDecimal` 精度与脚本拒绝 | `ExpressionParserTest` | 支持 `and/or/not/in`/列表/白名单函数/括号优先级/缺失路径 `null`；拒绝反射与任意方法调用 | L1/L2/L3 |
 | Q-02 | Disruptor 4.0 分片调度、背压与 JDK 27 零告警 | `SerialShardExecutorTest` | 同分片严格串行、跨分片并行、满载非阻塞拒绝、优雅停机 | L1 |
-| Q-03 | 单跳委托规则与 SQL 租户/语法安全 | `DelegationResolverTest` / `MyBatisDelegationRuleRepositoryTest` / `DynamicSqlSyntaxTest` | 有效期/流程/动作范围生效；禁链式/自代理/跨租户；Mapper 显式 `@Mapper` 且动态 SQL 无黏连 | L1 |
+| Q-03 | 单跳委托规则与 SQL 租户/语法安全 | `DelegationResolverTest` / `MyBatisDelegationRuleRepositoryTest` / `DelegationControllerTest` / `DynamicSqlSyntaxTest` | 有效期/流程/动作范围生效；禁链式/自代理/跨租户；`PendingTaskFeed` 与无 `ruleId` 审计按实例租户隔离；Mapper 显式 `@Mapper`、`batchUpdateDelegationPeerTaskIds` 通过 `process_instance` 子查询约束租户且动态 SQL 无黏连 | L1 |
+| Q-05 | 委托任务持久化与重启恢复 | `MyBatisNodeStateRepositoryTest` / `NodeStateHydrator` / `MyBatisStorageSink` / `WorkflowInstanceService` | `delegator_id`、`delegation_rule_id`、双向 `delegation_peer_task_id` 随同一 ChangeSet/WAL 批量落库；启动发布与节点水合均保持互斥配对且 `effectiveTaskCount()` 不膨胀（比例签 `0.66` 阈值精确判定） | L1/L2 |
 | Q-04 | DB 基线 + 未落库 WAL 覆盖层模拟宕机恢复 | `RecoveryOrchestratorTest` | 半途嵌套 Fork-Join、未收敛 Join、异步子流程恢复后等待阈值与归属不丢失、不重复合并 | L1 |
 
 ### M 组（新增）：复合多特性叠加验收场景（3+ 特性同图）
@@ -270,14 +271,16 @@
 | M-03 | FEEL + 动态指派覆盖 + 跨节点全员撤回 + 预测 | FEEL 复合条件 + `GATEWAY_BRANCH` 指派 + `ALL_NODE_TASKS` 撤回 + `/graph-preview` | 指派覆盖 FEEL；撤回恢复节点全员任务并作废下游；重审后仍按最新路由规则收敛 | L2/L3 |
 | M-04 | 退回直达 + FEEL + 动态指派 + 退回后重走 | `DIRECT_RETURN` + `START/RESUBMIT` + 动态指派 + 运行图预测 | 退回直送跳过中间节点；退回重审重新指派以最新为准 | L2/L3 |
 | M-05 | 会签/比例签 + 加签 + 批量审批 + 撤回 | `COUNTERSIGN`/`OR_SIGN` + 加签 + 批量并发 + 任务撤回 | 批量不乱序、冲突显式报 `WF-3203`、撤回边界正确 | L1/L3 |
+| M-06 | 比例签 + 双发/独占委托 + 未刷盘查询 + 全员撤回 | `PERCENTAGE(0.66)` + 双发/独占运行时派发 + 独占在途自动转办 + `/tasks` 未刷盘叠加 + 跨节点 `ALL_NODE_TASKS` 撤回 | 3 逻辑槽位生成 4 条物理待办不膨胀分母；未刷盘窗口 `/tasks` 保留 `delegated` 元数据；`1/3` 不放行、`2/3` 放行；撤回恢复已审任务且不复活双发竞争失败对端 | L2 |
 
 ### Z 组（新增）：企业级演进扩展预留槽
 
 | ID | 场景 | 状态 | 启用方式 |
 |---|---|---|---|
 | Z-01 | 多租户 `X-Tenant-Id` 读写与任务隔离 | 预留槽（待租户路由器批次落地后转正） | `WORKFLOW_TEST_MULTI_TENANT=true` + `--tenant-id` |
-| Z-02 | 组织目录选择器（部门/角色/上级）与委托复合审计 | 预留槽（待 `OrganizationDirectory` 接口接入） | 实现插件测试文件放入 `scripts/test_suite/cases/` |
-| Z-03 | 委托 + 退回 + 撤回全链路审计归因 | 预留槽 | 同上 |
+| Z-02 | 单跳委托（双方均可/独占配置）代办、待办合并、审计与原审批人/代理人双撤回 | 已开放（L1/L2/L3 均已覆盖） | `DelegationControllerTest` / `ComprehensiveApiEndToEndTest` / `run_suite.py --case Z-02` |
+| Z-03 | 新建规则同步在途任务、运行时派发与宕机恢复 | 已开放（L1/L2/L3 均已覆盖） | 新建双方可办规则生成互斥配对任务；独占规则自动转办（原任务 `TRANSFERRED`）；规则/任务重复提交不重复派发；WAL + WriteBuffer 批量落库（实例租户子查询）后可重建配对关系 |
+| Z-04 | 委托 + 撤回 + 独占/链式边界 | 已开放（L2/L3） | 代理人完成后撤回仅恢复实际操作者任务；原审批人访问独占代理任务被拒；已派发任务禁止 A→B→C 二跳；对端已 `VOIDED` 时 `includeDelegated=true` 仍可见有效原待办 |
 
 ### P 组：性能压测（基于统一用例）
 
@@ -325,10 +328,21 @@ python3 scripts/sustained_pressure_test.py --mode start --duration-s 60
 
 ### 6.1 2026-12-20 基线验证
 
-- **L1 + L2 离线全量（JDK 27.0.1.1 / release 21）**：`mvn -o test` 通过（**601** 用例，0 failures，0 errors，87 个环境门控用例按预期跳过）；`mvn -o package -DskipTests` 构建成功。
-- **Disruptor 4.0 / FEEL / 委托 / 嵌套 Fork-Join / 动态 SQL 专项**：`SerialShardExecutorTest`（9/9）、`ExpressionParserTest`（14/14）、`DelegationResolverTest`（6/6）、`MyBatisDelegationRuleRepositoryTest`（4/4）、`DynamicSqlSyntaxTest`（4/4）、`NestedForkJoinKernelTest`（6/6）、`GatewayForkJoinDynamicCountTest`（4/4）全部通过。
-- **L2 `ComprehensiveApiEndToEndTest`（10/10）**：进程内全 HTTP 复合回归默认随 `mvn -o test` 执行（覆盖 `M-01`/`M-02`/`M-03`、`F-02`/`F-03`/`F-04`/`F-05`、`D-01`~`D-05`、`R-02`/`R-03`/`R-05`、`G-01`~`G-04`）。
-- **L3 `scripts/run_suite.py`**：框架自测通过（`py_compile`、`--list`、`unittest` 离线模拟）；真实 HTTP 联调需在目标环境启动服务后执行。
+- **L1 + L2 离线全量（JDK 27.0.1.1 / release 21）**：`mvn -o test` 通过（**611** 用例，0 failures，0 errors，87 个环境门控用例按预期跳过），**零 `sun.misc.Unsafe` 弃用告警**；`mvn -o package -DskipTests` 构建成功。
+- **前端与脚本框架自检**：`node --check` 通过（`delegations.js`、`tasks.js`、`main.js`、`ui.js`）；`python3 -m py_compile` 通过；`python3 -m unittest discover -s scripts/test_suite/tests -v` 通过（**5/5**）；`scripts/run_suite.py --list` 自动发现 **26** 条用例（含 `Z-02`、`Z-03`）。
+- **Disruptor 4.0 / FEEL / 委托 / 嵌套 Fork-Join / 动态 SQL 专项**：`SerialShardExecutorTest`（10/10）、`ExpressionParserTest`、`DelegationResolverTest`、`MyBatisDelegationRuleRepositoryTest`、`DelegationControllerTest`（含 `PendingTaskFeed` 与无 `ruleId` 审计租户隔离）、`DynamicSqlSyntaxTest`（含 `batchUpdateDelegationPeerTaskIds` 租户子查询与空白校验）、`MyBatisNodeStateRepositoryTest`（含 `NodeStateHydrator` 未刷盘配对恢复与 `PercentageSignStrategy(0.66)` 槽位不膨胀断言）均通过。
+- **L2 `ComprehensiveApiEndToEndTest`（14/14）**：进程内全 HTTP 复合回归通过，覆盖 `M-01`/`M-02`/`M-03`/`M-06`、`F-02`~`F-05`、`D-01`~`D-05`、`R-02`/`R-03`/`R-05`、`G-01`~`G-04` 及 `Z-02`~`Z-04`。本次新增 `M-06` 同步发现并修复了 `WorkflowInstanceService.publishActiveNodeStates` 启动首节点未注册互斥委托配对的缺陷。
+- **L4 离线微基准**：`L1ExecutionTokenCacheTest`（`100000` put / `50000` 容量：`995,389.69/s`，3/3 通过）、`SerialShardExecutorTest`（10/10 通过）、`ThroughputAcceptanceTest`（`worker-only` `10000`：`142,470.27/s`，1/1 通过）。
+- **L3 真实 HTTP 实测（`http://127.0.0.1:8080`，`--tenant-id legacy`，workers=4）**：
+  - 本次实测时本地 `8080` 仍在运行修复前旧字节码且采用默认 `WORKFLOW_ALLOWED_OPERATOR_IDS=0,88`，随后在 L4 阶段连接断开（未重启新 JAR）。
+  - 结果：**total=26，pass=7，fail=18，skip=1**（`Z-01` 按开关跳过）。
+  - 通过（7）：`Z-03`（双发配对防重 + 独占在途自动转办）、`G-01`、`G-02`、`G-03`、`G-04`、`R-01`、`U-01`。
+  - 未通过分类（18，均需环境对齐或专项跟进）：
+    - `Z-02`（1）：旧进程未加载本次 `TaskQueryController` 未刷盘覆盖层修复，刚启动任务仍返回 `delegated=false`（重启新 JAR 后复测）；
+    - `WF-3403`（13：`A-01`/`A-03`/`B-01`/`D-01`~`D-03`/`F-02`/`F-03`/`M-01`/`M-03`/`R-02`/`R-03`/`R-05`）：本地运行服务 `allowed-operator-ids` 仅含 `0,88`，用例默认使用了非白名单操作人 ID；
+    - `/sub-processes` 未刷盘窗口 `WF-1404`（3：`F-04`/`F-05`/`M-02`）：启动后立即请求 `/api/v1/instances/{id}/sub-processes` 时未回落 `PendingChangeStore`；
+    - `D-05`（1）：`/graph-preview` 将待上游指派分支的 `gw1` 标为 `PREDICTED`（用例断言 `UNSTARTED`）。
+- **L4 真实 HTTP 压测（未完成）**：`unified_pressure_test.py` 脚本当前未注入 `X-Tenant-Id` 请求头（返回 `400 WF-1001 X-Tenant-Id is required`）；紧随其后执行 `sustained_pressure_test.py` 时本地 `127.0.0.1:8080` 已关闭（`Connection refused`），真实 HTTP 压测指标待服务重启且脚本补齐租户头后重跑。
 
 ### 6.2 历史执行记录（2026-08-22 ~ 08-23，v1.2）
 

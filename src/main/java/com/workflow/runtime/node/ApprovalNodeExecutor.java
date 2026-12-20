@@ -13,6 +13,9 @@ import com.workflow.changeset.InstanceStatusChange;
 import com.workflow.common.enums.DesignationTriggerMode;
 import com.workflow.common.enums.DesignationType;
 import com.workflow.common.enums.ReturnMode;
+import com.workflow.delegation.DelegationResolver;
+import com.workflow.delegation.DelegationRule;
+import com.workflow.tenant.TenantContext;
 import com.workflow.common.enums.TimeoutAction;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.ActionType;
@@ -69,6 +72,12 @@ public class ApprovalNodeExecutor implements NodeExecutor {
     private final NodeDefinitionProvider nodeDefinitionProvider;
     private final LongSupplier taskIdGenerator;
     private final ObjectMapper objectMapper;
+    private DelegationResolver delegationResolver;
+
+    /** 方法说明：注入单跳委托解析器（可选）；节点激活创建任务时按生效委托规则同步派发待办。 */
+    public void setDelegationResolver(DelegationResolver delegationResolver) {
+        this.delegationResolver = delegationResolver;
+    }
 
     /** 方法说明：注入规划器、执行器和节点定义提供者，组成审批节点执行器。 */
     public ApprovalNodeExecutor(
@@ -705,11 +714,22 @@ public class ApprovalNodeExecutor implements NodeExecutor {
             String opinion = item.getAction() == ActionType.TIMEOUT_TRIGGER
                     ? formatTimeoutAuditOpinion(item, timeoutCommands.size())
                     : formatAuditOpinion(item, resolvedReturnModes, designationSummary);
+            Long delegatorId = extractLongExtra(item, "delegationPrincipalUserId");
+            Long delegationRuleId = extractLongExtra(item, "delegationRuleId");
             changeSet.getAuditEntries().add(new AuditEntry(
                     command.nodeState().getNodeId(), item.getTaskId(), item.getOperatorId(),
                     item.getAction() == null ? "UNKNOWN" : item.getAction().name(),
-                    opinion, true));
+                    opinion, true, delegatorId, delegationRuleId));
         }
+    }
+
+    /** 方法说明：从命令扩展字段安全提取长整型值（用于写入委托被代理人与规则 ID）。 */
+    private static Long extractLongExtra(Command item, String key) {
+        Object raw = item.getExtra().get(key);
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        return null;
     }
 
     /** 方法说明：按超时策略生成超时触发审计意见文本。 */
@@ -834,10 +854,13 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                         throw new IllegalArgumentException("only one HANDOFF_TO_ADDER add-sign is allowed for the same source task");
                     }
                 }
+                Long delegatorId = extractLongExtra(item, "delegationPrincipalUserId");
+                Long delegationRuleId = extractLongExtra(item, "delegationRuleId");
                 plannedActions.add(action == ActionType.ADD_SIGN
                         ? PlannedAction.addSignTask(sourceTaskId, newTaskId, targetAssignee, position,
                         strategy.name(), rejectPolicy.name())
-                        : PlannedAction.transferTask(sourceTaskId, newTaskId, targetAssignee));
+                        : PlannedAction.transferTask(sourceTaskId, newTaskId, targetAssignee,
+                        delegatorId, delegationRuleId));
             } else if (action == ActionType.REJECT && item.getTaskId() != null) {
                 command.nodeState().handoffForRejectedTask(item.getTaskId()).ifPresent(handoff -> {
                     if (taskIdGenerator == null) {
@@ -1068,15 +1091,49 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         return nodeDef.assigneeIds();
     }
 
-    /** 方法说明：为首次激活的审批节点生成任务创建意图，每个处理人一个任务。 */
+    /** 方法说明：为首次激活的审批节点生成任务创建意图，支持按生效中的单跳委托规则派发代理待办。 */
     private List<PlannedAction> activationIntents(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
         if (taskIdGenerator == null) {
             throw new IllegalStateException("taskIdGenerator is required to activate approval node "
                     + command.nodeState().getNodeDefKey());
         }
-        return resolveActivationAssignees(command, nodeDef).stream()
-                .map(assignee -> PlannedAction.addTask(taskIdGenerator.getAsLong(), assignee))
-                .toList();
+        List<Long> baseAssignees = resolveActivationAssignees(command, nodeDef);
+        if (delegationResolver == null) {
+            return baseAssignees.stream()
+                    .map(assignee -> PlannedAction.addTask(taskIdGenerator.getAsLong(), assignee))
+                    .toList();
+        }
+        String tenantId = TenantContext.currentOrLegacy();
+        Long processDefId = command.compiledDefinition() != null
+                // 流程定义 ID 属于不可变执行图；CompiledDefinition 本身不重复保存该字段。
+                ? command.compiledDefinition().graph().processDefId()
+                : (command.token() != null ? command.token().processDefId() : null);
+        List<PlannedAction> intents = new ArrayList<>();
+        for (Long principalId : baseAssignees) {
+            DelegationRule rule = (principalId != null && principalId > 0L)
+                    ? delegationResolver.findActiveDispatchRule(tenantId, principalId, processDefId).orElse(null)
+                    : null;
+            if (rule == null) {
+                intents.add(PlannedAction.addTask(taskIdGenerator.getAsLong(), principalId));
+            } else if (!rule.principalCanAct()) {
+                // 独占委托：原审批人不生成待办，仅向代理人派发并保留被代理人与规则 ID
+                intents.add(PlannedAction.addTask(
+                        taskIdGenerator.getAsLong(), rule.delegateUserId(), principalId, rule.id(), null));
+                log.info("节点激活独占委托派发 nodeKey={} principal={} -> delegate={} ruleId={}",
+                        nodeDef.nodeDefKey(), principalId, rule.delegateUserId(), rule.id());
+            } else {
+                // 双方均可处理：为委托人与代理人各派发一条互斥配对待办，任一方完成/转办时自动作废另一方
+                long principalTaskId = taskIdGenerator.getAsLong();
+                long delegateTaskId = taskIdGenerator.getAsLong();
+                intents.add(PlannedAction.addTask(
+                        principalTaskId, principalId, null, rule.id(), delegateTaskId));
+                intents.add(PlannedAction.addTask(
+                        delegateTaskId, rule.delegateUserId(), principalId, rule.id(), principalTaskId));
+                log.info("节点激活双发委托配对待办 nodeKey={} principal={} delegate={} ruleId={}",
+                        nodeDef.nodeDefKey(), principalId, rule.delegateUserId(), rule.id());
+            }
+        }
+        return intents;
     }
 
     /** 方法说明：将跨节点激活命令转换为 Kernel 调度信号，节点自身不直接调度 Token。

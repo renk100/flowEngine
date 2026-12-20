@@ -34,16 +34,21 @@ public class ApprovalPlanner implements Planner {
 /** 方法说明：按签核策略将命令批次转换为有序计划动作。 */
     public List<PlannedAction> plan(NodeState state, List<Command> batch, ExecutionGraphNode nodeDef,
                                      CompiledDefinition compiledDefinition) {
+        // 先验证动作语义，再交给签核策略读取 taskId/节点状态。
+        // 否则 ADD_SIGN 等由上层专用通道处理的动作会以空 taskId 进入策略，
+        // 产生“任务不属于节点”的 IllegalStateException，掩盖真实的调用参数错误。
+        for (Command command : batch) {
+            if (command.getAction() != ActionType.APPROVE && command.getAction() != ActionType.REJECT) {
+                throw new IllegalArgumentException(
+                        "Approval action does not apply to the current node state: " + command.getAction());
+            }
+        }
         SignStrategy strategy = strategyFor(nodeDef);
         StrategyResult result = strategy.evaluate(state.copy(), batch);
         List<PlannedAction> plannedActions = new ArrayList<>();
 
         // 逐条把审批/驳回命令折算为任务完成或迟到作废计划动作
         for (Command command : batch) {
-            if (command.getAction() != ActionType.APPROVE && command.getAction() != ActionType.REJECT) {
-                throw new IllegalArgumentException(
-                        "Approval action does not apply to the current node state: " + command.getAction());
-            }
             // 策略判定为迟到的任务保持不改写审批结果，仅标记作废
             if (result.lateIneffectiveTaskIds().contains(command.getTaskId())) {
                 plannedActions.add(PlannedAction.markTaskLateVoid(command.getTaskId()));

@@ -24,6 +24,7 @@ let filters = {
   assigneeId: '',
   status: '',
   instanceId: '',
+  includeDelegated: true,
   limit: 50,
 };
 let taskRows = [];
@@ -40,6 +41,7 @@ export async function render(params = {}) {
     assigneeId: params.assigneeId || '',
     status: params.status || '',
     instanceId: params.instanceId || '',
+    includeDelegated: params.includeDelegated !== 'false',
     limit: Number(params.limit) || 50,
   };
   const view = document.getElementById('view');
@@ -87,6 +89,7 @@ async function loadTasks(reset = false) {
       if (filters.processDefId) q.set('processDefId', filters.processDefId);
       if (filters.assigneeId) q.set('assigneeId', filters.assigneeId);
       if (filters.status !== '') q.set('status', filters.status);
+      if (filters.includeDelegated && filters.assigneeId) q.set('includeDelegated', 'true');
       if (!filters.searchTaskId && prevCursor && !reset) q.set('beforeId', prevCursor);
       q.set('limit', filters.limit);
       rows = await get('/api/v1/tasks?' + q.toString());
@@ -128,9 +131,10 @@ function renderPage(view, defs) {
             `<option value="${s.value}" ${String(filters.status) === s.value ? 'selected' : ''}>${s.label}</option>`).join('')}</select></label>
           <label class="search-field compact">${icon('layers')}<input id="filter-instance" value="${esc(filters.instanceId)}" placeholder="实例 ID（可选）" inputmode="numeric"></label>
           <label class="search-field compact">${icon('search')}<input id="filter-task" value="${esc(filters.searchTaskId)}" placeholder="任务 ID（可选）" inputmode="numeric"></label>
+          <label class="check-inline" title="查询处理人待办时自动合并其作为单跳代理人可代办的任务"><input type="checkbox" id="filter-delegated" ${filters.includeDelegated ? 'checked' : ''}><span>含代理待办</span></label>
         </div>
         <div class="toolbar-actions">
-          <button class="btn ghost" data-action="mine">${icon('task')}只看我的</button>
+          <button class="btn ghost" data-action="mine">${icon('task')}我的待办（含代理）</button>
           <button class="btn primary" data-action="apply">${icon('search')}查询</button>
         </div>
       </section>
@@ -159,7 +163,7 @@ function renderPage(view, defs) {
               <td><div class="id-link-group"><button type="button" class="link-btn" data-action="instance" data-instance="${esc(task.instanceId)}" title="打开实例详情">${esc(task.instanceId)}</button><button type="button" class="copy-mini" data-copy="${esc(task.instanceId)}" title="复制实例 ID" aria-label="复制实例 ID">${icon('copy')}</button></div></td>
               <td>${processMeta(task, findDefinition(task.processDefId))}</td>
               <td>${esc(task.nodeName || task.nodeDefKey || '—')}<small>${esc(task.nodeDefKey || '')}</small></td>
-              <td>${esc(task.assigneeId ?? '—')}</td>
+              <td>${esc(task.assigneeId ?? '—')}${task.delegated ? ` <span class="pill info">代理 ${esc(task.delegatedFromUserId)}</span>` : ''}${task.lockedByExclusiveDelegation ? ` <span class="pill warn">已独占委托→${esc(task.exclusiveDelegateUserId)}</span>` : ''}</td>
               <td>${statusPill(task.status, 'task')}</td>
               <td title="${esc(fmtDate(task.createdAt))}">${esc(relativeTime(task.createdAt))}</td>
               <td class="actions-col"><div class="row-actions">
@@ -185,6 +189,7 @@ function renderPage(view, defs) {
   view.querySelector('#filter-assignee')?.addEventListener('input', (e) => { filters.assigneeId = e.target.value.trim(); });
   view.querySelector('#filter-status')?.addEventListener('change', (e) => { filters.status = e.target.value; });
   view.querySelector('#filter-instance')?.addEventListener('input', (e) => { filters.instanceId = e.target.value.trim(); });
+  view.querySelector('#filter-delegated')?.addEventListener('change', (e) => { filters.includeDelegated = e.target.checked; });
   ['#filter-task', '#filter-assignee', '#filter-instance'].forEach((selector) => {
     view.querySelector(selector)?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -216,8 +221,8 @@ function renderPage(view, defs) {
     const action = el.dataset.action;
     if (action === 'refresh') await rerender();
     else if (action === 'apply') await rerender();
-    else if (action === 'mine') { filters.assigneeId = localStorage.getItem('flow.operatorId') || '88'; await rerender(); }
-    else if (action === 'clear') { selectedTaskIds.clear(); filters = { searchTaskId: '', processDefId: '', assigneeId: '', status: '', instanceId: '', limit: 50 }; await rerender(); }
+    else if (action === 'mine') { filters.assigneeId = localStorage.getItem('flow.operatorId') || '88'; filters.status = '0'; filters.includeDelegated = true; await rerender(); }
+    else if (action === 'clear') { selectedTaskIds.clear(); filters = { searchTaskId: '', processDefId: '', assigneeId: '', status: '', instanceId: '', includeDelegated: true, limit: 50 }; await rerender(); }
     else if (action === 'clear-selection') { selectedTaskIds.clear(); renderPage(view, defs); }
     else if (action === 'batch-approve') openBatchModal('approve');
     else if (action === 'batch-reject') openBatchModal('reject');
@@ -548,6 +553,8 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
           <div><span>实例状态</span><strong>${instance ? statusPill(instance.status) : '—'}</strong></div>
         </div>
       </section>
+      ${task.delegated ? `<div class="delegation-tip">${icon('delegate')}<span>当前任务为<strong>委托代办</strong>：你正在代理用户 <strong>${esc(task.delegatedFromUserId)}</strong> 处理${task.delegationRuleId ? `（命中规则 #${esc(task.delegationRuleId)}）` : ''}，操作记录将同时保留你与被代理人身份。</span></div>` : ''}
+      ${task.lockedByExclusiveDelegation ? `<div class="delegation-tip warn">${icon('delegate')}<span>该任务已<strong>独占委托</strong>给用户 <strong>${esc(task.exclusiveDelegateUserId)}</strong>，生效期间原审批人本人不可执行审批操作。</span></div>` : ''}
       ${actionSectionHtml}
     </div>`;
 

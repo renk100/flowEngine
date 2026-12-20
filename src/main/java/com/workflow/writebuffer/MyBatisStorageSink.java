@@ -389,6 +389,7 @@ public class MyBatisStorageSink implements StorageSink {
         timed("controlPlane", () -> applyControlPlaneChanges(aggregated));
         // 任务必须先插入，之后才能执行同批次中的任务 CAS、关系和节点状态变更。
         timed("newTasks", () -> applyNewTasks(aggregated));
+        timed("taskPeerLinks", () -> applyTaskPeerLinks(flattened));
         // 状态变更跨 ChangeSet 合并为固定次数 SQL（不随批次大小增长），
         // 避免“每 ChangeSet 一次 SQL”把 200 条批次退化成 200 次往返。
         timed("taskStatus", () -> applyTaskStatusChangesBatch(flattened));
@@ -911,6 +912,9 @@ public class MyBatisStorageSink implements StorageSink {
                     entity.setProcessDefId(instId == null ? null : defIdByInstance.get(instId));
                     entity.setNodeId(newTask.nodeId());
                     entity.setAssigneeId(newTask.assigneeId());
+                    entity.setDelegatorId(newTask.delegatorId());
+                    entity.setDelegationRuleId(newTask.delegationRuleId());
+                    entity.setDelegationPeerTaskId(newTask.delegationPeerTaskId());
                     entity.setStatus(0);
                     entity.setVersion(0L);
                     return entity;
@@ -918,6 +922,22 @@ public class MyBatisStorageSink implements StorageSink {
                 .collect(Collectors.toCollection(ArrayList::new));
         taskMapper.batchInsert(entities);
         log.debug("跨 ChangeSet 批量插入任务 count={}", entities.size());
+    }
+
+    /** 方法说明：批量落库在途任务与新派生委托配对任务之间的互斥链接（基于实例租户子查询，无 ThreadLocal 依赖）。 */
+    private void applyTaskPeerLinks(List<ChangeSet> flattened) {
+        List<TaskInstanceMapper.PeerLinkUpdate> updates = new ArrayList<>();
+        for (ChangeSet changeSet : flattened) {
+            for (var link : changeSet.getTaskPeerLinkChanges()) {
+                if (link.taskId() != null && link.peerTaskId() != null) {
+                    updates.add(new TaskInstanceMapper.PeerLinkUpdate(
+                            changeSet.getInstanceId(), link.taskId(), link.peerTaskId()));
+                }
+            }
+        }
+        if (!updates.isEmpty()) {
+            taskMapper.batchUpdateDelegationPeerTaskIds(updates);
+        }
     }
 
     /** 方法说明：从 ChangeSet 内存快照提取所属流程定义 ID（零 DB 查询）。 */
@@ -1149,6 +1169,8 @@ public class MyBatisStorageSink implements StorageSink {
                 entity.setOpinion(audit.opinion());
                 entity.setEffective(audit.effective());
                 entity.setTraceId(changeSet.getTraceId() == null ? "" : changeSet.getTraceId());
+                entity.setDelegatorId(audit.delegatorId());
+                entity.setDelegationRuleId(audit.delegationRuleId());
                 entities.add(entity);
             }
         }

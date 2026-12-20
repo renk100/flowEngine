@@ -28,6 +28,8 @@ import com.workflow.instance.InstanceGraphPreviewService;
 import com.workflow.instance.InstanceQueryService;
 import com.workflow.instance.WorkflowInstanceRepository;
 import com.workflow.instance.WorkflowInstanceService;
+import com.workflow.delegation.DelegationResolver;
+import com.workflow.delegation.DelegationRuleRepository;
 import com.workflow.identity.PermissionPolicy;
 import com.workflow.identity.defaults.AllowListPermissionPolicy;
 import com.workflow.job.JobScheduler;
@@ -233,6 +235,12 @@ public class WorkflowEngineConfiguration {
     }
 
     @Bean
+    /** 方法说明：创建单跳委托规则解析器（默认系统时区，与数据库 DATETIME 及控制台输入一致）。 */
+    public DelegationResolver delegationResolver(DelegationRuleRepository delegationRuleRepository) {
+        return new DelegationResolver(delegationRuleRepository);
+    }
+
+    @Bean
     /** 方法说明：创建审批 Planner。 */
     public Planner approvalPlanner() {
         Map<SignStrategyType, SignStrategy> strategies = Map.of(
@@ -267,9 +275,12 @@ public class WorkflowEngineConfiguration {
             NodeDefinitionProvider nodeDefinitionProvider,
             SnowflakeGenerator snowflakeGenerator,
             ObjectMapper objectMapper,
+            DelegationResolver delegationResolver,
             @Value("${workflow.node-id:0}") int nodeId) {
-        return new ApprovalNodeExecutor(planner, applier, nodeDefinitionProvider,
+        ApprovalNodeExecutor executor = new ApprovalNodeExecutor(planner, applier, nodeDefinitionProvider,
                 () -> snowflakeGenerator.next(nodeId), objectMapper);
+        executor.setDelegationResolver(delegationResolver);
+        return executor;
     }
 
     /**
@@ -281,8 +292,10 @@ public class WorkflowEngineConfiguration {
             PlannedActionApplier applier,
             NodeDefinitionProvider nodeDefinitionProvider,
             SnowflakeGenerator snowflakeGenerator) {
-        return approvalNodeExecutor(planner, applier, nodeDefinitionProvider, snowflakeGenerator,
-                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), 0);
+        ApprovalNodeExecutor executor = new ApprovalNodeExecutor(planner, applier, nodeDefinitionProvider,
+                () -> snowflakeGenerator.next(0),
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
+        return executor;
     }
 
     @Bean
@@ -857,7 +870,10 @@ public class WorkflowEngineConfiguration {
             InstanceFlagMapper instanceFlagMapper,
             RecallRecordStore recallRecordStore,
             RuntimeOverrideLoader runtimeOverrideLoader,
+            DelegationResolver delegationResolver,
+            TaskInstanceMapper taskInstanceMapper,
             SnowflakeGenerator snowflakeGenerator,
+            @Value("${workflow.delegation.strict-task-ownership:false}") boolean strictTaskOwnership,
             @Value("${workflow.node-id:0}") int nodeId) {
         KernelCommandSubmitter submitter = new KernelCommandSubmitter(kernel, executionTokenRepository, executionTokenCache,
                 walDispatcher, writeBuffer, pendingChangeStore,
@@ -878,6 +894,8 @@ public class WorkflowEngineConfiguration {
         submitter.setRecallRecordStore(recallRecordStore);
         submitter.setRecallRecordIdGenerator(() -> snowflakeGenerator.next(nodeId));
         submitter.setRuntimeOverrideLoader(runtimeOverrideLoader);
+        submitter.setDelegationResolver(delegationResolver, taskInstanceMapper);
+        submitter.setStrictTaskOwnership(strictTaskOwnership);
         return submitter;
     }
 

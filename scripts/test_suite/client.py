@@ -359,6 +359,9 @@ class WorkflowClient:
 
     # ==================== 任务查询 API ====================
 
+    def get_task(self, task_id: int) -> dict[str, Any]:
+        return self.assert_ok(self.request("GET", f"/api/v1/tasks/{task_id}"), f"查询任务 {task_id}")
+
     def get_tasks(self, instance_id: int) -> list[dict[str, Any]]:
         return self.assert_ok(
             self.request("GET", f"/api/v1/instances/{instance_id}/tasks"),
@@ -377,14 +380,91 @@ class WorkflowClient:
         task_id: Optional[int] = None,
         assignee_id: Optional[int] = None,
         status: Optional[int] = None,
+        include_delegated: Optional[bool] = None,
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         res = self.request(
             "GET",
             "/api/v1/tasks",
-            query={"taskId": task_id, "assigneeId": assignee_id, "status": status, "limit": limit},
+            query={
+                "taskId": task_id,
+                "assigneeId": assignee_id,
+                "status": status,
+                "includeDelegated": "true" if include_delegated else None,
+                "limit": limit,
+            },
         )
         return self.assert_ok(res, "搜索任务") or []
+
+    # ==================== 委托管理 API ====================
+
+    def create_delegation(
+        self,
+        principal_user_id: int,
+        delegate_user_id: int,
+        *,
+        process_def_id: Optional[int] = None,
+        actions: Optional[Sequence[str]] = None,
+        principal_can_act: bool = True,
+        include_in_flight_tasks: Optional[bool] = None,
+        valid_from: Optional[str] = None,
+        valid_to: Optional[str] = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "principalUserId": principal_user_id,
+            "delegateUserId": delegate_user_id,
+            "principalCanAct": principal_can_act,
+        }
+        if process_def_id is not None:
+            body["processDefId"] = process_def_id
+        if actions is not None:
+            body["actions"] = list(actions)
+        if include_in_flight_tasks is not None:
+            body["includeInFlightTasks"] = include_in_flight_tasks
+        if valid_from is not None:
+            body["validFrom"] = valid_from
+        if valid_to is not None:
+            body["validTo"] = valid_to
+        return self.assert_ok(self.request("POST", "/api/v1/delegations", body), "创建委托规则")
+
+    def list_delegations(
+        self,
+        *,
+        principal_user_id: Optional[int] = None,
+        delegate_user_id: Optional[int] = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        res = self.request(
+            "GET",
+            "/api/v1/delegations",
+            query={
+                "principalUserId": principal_user_id,
+                "delegateUserId": delegate_user_id,
+                "activeOnly": "true" if active_only else None,
+            },
+        )
+        return self.assert_ok(res, "查询委托规则") or []
+
+    def disable_delegation(self, rule_id: int) -> dict[str, Any]:
+        return self.assert_ok(self.request("POST", f"/api/v1/delegations/{rule_id}/disable", {}), f"停用委托 {rule_id}")
+
+    def list_delegation_records(
+        self,
+        *,
+        delegator_id: Optional[int] = None,
+        operator_id: Optional[int] = None,
+        delegation_rule_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        res = self.request(
+            "GET",
+            "/api/v1/delegations/records",
+            query={
+                "delegatorId": delegator_id,
+                "operatorId": operator_id,
+                "delegationRuleId": delegation_rule_id,
+            },
+        )
+        return self.assert_ok(res, "查询代理操作记录") or []
 
     def get_action_context(self, task_id: int) -> dict[str, Any]:
         return self.assert_ok(

@@ -42,6 +42,7 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                 state.advanceTaskVersion(plannedAction.taskId());
                 changeSet.getTaskChanges().add(new TaskStatusChange(
                         plannedAction.taskId(), oldStatus.code, plannedAction.taskStatus().code, expectedVersion));
+                voidDelegationPeerIfPending(state, changeSet, plannedAction.taskId());
             } else if (plannedAction.type() == PlannedActionType.MARK_TASK_LATE_VOID) {
                 changeSet.getAuditEntries().add(new AuditEntry(
                         state.getNodeId(), plannedAction.taskId(), null, "LATE_VOID", null, false));
@@ -66,7 +67,16 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                         state.getInstanceId(), plannedAction.targetNodeDefKey(), plannedAction.chainDepth()));
             } else if (plannedAction.type() == PlannedActionType.ADD_TASK) {
                 int ordinal = state.registerTask(plannedAction.newTaskId());
-                changeSet.getNewTasks().add(new NewTask(plannedAction.newTaskId(), state.getNodeId(), plannedAction.assigneeId()));
+                PlannedAction.DelegatedTaskMeta meta = plannedAction.snapshotPayload() instanceof PlannedAction.DelegatedTaskMeta m
+                        ? m : null;
+                changeSet.getNewTasks().add(new NewTask(
+                        plannedAction.newTaskId(), state.getNodeId(), plannedAction.assigneeId(),
+                        meta == null ? null : meta.delegatorId(),
+                        meta == null ? null : meta.delegationRuleId(),
+                        meta == null ? null : meta.peerTaskId()));
+                if (meta != null && meta.peerTaskId() != null && state.hasTask(meta.peerTaskId())) {
+                    state.registerDelegationPeer(plannedAction.newTaskId(), meta.peerTaskId());
+                }
                 if (ordinal < 0) {
                     throw new IllegalStateException("Invalid task ordinal");
                 }
@@ -83,10 +93,13 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                     state.advanceTaskVersion(plannedAction.taskId());
                     changeSet.getTaskChanges().add(new TaskStatusChange(
                             plannedAction.taskId(), oldStatus.code, TaskStatus.TRANSFERRED.code, expectedVersion));
+                    voidDelegationPeerIfPending(state, changeSet, plannedAction.taskId());
                 }
                 state.registerTask(plannedAction.newTaskId());
-                changeSet.getNewTasks().add(new NewTask(plannedAction.newTaskId(), state.getNodeId(), plannedAction.assigneeId()));
                 PlannedAction.TaskRelationSpec spec = (PlannedAction.TaskRelationSpec) plannedAction.snapshotPayload();
+                changeSet.getNewTasks().add(new NewTask(
+                        plannedAction.newTaskId(), state.getNodeId(), plannedAction.assigneeId(),
+                        spec.delegatorId(), spec.delegationRuleId(), null));
                 // 加签关系登记进节点状态：策略需要据此等待加签人完成后再终态。
                 if (plannedAction.type() == PlannedActionType.ADD_SIGN_TASK) {
                     state.registerAddSignRelation(plannedAction.taskId(), plannedAction.newTaskId(), spec.strategy(),
@@ -106,5 +119,18 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                 state.getInstanceId(), state.getNodeId(), changeSet.getTaskChanges().size(),
                 changeSet.getNewTasks().size(), changeSet.getNodeActivationRecords().size());
         return changeSet;
+    }
+
+    /** 方法说明：双方均可处理模式下，一方完成/转办时同步将互斥配对的另一条待办作废并写入同一 ChangeSet。 */
+    private static void voidDelegationPeerIfPending(NodeState state, ChangeSet changeSet, Long taskId) {
+        state.delegationPeerOf(taskId).ifPresent(peerId -> {
+            if (state.hasTask(peerId) && state.getStatus(peerId) == TaskStatus.PENDING) {
+                long peerExpectedVersion = state.getTaskVersion(peerId);
+                state.setStatus(peerId, TaskStatus.VOIDED);
+                state.advanceTaskVersion(peerId);
+                changeSet.getTaskChanges().add(new TaskStatusChange(
+                        peerId, TaskStatus.PENDING.code, TaskStatus.VOIDED.code, peerExpectedVersion));
+            }
+        });
     }
 }

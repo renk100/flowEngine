@@ -2,6 +2,7 @@
 package com.workflow.api.controller;
 
 import com.workflow.api.dto.ApiResponse;
+import com.workflow.delegation.DelegationForbiddenException;
 import com.workflow.instance.ProcessDefinitionDisabledException;
 import com.workflow.instance.WorkflowInstanceNotFoundException;
 import com.workflow.resolver.AmbiguousTargetException;
@@ -110,10 +111,14 @@ public class WorkflowExceptionHandler {
     }
 
     @ExceptionHandler(SecurityException.class)
-    /** 方法说明：将权限拒绝转换为 403，避免把授权失败误报为内部异常。 */
+    /** 方法说明：将权限拒绝转换为 403，委托拒绝保留可读原因，其余统一脱敏。 */
     public ResponseEntity<ApiResponse<Void>> forbidden(SecurityException error) {
+        String message = (error instanceof DelegationForbiddenException
+                && error.getMessage() != null && !error.getMessage().isBlank())
+                ? error.getMessage()
+                : "operator is not authorized";
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                .body(ApiResponse.error("WF-3403", "operator is not authorized", false));
+                .body(ApiResponse.error("WF-3403", message, false));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

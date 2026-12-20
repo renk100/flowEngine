@@ -2293,6 +2293,24 @@ class RecallServiceTest {
         @Override public int batchVoidPendingByNodesExcluding(List<?> items) { return 0; }
         /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
         @Override public int batchVoidPendingByInstances(List<Long> instanceIds) { return 0; }
+        /** 方法说明：保存委托任务的互斥配对关系（测试替身）。 */
+        @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) {
+            TaskInstanceEntity task = rows.get(taskId);
+            if (task == null) return 0;
+            task.setDelegationPeerTaskId(peerTaskId);
+            return 1;
+        }
+        /** 方法说明：批量保存委托任务的互斥配对关系（测试替身）。 */
+        @Override public int batchUpdateDelegationPeerTaskIds(List<PeerLinkUpdate> items) {
+            int updated = 0;
+            if (items == null) return 0;
+            for (PeerLinkUpdate item : items) {
+                if (item != null && item.taskId() != null && item.peerTaskId() != null) {
+                    updated += updateDelegationPeerTaskId(item.taskId(), item.peerTaskId());
+                }
+            }
+            return updated;
+        }
     }
 
     private static final class StatefulNodeAggregateMapper implements NodeAggregateMapper {

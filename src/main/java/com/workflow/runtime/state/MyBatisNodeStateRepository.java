@@ -83,6 +83,11 @@ public class MyBatisNodeStateRepository implements NodeStateRepository {
             state.setStatus(task.getId(), TaskStatus.fromCode(task.getStatus()));
             state.setTaskVersion(task.getId(), task.getVersion() == null ? 0L : task.getVersion());
         });
+        effectiveTasks.forEach(task -> {
+            if (task.getDelegationPeerTaskId() != null && state.hasTask(task.getDelegationPeerTaskId())) {
+                state.registerDelegationPeer(task.getId(), task.getDelegationPeerTaskId());
+            }
+        });
         if (taskRelationMapper != null) {
             var relations = taskRelationMapper.selectByInstanceAndNode(instanceId, nodeId);
             relations.stream()

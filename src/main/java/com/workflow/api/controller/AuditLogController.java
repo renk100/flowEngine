@@ -212,6 +212,8 @@ public class AuditLogController {
                         entity.setOpinion(entry.opinion());
                         entity.setEffective(entry.effective());
                         entity.setTraceId(cs.getTraceId() == null ? "" : cs.getTraceId());
+                        entity.setDelegatorId(entry.delegatorId());
+                        entity.setDelegationRuleId(entry.delegationRuleId());
                         entity.setCreatedAt(fallbackTime);
                         return entity;
                     });
@@ -376,7 +378,9 @@ public class AuditLogController {
                     row.getCreatedAt(),
                     nodeDefKey,
                     nodeName,
-                    assigneeId));
+                    assigneeId,
+                    row.getDelegatorId(),
+                    row.getDelegationRuleId()));
         }
         return views;
     }

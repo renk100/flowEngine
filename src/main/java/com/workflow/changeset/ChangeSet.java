@@ -158,6 +158,8 @@ public class ChangeSet {
      * <p>落库：task_relation 表批量插入（INSERT IGNORE，子任务 ID 做主键保证重放幂等）。</p>
      */
     private List<TaskRelationChange> taskRelationChanges = new ArrayList<>();
+    /** 在途任务与新派生委托配对任务的双向互斥链接变更。 */
+    private List<TaskPeerLinkChange> taskPeerLinkChanges = new ArrayList<>();
 
     // ────────────────────────────────────────────────────────────────
     // 跨节点激活
@@ -360,6 +362,7 @@ public class ChangeSet {
         auditEntries = List.copyOf(auditEntries);
         newTasks = List.copyOf(newTasks);
         taskRelationChanges = List.copyOf(taskRelationChanges);
+        taskPeerLinkChanges = List.copyOf(taskPeerLinkChanges);
         nodeActivationRecords = List.copyOf(nodeActivationRecords);
         joinArrivals = List.copyOf(joinArrivals);
         joinArrivalRemovals = List.copyOf(joinArrivalRemovals);
@@ -499,6 +502,15 @@ public class ChangeSet {
 
     /** 读取加签/转办任务关系变更。 */
     public List<TaskRelationChange> getTaskRelationChanges() { return taskRelationChanges; }
+    /** 方法说明：读取委托配对任务链接变更列表。 */
+    public List<TaskPeerLinkChange> getTaskPeerLinkChanges() { return taskPeerLinkChanges; }
+    /** 方法说明：追加委托配对任务链接变更。 */
+    public void addTaskPeerLinkChange(TaskPeerLinkChange change) {
+        assertMutable();
+        if (change != null) {
+            taskPeerLinkChanges.add(change);
+        }
+    }
 
     /** 追加加签/转办任务关系变更，必须与新任务和审计同一 WAL。 */
     public void addTaskRelationChange(TaskRelationChange change) {
@@ -747,6 +759,7 @@ public class ChangeSet {
         auditEntries.addAll(other.getAuditEntries());
         newTasks.addAll(other.getNewTasks());
         taskRelationChanges.addAll(other.getTaskRelationChanges());
+        taskPeerLinkChanges.addAll(other.getTaskPeerLinkChanges());
         nodeActivationRecords.addAll(other.getNodeActivationRecords());
         joinArrivals.addAll(other.getJoinArrivals());
         joinArrivalRemovals.addAll(other.getJoinArrivalRemovals());

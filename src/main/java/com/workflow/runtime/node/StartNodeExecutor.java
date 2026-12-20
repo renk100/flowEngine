@@ -285,8 +285,11 @@ public class StartNodeExecutor implements NodeExecutor {
         if (auditText.length() > 500) {
             auditText = auditText.substring(0, 497) + "...";
         }
+        Long delegatorId = first.getExtra().get("delegationPrincipalUserId") instanceof Number n ? n.longValue() : null;
+        Long delegationRuleId = first.getExtra().get("delegationRuleId") instanceof Number n ? n.longValue() : null;
         changeSet.getAuditEntries().add(new AuditEntry(
-                nodeId, taskId, first.getOperatorId(), ActionType.RESUBMIT.name(), auditText, true));
+                nodeId, taskId, first.getOperatorId(), ActionType.RESUBMIT.name(), auditText, true,
+                delegatorId, delegationRuleId));
         return new NodeExecutionResult(changeSet, signals);
     }
 

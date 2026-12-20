@@ -17,6 +17,9 @@ public class TaskInstanceEntity {
     private Long version;
     private LocalDateTime createdAt;
     private LocalDateTime finishedAt;
+    private Long delegatorId;
+    private Long delegationRuleId;
+    private Long delegationPeerTaskId;
 
 /** 方法说明：读取对象的 `id` 属性，向调用方提供当前运行时数据。 */
 public Long getId() { return id; }
@@ -54,4 +57,16 @@ public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; 
 public LocalDateTime getFinishedAt() { return finishedAt; }
 /** 方法说明：更新对象的 `finishedAt` 属性，保持后续处理使用最新运行时状态。 */
 public void setFinishedAt(LocalDateTime finishedAt) { this.finishedAt = finishedAt; }
+/** 方法说明：读取委托代办的原审批人 ID。 */
+public Long getDelegatorId() { return delegatorId; }
+/** 方法说明：设置委托代办的原审批人 ID。 */
+public void setDelegatorId(Long delegatorId) { this.delegatorId = delegatorId; }
+/** 方法说明：读取派发该代理任务命中的委托规则 ID。 */
+public Long getDelegationRuleId() { return delegationRuleId; }
+/** 方法说明：设置派发该代理任务命中的委托规则 ID。 */
+public void setDelegationRuleId(Long delegationRuleId) { this.delegationRuleId = delegationRuleId; }
+/** 方法说明：读取双方均可处理模式下互斥配对的对端任务 ID。 */
+public Long getDelegationPeerTaskId() { return delegationPeerTaskId; }
+/** 方法说明：设置双方均可处理模式下互斥配对的对端任务 ID。 */
+public void setDelegationPeerTaskId(Long delegationPeerTaskId) { this.delegationPeerTaskId = delegationPeerTaskId; }
 }

@@ -16,4 +16,20 @@ public interface DelegationRuleRepository {
     Optional<DelegationRule> findById(String tenantId, long ruleId);
     void save(DelegationRule rule);
     boolean disable(String tenantId, long ruleId);
+
+    /** 方法说明：查询指定委托人（原审批人）在当前时间生效的委托规则，供独占委托校验。 */
+    default List<DelegationRule> findActiveByPrincipal(String tenantId, long principalUserId, LocalDateTime now) {
+        return List.of();
+    }
+
+    /** 方法说明：按条件查询委托规则列表（租户隔离）。 */
+    default List<DelegationRule> list(String tenantId, Long principalUserId, Long delegateUserId,
+                                      Long processDefinitionId, Boolean enabled, int limit) {
+        return List.of();
+    }
+
+    /** 方法说明：重新启用已停用的委托规则。 */
+    default boolean enable(String tenantId, long ruleId) {
+        return false;
+    }
 }

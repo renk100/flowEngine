@@ -27,6 +27,10 @@ import com.workflow.definition.model.Edge;
 import com.workflow.definition.model.ExecutionGraphNode;
 import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.delegation.DelegationResolver;
+import com.workflow.delegation.DelegationRule;
+import com.workflow.tenant.TenantContext;
+import org.springframework.web.bind.annotation.RequestHeader;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessInstanceEntity;
 import com.workflow.persistence.entity.TaskInstanceEntity;
@@ -91,6 +95,13 @@ public class TaskQueryController {
     private final PendingTaskFeed pendingTaskFeed;
     /** 子流程关系 Mapper：includeSubProcess 聚合子实例任务时遍历父子边（可选注入）。 */
     private SubProcessRelationMapper subProcessRelationMapper;
+    private DelegationResolver delegationResolver;
+
+    /** 方法说明：注入单跳委托解析器（可选）——任务中心支持查询委托代办待办与独占委托锁定标记。 */
+    @Autowired(required = false)
+    public void setDelegationResolver(DelegationResolver delegationResolver) {
+        this.delegationResolver = delegationResolver;
+    }
     /** 流程定义仓库 + JSON 解析器：解析"设计图节点名称"（编译产物不含 name，需回读定义 JSON）。 */
     private ProcessDefinitionRepository definitionRepository;
     private ObjectMapper objectMapper;
@@ -343,6 +354,21 @@ public class TaskQueryController {
                 for (NewTask nt : cs.getNewTasks()) {
                     freshTaskIds.add(nt.id());
                 }
+                for (NewTask nt : cs.getNewTasks()) {
+                    TaskInstanceEntity target = byTaskId.get(nt.id());
+                    if (target == null) {
+                        continue;
+                    }
+                    if (nt.delegatorId() != null) target.setDelegatorId(nt.delegatorId());
+                    if (nt.delegationRuleId() != null) target.setDelegationRuleId(nt.delegationRuleId());
+                    if (nt.delegationPeerTaskId() != null) target.setDelegationPeerTaskId(nt.delegationPeerTaskId());
+                }
+                for (var link : cs.getTaskPeerLinkChanges()) {
+                    TaskInstanceEntity target = byTaskId.get(link.taskId());
+                    if (target != null && link.peerTaskId() != null) {
+                        target.setDelegationPeerTaskId(link.peerTaskId());
+                    }
+                }
                 // 仅在目标版本不高于变更期望版本时前进，防止旧快照回滚已更新的数据库状态
                 for (TaskStatusChange change : cs.getTaskChanges()) {
                     TaskInstanceEntity target = byTaskId.get(change.taskId());
@@ -393,7 +419,7 @@ public class TaskQueryController {
         return result;
     }
 
-    /** 方法说明：复制任务实体，避免在内存覆盖待办状态时修改原对象。 */
+    /** 方法说明：复制任务实体，避免在内存覆盖待办状态时修改原对象（保留委托派发与配对元数据）。 */
     private static TaskInstanceEntity copyTask(TaskInstanceEntity src) {
         TaskInstanceEntity copy = new TaskInstanceEntity();
         copy.setId(src.getId());
@@ -403,6 +429,9 @@ public class TaskQueryController {
         copy.setAssigneeId(src.getAssigneeId());
         copy.setStatus(src.getStatus());
         copy.setVersion(src.getVersion());
+        copy.setDelegatorId(src.getDelegatorId());
+        copy.setDelegationRuleId(src.getDelegationRuleId());
+        copy.setDelegationPeerTaskId(src.getDelegationPeerTaskId());
         copy.setCreatedAt(src.getCreatedAt());
         copy.setFinishedAt(src.getFinishedAt());
         return copy;
@@ -447,13 +476,16 @@ public class TaskQueryController {
         return null;
     }
 
-    /** 方法说明：构造尚未刷入数据库的新任务临时视图，不写入数据库。 */
+    /** 方法说明：构造尚未刷入数据库的新任务临时视图，完整携带委托元数据，不写入数据库。 */
     private static TaskInstanceEntity newTaskEntity(Long instanceId, NewTask newTask) {
         TaskInstanceEntity entity = new TaskInstanceEntity();
         entity.setId(newTask.id());
         entity.setInstanceId(instanceId);
         entity.setNodeId(newTask.nodeId());
         entity.setAssigneeId(newTask.assigneeId());
+        entity.setDelegatorId(newTask.delegatorId());
+        entity.setDelegationRuleId(newTask.delegationRuleId());
+        entity.setDelegationPeerTaskId(newTask.delegationPeerTaskId());
         entity.setStatus(0);
         entity.setVersion(0L);
         entity.setCreatedAt(LocalDateTime.now());
@@ -494,9 +526,15 @@ public class TaskQueryController {
      *
      * @param beforeId 键集游标（上一页最后一条任务 ID），空表示第一页
      */
-    /** 方法说明：按任务 ID 查询单条任务，供控台任务详情与 URL 深链打开。 */
+    /** 方法说明：按任务 ID 查询单条任务（兼容单参调用）。 */
+    public ApiResponse<TaskView> getTask(Long taskId) {
+        return getTask(taskId, null);
+    }
+
+    /** 方法说明：按任务 ID 查询单条任务，供控台任务详情与 URL 深链打开；携带 X-Operator-Id 时补充委托代办/锁定提示。 */
     @GetMapping("/tasks/{taskId}")
-    public ApiResponse<TaskView> getTask(@PathVariable Long taskId) {
+    public ApiResponse<TaskView> getTask(@PathVariable Long taskId,
+                                         @RequestHeader(value = "X-Operator-Id", required = false) Long operatorId) {
         Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
         TaskInstanceEntity task = mapper.selectById(taskId);
         if (task == null) {
@@ -507,7 +545,27 @@ public class TaskQueryController {
         }
         TaskInstanceEntity overlaid = overlayPendingStatuses(List.of(task), prePending).getFirst();
         warmNodeKeyCache(List.of(overlaid));
-        return ApiResponse.ok(toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId())));
+        TaskView view = toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId()));
+        if (overlaid.getDelegatorId() != null) {
+            // 实际代理任务的身份来自任务快照，不依赖规则当前是否仍处于生效期。
+            view = view.withDelegation(overlaid.getDelegatorId(), overlaid.getDelegationRuleId());
+        }
+        if (delegationResolver != null && operatorId != null && operatorId > 0L
+                && Objects.equals(view.status(), 0) && view.assigneeId() != null) {
+            String tenantId = TenantContext.currentOrLegacy();
+            if (Objects.equals(operatorId, view.assigneeId())) {
+                view = applyExclusiveLockIfAny(view, tenantId);
+            } else {
+                for (DelegationRule rule : delegationResolver.findActiveRulesForDelegate(tenantId, operatorId)) {
+                    if (rule.principalUserId() == view.assigneeId()
+                            && (rule.processDefinitionId() == null || Objects.equals(rule.processDefinitionId(), view.processDefId()))) {
+                        view = view.withDelegation(view.assigneeId(), rule.id());
+                        break;
+                    }
+                }
+            }
+        }
+        return ApiResponse.ok(view);
     }
 
     /**
@@ -734,13 +792,20 @@ public class TaskQueryController {
         return listByAssignee(assigneeId, status, beforeId, processDefId, null, limit);
     }
 
-    /** 方法说明：按处理人、状态、流程定义等条件查询任务列表，支持键集游标翻页与未落库变更叠加。 */
+    /** 方法说明：按条件查询任务列表（兼容 6 参旧签名，默认不包含代理待办）。 */
+    public ApiResponse<List<TaskView>> listByAssignee(Long assigneeId, Integer status, Long beforeId,
+                                                      Long processDefId, Long taskId, int limit) {
+        return listByAssignee(assigneeId, status, beforeId, processDefId, taskId, false, limit);
+    }
+
+    /** 方法说明：按处理人、状态、流程定义等条件查询任务列表，支持键集游标翻页、未落库变更叠加与单跳委托待办合并。 */
     @GetMapping("/tasks")
     public ApiResponse<List<TaskView>> listByAssignee(@RequestParam(required = false) Long assigneeId,
                                                       @RequestParam(required = false) Integer status,
                                                       @RequestParam(required = false) Long beforeId,
                                                       @RequestParam(required = false) Long processDefId,
                                                       @RequestParam(required = false) Long taskId,
+                                                      @RequestParam(defaultValue = "false") boolean includeDelegated,
                                                       @RequestParam(defaultValue = "100") int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 500));
         // 读库前先快照 PendingChangeStore：消除“SELECT 读到旧 status=0 → WriteBuffer 刷盘并 evict → overlay 读空”的 TOCTOU 窗口
@@ -772,7 +837,25 @@ public class TaskQueryController {
                     return ApiResponse.ok(List.of());
                 }
             }
-            return ApiResponse.ok(List.of(toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId()))));
+            TaskView view = toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId()));
+            String singleTenantId = TenantContext.currentOrLegacy();
+            if (overlaid.getDelegatorId() != null) {
+                view = view.withDelegation(overlaid.getDelegatorId(), overlaid.getDelegationRuleId());
+            } else if (delegationResolver != null && assigneeId != null && Objects.equals(overlaid.getStatus(), 0)
+                    && overlaid.getAssigneeId() != null) {
+                if (Objects.equals(assigneeId, overlaid.getAssigneeId())) {
+                    view = applyExclusiveLockIfAny(view, singleTenantId);
+                } else {
+                    for (DelegationRule rule : delegationResolver.findActiveRulesForDelegate(singleTenantId, assigneeId)) {
+                        if (rule.principalUserId() == overlaid.getAssigneeId()
+                                && (rule.processDefinitionId() == null || Objects.equals(rule.processDefinitionId(), view.processDefId()))) {
+                            view = view.withDelegation(overlaid.getAssigneeId(), rule.id());
+                            break;
+                        }
+                    }
+                }
+            }
+            return ApiResponse.ok(List.of(view));
         }
         // ① DB 基线：已落库任务（含历史），覆盖索引 + id 游标（beforeId）稳定翻页。
         // 按流程过滤走 process_instance JOIN；该路径不叠加 pending-feed（缺少实例级过滤依据），
@@ -786,23 +869,115 @@ public class TaskQueryController {
         if (processDefId == null) {
             mergePendingFeed(tasks, assigneeId, status, beforeId, safeLimit);
         }
-        // ③ 叠加 PendingChangeStore 状态变更（任务审批/驳回/撤回、同节点兄弟作废、实例终态作废）并按 status 二次过滤，
-        //    确保异步 WriteBuffer 刷盘窗口内 /tasks 立即呈现最新状态
+        // ② 叠加自身任务状态变更并按 status 过滤后再构建可见集合，
+        //    确保已作废（VOIDED）的配对代理任务不会屏蔽仍为待办的原任务。
         tasks = new ArrayList<>(overlayPendingStatuses(tasks, prePending));
         if (status != null) {
             tasks.removeIf(task -> !Objects.equals(task.getStatus(), status));
+        }
+        // ③ 合并“我作为代理人”生效中委托规则对应的原审批人待办任务（仅在查待办/全部时启用）
+        Map<Long, DelegationRule> delegatedRuleByTaskId = new HashMap<>();
+        String tenantId = TenantContext.currentOrLegacy();
+        if (includeDelegated && assigneeId != null && delegationResolver != null
+                && (status == null || status == 0)) {
+            List<DelegationRule> activeRules = delegationResolver.findActiveRulesForDelegate(tenantId, assigneeId);
+            Map<Long, List<DelegationRule>> rulesByPrincipal = new LinkedHashMap<>();
+            for (DelegationRule rule : activeRules) {
+                rulesByPrincipal.computeIfAbsent(rule.principalUserId(), k -> new ArrayList<>()).add(rule);
+            }
+            java.util.Set<Long> seenIds = new java.util.HashSet<>();
+            for (TaskInstanceEntity existing : tasks) {
+                if (existing.getId() != null) {
+                    seenIds.add(existing.getId());
+                }
+            }
+            List<TaskInstanceEntity> delegatedAdditions = new ArrayList<>();
+            for (Map.Entry<Long, List<DelegationRule>> entry : rulesByPrincipal.entrySet()) {
+                long principalId = entry.getKey();
+                List<DelegationRule> pRules = entry.getValue();
+                List<TaskInstanceEntity> principalTasks = new ArrayList<>(processDefId != null
+                        ? mapper.selectByProcessDefId(processDefId, principalId, 0, beforeId, safeLimit)
+                        : mapper.selectByAssignee(principalId, 0, beforeId, safeLimit));
+                if (processDefId == null) {
+                    mergePendingFeed(principalTasks, principalId, 0, beforeId, safeLimit);
+                }
+                principalTasks = new ArrayList<>(overlayPendingStatuses(principalTasks, prePending));
+                for (TaskInstanceEntity pt : principalTasks) {
+                    if (pt == null || pt.getId() == null || !Objects.equals(pt.getStatus(), 0)
+                            || seenIds.contains(pt.getId())) {
+                        continue;
+                    }
+                    // 仅当对应的配对代理任务已实际出现在当前代理人可见待办集合中时才去重跳过；
+                    // 避免对端已作废（如原审批人撤回）或归属其他旧规则代理人时漏掉有效待办。
+                    if (pt.getDelegationPeerTaskId() != null && seenIds.contains(pt.getDelegationPeerTaskId())) {
+                        continue;
+                    }
+                    Long ptDefId = pt.getProcessDefId();
+                    if (ptDefId == null && pt.getInstanceId() != null) {
+                        InstanceDefRef ref = resolveInstanceDef(pt.getInstanceId());
+                        ptDefId = ref == null ? null : ref.processDefId();
+                    }
+                    final Long resolvedDefId = ptDefId;
+                    DelegationRule matched = pRules.stream()
+                            .filter(r -> r.processDefinitionId() == null || Objects.equals(r.processDefinitionId(), resolvedDefId))
+                            .findFirst()
+                            .orElse(null);
+                    if (matched != null) {
+                        seenIds.add(pt.getId());
+                        delegatedAdditions.add(pt);
+                        delegatedRuleByTaskId.put(pt.getId(), matched);
+                    }
+                }
+            }
+            tasks.addAll(delegatedAdditions);
         }
         // 统一按 id 降序（Snowflake id 时间单调）：新任务优先输出
         List<TaskInstanceEntity> ordered = tasks.stream()
                 .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
                 .limit(safeLimit)
                 .toList();
-        // ③ 节点 key 反解：先批量预热本页涉及实例的映射（两条 IN 查询替代逐实例 N+1），
+        // ④ 节点 key 反解：先批量预热本页涉及实例的映射（两条 IN 查询替代逐实例 N+1），
         //    未覆盖的实例再走单实例缓存回源
         warmNodeKeyCache(ordered);
-        return ApiResponse.ok(ordered.stream()
-                .map(task -> toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId())))
-                .toList());
+        Map<Long, List<DelegationRule>> exclusiveCache = new HashMap<>();
+        List<TaskView> views = new ArrayList<>(ordered.size());
+        for (TaskInstanceEntity task : ordered) {
+            TaskView view = toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId()));
+            DelegationRule delRule = delegatedRuleByTaskId.get(task.getId());
+            if (task.getDelegatorId() != null) {
+                // 运行时已创建的代理任务以行元数据为准；规则停用后也要保留创建时审计归属。
+                view = view.withDelegation(task.getDelegatorId(), task.getDelegationRuleId());
+            } else if (delRule != null) {
+                view = view.withDelegation(task.getAssigneeId(), delRule.id());
+            } else if (delegationResolver != null && Objects.equals(task.getStatus(), 0) && task.getAssigneeId() != null) {
+                List<DelegationRule> exRules = exclusiveCache.computeIfAbsent(
+                        task.getAssigneeId(),
+                        pid -> delegationResolver.findActiveExclusiveRulesForPrincipal(tenantId, pid));
+                final Long viewDefId = view.processDefId();
+                DelegationRule blocking = exRules.stream()
+                        .filter(r -> r.processDefinitionId() == null || Objects.equals(r.processDefinitionId(), viewDefId))
+                        .findFirst()
+                        .orElse(null);
+                if (blocking != null) {
+                    view = view.withExclusiveLock(blocking.delegateUserId(), blocking.id());
+                }
+            }
+            views.add(view);
+        }
+        return ApiResponse.ok(views);
+    }
+
+    /** 方法说明：若任务原审批人被生效中的独占委托锁定，返回带锁定信息的视图。 */
+    private TaskView applyExclusiveLockIfAny(TaskView view, String tenantId) {
+        if (delegationResolver == null || view.assigneeId() == null) {
+            return view;
+        }
+        for (DelegationRule rule : delegationResolver.findActiveExclusiveRulesForPrincipal(tenantId, view.assigneeId())) {
+            if (rule.processDefinitionId() == null || Objects.equals(rule.processDefinitionId(), view.processDefId())) {
+                return view.withExclusiveLock(rule.delegateUserId(), rule.id());
+            }
+        }
+        return view;
     }
 
     /**

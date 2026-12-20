@@ -16,9 +16,12 @@ public class DelegationRuleEntity {
     private Long delegateUserId;
     private Long processDefId;
     private String actions;
+    private Boolean principalCanAct;
     private Boolean enabled;
     private LocalDateTime validFrom;
     private LocalDateTime validTo;
+    private LocalDateTime createdAt;
+    private LocalDateTime updatedAt;
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -32,10 +35,16 @@ public class DelegationRuleEntity {
     public void setProcessDefId(Long processDefId) { this.processDefId = processDefId; }
     public String getActions() { return actions; }
     public void setActions(String actions) { this.actions = actions; }
+    public Boolean getPrincipalCanAct() { return principalCanAct; }
+    public void setPrincipalCanAct(Boolean principalCanAct) { this.principalCanAct = principalCanAct; }
     public Boolean getEnabled() { return enabled; }
     public void setEnabled(Boolean enabled) { this.enabled = enabled; }
     public LocalDateTime getValidFrom() { return validFrom; }
     public void setValidFrom(LocalDateTime validFrom) { this.validFrom = validFrom; }
     public LocalDateTime getValidTo() { return validTo; }
     public void setValidTo(LocalDateTime validTo) { this.validTo = validTo; }
+    public LocalDateTime getCreatedAt() { return createdAt; }
+    public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
+    public LocalDateTime getUpdatedAt() { return updatedAt; }
+    public void setUpdatedAt(LocalDateTime updatedAt) { this.updatedAt = updatedAt; }
 }

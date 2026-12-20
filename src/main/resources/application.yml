@@ -165,3 +165,6 @@ workflow:
   permission:
     # 内置运行控台使用 0（审批命令）和 88（发起人）；生产环境必须通过环境变量替换为真实用户白名单。
     allowed-operator-ids: ${WORKFLOW_ALLOWED_OPERATOR_IDS:0,88}
+  delegation:
+    # 严格任务归属校验：false 时未命中委托规则仍兼容既有白名单操作人；生产建议开启 true。
+    strict-task-ownership: ${WORKFLOW_DELEGATION_STRICT_TASK_OWNERSHIP:false}

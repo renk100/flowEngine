@@ -99,6 +99,30 @@ class MyBatisDelegationRuleRepositoryTest {
         assertFalse(repo.disable("tenant-b", 10L));
     }
 
+    @Test
+    /** 方法说明：正确映射 principalCanAct（null 兼容为 true）并支持按委托人查询、列表与重新启用。 */
+    void mapsPrincipalCanActAndSupportsListAndEnable() {
+        DelegationRuleMapper mapper = mock(DelegationRuleMapper.class);
+        MyBatisDelegationRuleRepository repo = new MyBatisDelegationRuleRepository(mapper);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 10, 0);
+
+        DelegationRuleEntity exclusive = entity(5L, "tenant-a", "APPROVE", now.minusHours(1));
+        exclusive.setPrincipalCanAct(false);
+        DelegationRuleEntity legacyNull = entity(6L, "tenant-a", "", now.minusHours(1));
+        legacyNull.setPrincipalCanAct(null);
+
+        when(mapper.selectActiveByPrincipal("tenant-a", 10L, now)).thenReturn(List.of(exclusive, legacyNull));
+        List<DelegationRule> byPrincipal = repo.findActiveByPrincipal("tenant-a", 10L, now);
+        assertFalse(byPrincipal.get(0).principalCanAct());
+        assertTrue(byPrincipal.get(1).principalCanAct());
+
+        when(mapper.selectList("tenant-a", 10L, null, null, true, 50)).thenReturn(List.of(exclusive));
+        assertEquals(1, repo.list("tenant-a", 10L, null, null, true, 50).size());
+
+        when(mapper.enable("tenant-a", 5L)).thenReturn(1);
+        assertTrue(repo.enable("tenant-a", 5L));
+    }
+
     private static DelegationRuleEntity entity(long id, String tenantId, String actions, LocalDateTime from) {
         DelegationRuleEntity e = new DelegationRuleEntity();
         e.setId(id);

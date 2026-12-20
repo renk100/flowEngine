@@ -21,17 +21,46 @@ public class MyBatisDelegationRuleRepository implements DelegationRuleRepository
         this.mapper = mapper;
     }
 
-    @Override public List<DelegationRule> findActiveByDelegate(String tenantId, long delegateUserId, LocalDateTime now) {
+    @Override
+    public List<DelegationRule> findActiveByDelegate(String tenantId, long delegateUserId, LocalDateTime now) {
         return mapper.selectActiveByDelegate(tenantId, delegateUserId, now).stream().map(this::toDomain).toList();
     }
-    @Override public Optional<DelegationRule> findById(String tenantId, long ruleId) {
+
+    @Override
+    public List<DelegationRule> findActiveByPrincipal(String tenantId, long principalUserId, LocalDateTime now) {
+        return mapper.selectActiveByPrincipal(tenantId, principalUserId, now).stream().map(this::toDomain).toList();
+    }
+
+    @Override
+    public Optional<DelegationRule> findById(String tenantId, long ruleId) {
         return mapper.selectById(tenantId, ruleId).map(this::toDomain);
     }
-    @Override public void save(DelegationRule rule) {
-        if (rule.id() == null) throw new IllegalArgumentException("delegation rule id is required");
+
+    @Override
+    public List<DelegationRule> list(String tenantId, Long principalUserId, Long delegateUserId,
+                                     Long processDefinitionId, Boolean enabled, int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 500));
+        return mapper.selectList(tenantId, principalUserId, delegateUserId, processDefinitionId, enabled, safeLimit)
+                .stream().map(this::toDomain).toList();
+    }
+
+    @Override
+    public void save(DelegationRule rule) {
+        if (rule.id() == null) {
+            throw new IllegalArgumentException("delegation rule id is required");
+        }
         mapper.insert(toEntity(rule));
     }
-    @Override public boolean disable(String tenantId, long ruleId) { return mapper.disable(tenantId, ruleId) == 1; }
+
+    @Override
+    public boolean disable(String tenantId, long ruleId) {
+        return mapper.disable(tenantId, ruleId) == 1;
+    }
+
+    @Override
+    public boolean enable(String tenantId, long ruleId) {
+        return mapper.enable(tenantId, ruleId) == 1;
+    }
 
     private DelegationRule toDomain(DelegationRuleEntity entity) {
         List<ActionType> actions = entity.getActions() == null || entity.getActions().isBlank() ? List.of()
@@ -40,15 +69,24 @@ public class MyBatisDelegationRuleRepository implements DelegationRuleRepository
                         .filter(token -> !token.isEmpty())
                         .map(ActionType::valueOf)
                         .toList();
-        return new DelegationRule(entity.getId(), entity.getTenantId(), entity.getPrincipalUserId(), entity.getDelegateUserId(),
-                entity.getProcessDefId(), actions, Boolean.TRUE.equals(entity.getEnabled()), entity.getValidFrom(), entity.getValidTo());
+        boolean principalCanAct = entity.getPrincipalCanAct() == null || Boolean.TRUE.equals(entity.getPrincipalCanAct());
+        return new DelegationRule(entity.getId(), entity.getTenantId(), entity.getPrincipalUserId(),
+                entity.getDelegateUserId(), entity.getProcessDefId(), actions,
+                Boolean.TRUE.equals(entity.getEnabled()), entity.getValidFrom(), entity.getValidTo(), principalCanAct);
     }
+
     private DelegationRuleEntity toEntity(DelegationRule rule) {
         DelegationRuleEntity entity = new DelegationRuleEntity();
-        entity.setId(rule.id()); entity.setTenantId(rule.tenantId()); entity.setPrincipalUserId(rule.principalUserId());
-        entity.setDelegateUserId(rule.delegateUserId()); entity.setProcessDefId(rule.processDefinitionId());
+        entity.setId(rule.id());
+        entity.setTenantId(rule.tenantId());
+        entity.setPrincipalUserId(rule.principalUserId());
+        entity.setDelegateUserId(rule.delegateUserId());
+        entity.setProcessDefId(rule.processDefinitionId());
         entity.setActions(rule.actions().stream().map(Enum::name).collect(Collectors.joining(",")));
-        entity.setEnabled(rule.enabled()); entity.setValidFrom(rule.validFrom()); entity.setValidTo(rule.validTo());
+        entity.setPrincipalCanAct(rule.principalCanAct());
+        entity.setEnabled(rule.enabled());
+        entity.setValidFrom(rule.validFrom());
+        entity.setValidTo(rule.validTo());
         return entity;
     }
 }

@@ -7,6 +7,7 @@ const ICONS = {
   design: '<path d="M4 4h6v4H4V4Zm10 12h6v4h-6v-4ZM10 6h5v2h-5v8h5v2h-5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/>',
   play: '<path d="M8 5v14l11-7L8 5Z"/>',
   task: '<path d="M9 4h6v3H9V4Zm-2 3H5v13h14V7h-2M8 12l2 2 4-4"/>',
+  delegate: '<path d="M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-5 8c0-3 2.2-5 5-5 1.4 0 2.7.5 3.6 1.4M13 17l3-3 3 3m-3-3v7"/>',
   history: '<path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 7v5l3 2"/>',
   admin: '<path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Zm0 5v4m0 4h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -245,8 +246,9 @@ function formatNodeDisplay(log, nodeMap) {
 }
 
 function formatTimelineHeadline(log, nodeMap) {
-  const op = log.operatorId !== null && log.operatorId !== undefined && Number(log.operatorId) !== 0
+  const rawOp = log.operatorId !== null && log.operatorId !== undefined && Number(log.operatorId) !== 0
     ? `操作人 ${log.operatorId}` : '系统';
+  const op = log.delegatorId ? `${rawOp}（代理 ${log.delegatorId}）` : rawOp;
   const node = formatNodeDisplay(log, nodeMap);
   const assignee = log.assigneeId !== null && log.assigneeId !== undefined ? `办理人 ${log.assigneeId}` : '';
   const action = log.action || '';
@@ -329,7 +331,7 @@ export function renderOperationTimeline(logs = [], {
         <td class="mono">${String(seq).padStart(2, '0')}</td>
         <td>${auditActionPill(log.action)}</td>
         <td>${esc(node)}</td>
-        <td>${log.operatorId !== null && log.operatorId !== undefined && Number(log.operatorId) !== 0 ? esc(log.operatorId) : '<span class="muted">系统</span>'}</td>
+        <td>${log.operatorId !== null && log.operatorId !== undefined && Number(log.operatorId) !== 0 ? `${esc(log.operatorId)}${log.delegatorId ? ` <span class="pill info">代理 ${esc(log.delegatorId)}</span>` : ''}` : '<span class="muted">系统</span>'}</td>
         <td>${esc(log.assigneeId ?? '—')}</td>
         <td>${log.taskId ? `<button type="button" class="link-btn mono" data-task-open="${esc(log.taskId)}">${esc(log.taskId)}</button>` : '<span class="muted">—</span>'}</td>
         <td class="audit-opinion" title="${esc(log.opinion || '')}">${esc(log.opinion || '—')}</td>
@@ -355,6 +357,7 @@ export function renderOperationTimeline(logs = [], {
             ${auditActionPill(log.action)}
             <strong class="op-summary">${esc(headline)}</strong>
             ${isChild ? `<span class="id-link-group"><button type="button" class="link-btn" data-op-instance="${esc(log.instanceId)}">子实例 ${esc(log.instanceId)}</button><button type="button" class="copy-mini" data-copy="${esc(log.instanceId)}" title="复制子实例 ID" aria-label="复制子实例 ID">${icon('copy')}</button></span>` : ''}
+            ${log.delegatorId ? `<span class="pill info">委托代办${log.delegationRuleId ? ` · 规则 #${esc(log.delegationRuleId)}` : ''}</span>` : ''}
             ${log.effective === false ? '<span class="pill muted">未生效</span>' : ''}
           </div>
           <span class="op-time" title="${esc(fmtDate(log.createdAt))}">${esc(fmtDate(log.createdAt))} · ${esc(relativeTime(log.createdAt))}</span>

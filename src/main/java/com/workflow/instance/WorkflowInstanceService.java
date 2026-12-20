@@ -735,10 +735,15 @@ public class WorkflowInstanceService {
             Command command = new Command();
             command.setInstanceId(instanceId);
             command.setCommandId("start-" + instanceId);
+            // 跨分片线程传递租户上下文，保证启动时节点激活能按请求租户读取委托规则
+            String callerTenant = com.workflow.tenant.TenantContext.currentOrLegacy();
             try {
                 serialShardExecutor.submit(command, () -> {
-                    result.set(startDirect(request, instanceId, null));
-                    return true;
+                    try (com.workflow.tenant.TenantContext.Scope ignored =
+                                 com.workflow.tenant.TenantContext.open(callerTenant)) {
+                        result.set(startDirect(request, instanceId, null));
+                        return true;
+                    }
                 }).orTimeout(Constants.COMMAND_WAIT_TIMEOUT_MS,
                         TimeUnit.MILLISECONDS).join();
             } catch (CompletionException error) {
@@ -1192,6 +1197,12 @@ public class WorkflowInstanceService {
             // 初始化该节点的内存状态（注册该节点下的所有任务 ID，初始化 3-bit 任务状态位图）
             NodeState activeState = NodeState.freshInit(instanceId, nodeId, nodeDefKey, tasks.size());
             tasks.forEach(task -> activeState.registerTask(task.id()));
+            // 同步注册双方均可处理模式下的互斥委托配对关系，确保首节点立即具备配对作废与逻辑槽位去重能力
+            tasks.forEach(task -> {
+                if (task.delegationPeerTaskId() != null && activeState.hasTask(task.delegationPeerTaskId())) {
+                    activeState.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                }
+            });
 
             // 同步节点乐观锁版本号，确保后续内存 CAS 与数据库版本一致
             changeSet.getNodeStatusChanges().forEach(status ->
