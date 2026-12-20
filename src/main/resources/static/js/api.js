@@ -62,6 +62,23 @@ export function setOperatorId(value) {
   state.operatorId = clean;
 }
 
+/**
+ * 返回当前控制台租户。历史本地数据在迁移时归入 legacy，因此控制台首次打开默认访问 legacy；
+ * 已接入认证网关的部署可在登录完成后调用 setTenantId 覆盖该值。
+ */
+export function getTenantId() {
+  return localStorage.getItem('flow.tenantId') || 'legacy';
+}
+
+/** 方法说明：保存用户已选择或登录网关注入的租户，后续所有 API 请求统一携带该租户头。 */
+export function setTenantId(value) {
+  const clean = String(value ?? '').trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(clean)) {
+    throw new Error('租户标识仅支持字母、数字、下划线和连字符，长度不超过 64');
+  }
+  localStorage.setItem('flow.tenantId', clean);
+}
+
 /** 统一请求：成功返回 data；失败抛带 errorCode 的 Error。 */
 export async function api(path, options = {}) {
   const controller = new AbortController();
@@ -72,6 +89,8 @@ export async function api(path, options = {}) {
   if (operatorId !== null && operatorId !== undefined && operatorId !== '') {
     headers['X-Operator-Id'] = String(operatorId);
   }
+  // 服务端租户过滤器 fail-closed；统一在唯一 fetch 边界注入，确保所有控制台接口都不会漏传。
+  headers['X-Tenant-Id'] = getTenantId();
   try {
     const response = await fetch(API_BASE + path, {
       credentials: 'same-origin',

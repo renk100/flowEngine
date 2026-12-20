@@ -487,7 +487,8 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
             <label class="field"><span>目标人员 ID</span><input id="task-target-user" type="number" placeholder="例如 102"></label>
             <div class="row gap">
               ${actionButton('transfer', '转办', 'ghost')}
-              <select id="task-position" class="compact-select"><option value="AFTER">后加签</option><option value="BEFORE">前加签</option></select>
+              <select id="task-position" class="compact-select" aria-label="加签策略"><option value="PARALLEL">并行加签</option><option value="BEFORE">前加签（加签人先审批）</option><option value="AFTER">后加签（当前人先审批）</option></select>
+              <select id="task-reject-policy" class="compact-select" aria-label="加签拒绝处置"><option value="TERMINATE">拒绝即结束</option><option value="HANDOFF_TO_ADDER">拒绝后由加签人最终决定</option></select>
               ${actionButton('add-sign', '加签', 'ghost')}
             </div>
           </div>
@@ -667,6 +668,12 @@ function openDesignationModal(rules) {
             </div>
           </div>`;
         }
+        if (rule.candidateRestricted) {
+          return `<div class="action-card" style="padding:12px;">
+            <h4 style="margin:0 0 8px;">审批人指派：${title}${badge}</h4>
+            <p class="hint">该规则已限制为候选审批人，但目标节点当前没有配置可选人员。请返回设计器补充目标节点审批人或手工候选名单。</p>
+          </div>`;
+        }
         return `<div class="action-card" style="padding:12px;">
           <h4 style="margin:0 0 8px;">审批人指派：${title}${badge}</h4>
           <label class="field">
@@ -733,6 +740,7 @@ async function executeTaskAction(action, task, root, ctx = {}) {
   const jumpTarget = root.querySelector('#task-jump-target')?.value;
   const returnMode = root.querySelector('#task-return-mode')?.value || null;
   const position = root.querySelector('#task-position')?.value || 'AFTER';
+  const rejectPolicy = root.querySelector('#task-reject-policy')?.value || 'TERMINATE';
   if (action === 'approve') {
     const raw = root.querySelector('#task-variables')?.value.trim();
     const variables = raw ? safeJsonParse(raw) : {};
@@ -765,7 +773,10 @@ async function executeTaskAction(action, task, root, ctx = {}) {
   } else if (action === 'add-sign') {
     if (!targetUser) throw new Error('请输入加签目标人员 ID');
     await post('/api/v1/instances/' + task.instanceId + '/add-sign', {
-      commandId: commandId('add-sign'), taskId: task.id, targetAssigneeId: targetUser, position,
+      commandId: commandId('add-sign'), taskId: task.id, targetAssigneeId: targetUser,
+      // position 保留给旧服务端审计；strategy 驱动新版顺序状态机。
+      position: position === 'BEFORE' ? 'BEFORE' : 'AFTER', strategy: position,
+      rejectPolicy: position === 'PARALLEL' ? 'TERMINATE' : rejectPolicy,
     });
     success('已加签');
   } else if (action === 'reject-to-node') {

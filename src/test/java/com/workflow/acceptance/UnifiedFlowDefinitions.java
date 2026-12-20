@@ -1,4 +1,4 @@
-/** 模块说明：统一测试用例的流程定义 JSON 工厂（docs/test-plan.md 矩阵的唯一数据源）。
+/** 模块说明：统一测试用例的流程定义 JSON 工厂（docs/testing/test-plan.md 矩阵的唯一数据源）。
  * 每个参与节点至少两个处理人/目标/分支；定义 JSON 统一使用 edges 连线语法
  * （{"target":...} 无条件线 / {"trigger":"REJECT"} 驳回线 / {"condition":...} 条件线）。 */
 package com.workflow.acceptance;

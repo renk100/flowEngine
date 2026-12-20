@@ -18,23 +18,23 @@ import java.util.List;
 public interface TaskInstanceMapper {
 
     /** 方法说明：单条插入任务实例。 */
-    @Insert("INSERT INTO task_instance(id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) "
-            + "VALUES(#{id}, #{instanceId}, #{processDefId}, #{nodeId}, #{assigneeId}, #{status}, #{version}, NOW())")
+    @Insert("INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) "
+            + "VALUES(#{id}, (SELECT tenant_id FROM process_instance WHERE id=#{instanceId}), #{instanceId}, #{processDefId}, #{nodeId}, #{assigneeId}, #{status}, #{version}, NOW())")
     /** 方法说明：插入单个审批任务实例。 */
     int insert(TaskInstanceEntity entity);
 
     /** 方法说明：批量插入任务实例，一条 SQL 写入多条记录。 */
     @Insert("<script>"
-            + "INSERT INTO task_instance(id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) VALUES "
+            + "INSERT INTO task_instance(id, tenant_id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at) VALUES "
             + "<foreach collection='list' item='item' separator=','>"
-            + "(#{item.id}, #{item.instanceId}, #{item.processDefId}, #{item.nodeId}, #{item.assigneeId}, #{item.status}, #{item.version}, NOW())"
+            + "(#{item.id}, (SELECT tenant_id FROM process_instance WHERE id=#{item.instanceId}), #{item.instanceId}, #{item.processDefId}, #{item.nodeId}, #{item.assigneeId}, #{item.status}, #{item.version}, NOW())"
             + "</foreach> ON DUPLICATE KEY UPDATE id=id"
             + "</script>")
     /** 方法说明：批量插入审批任务，供 WriteBuffer 高吞吐落库。 */
     int batchInsert(@Param("list") List<TaskInstanceEntity> entities);
 
     /** 方法说明：按任务 ID 查询路由信息（instance_id + node_id）。 */
-    @Select("SELECT instance_id, node_id FROM task_instance WHERE id=#{taskId}")
+    @Select("SELECT instance_id, node_id FROM task_instance WHERE id=#{taskId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}'")
     /** 方法说明：按任务 ID 查询实例和节点路由信息。 */
     TaskInstanceEntity selectRouteInfoById(@Param("taskId") Long taskId);
 
@@ -48,11 +48,11 @@ public interface TaskInstanceMapper {
     record ActiveNodeRow(long tokenId, String currentNodeKey) { }
 
     /** 方法说明：按任务 ID 查询单条任务，供控台任务详情与深链打开。 */
-    @Select("SELECT * FROM task_instance WHERE id=#{taskId}")
+    @Select("SELECT * FROM task_instance WHERE id=#{taskId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}'")
     TaskInstanceEntity selectById(@Param("taskId") Long taskId);
 
     /** 方法说明：按节点 ID 查询全部任务。 */
-    @Select("SELECT * FROM task_instance WHERE node_id=#{nodeId}")
+    @Select("SELECT * FROM task_instance WHERE node_id=#{nodeId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}'")
     /** 方法说明：按节点查询任务，NodeState 恢复时还会二次过滤 instanceId。 */
     List<TaskInstanceEntity> selectByNodeId(@Param("nodeId") Long nodeId);
 
@@ -61,7 +61,7 @@ public interface TaskInstanceMapper {
             + "SELECT * FROM ("
             + "(SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
             + "FROM task_instance "
-            + "WHERE process_def_id = #{processDefId} "
+            + "WHERE process_def_id = #{processDefId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "<if test='assigneeId != null'>AND assignee_id = #{assigneeId} </if>"
             + "<if test='status != null'>AND status = #{status} </if>"
             + "<if test='beforeId != null'>AND id &lt; #{beforeId} </if>"
@@ -70,7 +70,7 @@ public interface TaskInstanceMapper {
             + "(SELECT t.id, t.instance_id, p.process_def_id, t.node_id, t.assignee_id, t.status, t.version, t.created_at, t.finished_at "
             + "FROM task_instance t "
             + "INNER JOIN process_instance p ON p.id = t.instance_id "
-            + "WHERE t.process_def_id IS NULL AND p.process_def_id = #{processDefId} "
+            + "WHERE t.process_def_id IS NULL AND p.process_def_id = #{processDefId} AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "<if test='assigneeId != null'>AND t.assignee_id = #{assigneeId} </if>"
             + "<if test='status != null'>AND t.status = #{status} </if>"
             + "<if test='beforeId != null'>AND t.id &lt; #{beforeId} </if>"
@@ -86,14 +86,14 @@ public interface TaskInstanceMapper {
     /** 方法说明：按任务 ID 列表批量查询任务，供审计日志等视图批量反解处理人。 */
     @Select("<script>"
             + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
-            + "FROM task_instance WHERE id IN "
+            + "FROM task_instance WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND id IN "
             + "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
             + "</script>")
     List<TaskInstanceEntity> selectByIds(@Param("ids") List<Long> ids);
 
     /** 方法说明：按流程实例查询任务，供运行控台展示待办和历史任务。 */
     @Select("SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
-            + "FROM task_instance WHERE instance_id=#{instanceId} ORDER BY created_at, id")
+            + "FROM task_instance WHERE instance_id=#{instanceId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' ORDER BY created_at, id")
     List<TaskInstanceEntity> selectByInstanceId(@Param("instanceId") Long instanceId);
 
     /** 方法说明：按处理人查询任务（我的待办/已办），status 为空则查全部。
@@ -108,7 +108,7 @@ public interface TaskInstanceMapper {
             + "<when test='status != null'>FORCE INDEX (idx_task_assignee_status_id)</when>"
             + "<otherwise>FORCE INDEX (idx_task_assignee_id)</otherwise>"
             + "</choose> "
-            + "WHERE assignee_id=#{assigneeId} "
+            + "WHERE assignee_id=#{assigneeId} AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "<if test='status != null'>AND status=#{status}</if> "
             + "<if test='beforeId != null'>AND id &lt; #{beforeId}</if> "
             + "ORDER BY id DESC LIMIT #{limit}"
@@ -121,7 +121,7 @@ public interface TaskInstanceMapper {
             + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, created_at, finished_at "
             + "FROM task_instance "
             + "<where>"
-            + "<if test='status != null'> AND status=#{status} </if>"
+            + "<if test='status != null'> AND status=#{status} </if> AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "<if test='beforeId != null'> AND id &lt; #{beforeId} </if>"
             + "</where> "
             + "ORDER BY id DESC LIMIT #{limit}"

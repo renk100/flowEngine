@@ -47,19 +47,46 @@ public record PlannedAction(
         return new PlannedAction(PlannedActionType.ADD_TASK, null, null, newTaskId, assigneeId, null, null, 0, null);
     }
 
-    /** 方法说明：创建带原任务关系的前/后加签计划动作。 */
-    public static PlannedAction addSignTask(Long parentTaskId, Long newTaskId, Long assigneeId, String position) {
+    /** 方法说明：创建带原任务关系与明确顺序策略的加签计划动作。 */
+    public static PlannedAction addSignTask(Long parentTaskId, Long newTaskId, Long assigneeId,
+                                            String position, String strategy, String rejectPolicy) {
         return new PlannedAction(PlannedActionType.ADD_SIGN_TASK, parentTaskId, null, newTaskId, assigneeId,
-                null, position, 0, new TaskRelationSpec("ADD_SIGN", position));
+                null, position, 0, new TaskRelationSpec("ADD_SIGN", position, strategy,
+                rejectPolicy, assigneeId));
+    }
+
+    /** 方法说明：兼容未传拒绝处置的新调用，默认拒绝即结束。 */
+    public static PlannedAction addSignTask(Long parentTaskId, Long newTaskId, Long assigneeId,
+                                            String position, String strategy) {
+        return addSignTask(parentTaskId, newTaskId, assigneeId, position, strategy, "TERMINATE");
+    }
+
+    /** 兼容旧调用：旧 position 不具备顺序语义，一律按并行加签执行。 */
+    public static PlannedAction addSignTask(Long parentTaskId, Long newTaskId, Long assigneeId, String position) {
+        return addSignTask(parentTaskId, newTaskId, assigneeId, position, "PARALLEL");
+    }
+
+    /** 方法说明：创建加签拒绝后的最终决定任务；该任务拥有节点终态决定权。 */
+    public static PlannedAction addSignDecisionTask(Long rejectedAddSignTaskId, Long newTaskId, Long assigneeId) {
+        return new PlannedAction(PlannedActionType.ADD_SIGN_DECISION_TASK, rejectedAddSignTaskId, null,
+                newTaskId, assigneeId, null, "FINAL_DECISION", 0,
+                new TaskRelationSpec("ADD_SIGN_DECISION", "FINAL_DECISION", "PARALLEL",
+                        "HANDOFF_TO_ADDER", assigneeId));
     }
 
     /** 方法说明：创建转办计划动作，旧任务变为 TRANSFERRED 并生成目标任务。 */
     public static PlannedAction transferTask(Long taskId, Long newTaskId, Long assigneeId) {
         return new PlannedAction(PlannedActionType.TRANSFER_TASK, taskId, null, newTaskId, assigneeId,
-                null, "AFTER", 0, new TaskRelationSpec("TRANSFER", "AFTER"));
+                null, "AFTER", 0, new TaskRelationSpec("TRANSFER", "AFTER", "PARALLEL",
+                "TERMINATE", null));
     }
 
     /** 任务关系计划动作附带的持久化关系类型和插入位置。 */
-    public record TaskRelationSpec(String relationType, String position) {
+    public record TaskRelationSpec(String relationType, String position, String strategy,
+                                   String rejectPolicy, Long decisionAssigneeId) {
+        /** 兼容旧调用，转办及旧关系均采用并行策略。 */
+        public TaskRelationSpec(String relationType, String position) {
+            this(relationType, position, "PARALLEL", "TERMINATE", null);
+        }
     }
 }

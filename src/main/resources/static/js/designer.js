@@ -21,6 +21,7 @@ const NODE_TYPES = [
 let doc = null;
 let defId = null;
 let selected = null; // {type:'node'|'edge', id}
+let subKeySearchQuery = '';
 let mode = 'select';
 let zoom = 1;
 let pan = { x: 0, y: 0 };
@@ -447,21 +448,41 @@ function renderInspector() {
   hosts.inspector.querySelectorAll('[data-select-edge]').forEach((el) => el.addEventListener('click', () => { if (edge) selectEdge(edge.id); }));
   hosts.inspector.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', () => handleInspectorAction(el.dataset.action, el)));
   hosts.inspector.querySelectorAll('[data-add-sub-key]').forEach((el) => el.addEventListener('click', () => {
+    toggleSubProcessKey(el.dataset.addSubKey);
+  }));
+  hosts.inspector.querySelectorAll('[data-clear-sub-keys]').forEach((el) => el.addEventListener('click', () => {
     commitActiveInspectorField();
     const targetNode = selected?.type === 'node' ? doc.nodes.find((n) => n.key === selected.id) : null;
-    const subKey = el.dataset.addSubKey;
-    if (!targetNode || !subKey) return;
+    if (!targetNode || !targetNode.subProcessKeys?.length) return;
     pushHistory();
-    const list = Array.isArray(targetNode.subProcessKeys) ? [...targetNode.subProcessKeys] : [];
-    const idx = list.indexOf(subKey);
-    if (idx >= 0) list.splice(idx, 1);
-    else list.push(subKey);
-    targetNode.subProcessKeys = list;
+    targetNode.subProcessKeys = [];
     dirty = true;
     syncDirtyUi();
     renderCanvas();
     renderInspector();
   }));
+  const subSearchInput = hosts.inspector.querySelector('[data-sub-search]');
+  const subPickerList = hosts.inspector.querySelector('[data-sub-picker-list]');
+  const subPickerCount = hosts.inspector.querySelector('[data-sub-picker-count]');
+  if (subPickerList) {
+    // 委托处理滚动列表点击，避免搜索重绘后丢失事件监听
+    subPickerList.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-add-sub-key]');
+      if (!btn) return;
+      toggleSubProcessKey(btn.dataset.addSubKey);
+    });
+  }
+  if (subSearchInput && subPickerList) {
+    subSearchInput.addEventListener('input', () => {
+      subKeySearchQuery = subSearchInput.value;
+      const targetNode = selected?.type === 'node' ? doc.nodes.find((n) => n.key === selected.id) : null;
+      const defsList = getPublishedSubProcessDefs();
+      const selectedSet = new Set(targetNode?.subProcessKeys || []);
+      const { html, matched, total } = renderSubPickerRows(defsList, selectedSet, subKeySearchQuery);
+      subPickerList.innerHTML = html;
+      if (subPickerCount) subPickerCount.textContent = `${matched} / ${total}`;
+    });
+  }
   hosts.inspector.querySelectorAll('[data-prop]').forEach((el) => {
     el.addEventListener('input', onInspectorInput);
     el.addEventListener('change', onInspectorChange);
@@ -647,7 +668,8 @@ function renderDesignationFields(node) {
           </select></label>
           <label class="check-row"><input type="checkbox" data-prop="designation.${idx}.required" ${rule.required ? 'checked' : ''}><span>必填</span></label>
           <label class="check-row"><input type="checkbox" data-prop="designation.${idx}.multiple" ${rule.multiple ? 'checked' : ''} ${isExclusive ? 'disabled' : ''}><span>${isExclusive ? '排他仅单选' : '允许多选'}</span></label>
-          ${!isGw ? `<label class="field span-2"><span>候选审批人 ID <em>可选，逗号分隔</em></span><input data-prop="designation.${idx}.candidateAssigneeIds" value="${esc((rule.candidateAssigneeIds || []).join(', '))}" placeholder="留空不限，例如 201, 202"></label>` : `<div class="field span-2"><span>可选分支预览</span><p class="hint" style="margin:2px 0 0;">${gwBranches.length ? gwBranches.map((e) => {
+          ${!isGw ? `<label class="field span-2"><span>手工候选审批人 ID <em>可选，逗号分隔</em></span><input data-prop="designation.${idx}.candidateAssigneeIds" value="${esc((rule.candidateAssigneeIds || []).join(', '))}" placeholder="例如 201, 202；与节点审批人候选取并集"></label>
+          <label class="check-row span-2"><input type="checkbox" data-prop="designation.${idx}.useTargetNodeAssignees" ${rule.useTargetNodeAssignees ? 'checked' : ''}><span>把目标审批节点已配置的审批人作为候选</span><small>未勾选且手工名单为空时，保持原有的自由输入模式。</small></label>` : `<div class="field span-2"><span>可选分支预览</span><p class="hint" style="margin:2px 0 0;">${gwBranches.length ? gwBranches.map((e) => {
             const dest = nodeByKey.get(e.target);
             const label = esc(dest?.name || e.target);
             const cond = e.condition ? `<code>${esc(e.condition)}</code>` : '默认分支';
@@ -659,8 +681,64 @@ function renderDesignationFields(node) {
   </div>`;
 }
 
+function getPublishedSubProcessDefs() {
+  const uniqueDefs = [];
+  const seenKeys = new Set();
+  for (const d of (state.defs || [])) {
+    if (Number(d.status) === 0 || !d.keyName || seenKeys.has(d.keyName)) continue;
+    seenKeys.add(d.keyName);
+    uniqueDefs.push(d);
+  }
+  return uniqueDefs;
+}
+
+function toggleSubProcessKey(subKey) {
+  commitActiveInspectorField();
+  const targetNode = selected?.type === 'node' ? doc.nodes.find((n) => n.key === selected.id) : null;
+  if (!targetNode || !subKey) return;
+  pushHistory();
+  const list = Array.isArray(targetNode.subProcessKeys) ? [...targetNode.subProcessKeys] : [];
+  const idx = list.indexOf(subKey);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(subKey);
+  targetNode.subProcessKeys = list;
+  dirty = true;
+  syncDirtyUi();
+  renderCanvas();
+  renderInspector();
+}
+
+function renderSubPickerRows(uniqueDefs, selectedKeys, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const filtered = q
+    ? uniqueDefs.filter((d) => String(d.keyName || '').toLowerCase().includes(q)
+      || String(d.name || '').toLowerCase().includes(q))
+    : uniqueDefs;
+  if (!filtered.length) {
+    return {
+      html: `<div class="sub-picker-empty">${uniqueDefs.length ? '未找到匹配的已发布流程' : '暂无已发布流程可选'}</div>`,
+      matched: 0,
+      total: uniqueDefs.length,
+    };
+  }
+  const html = filtered.map((d) => {
+    const active = selectedKeys.has(d.keyName);
+    const displayName = d.name || d.keyName;
+    return `<button type="button" class="sub-picker-item${active ? ' active' : ''}" data-add-sub-key="${esc(d.keyName)}" title="${esc(displayName)}（${esc(d.keyName)}）">
+      <span class="sub-picker-check">${active ? '✓' : '+'}</span>
+      <span class="sub-picker-info">
+        <strong>${esc(displayName)}</strong>
+        <code>${esc(d.keyName)}</code>
+      </span>
+      <span class="sub-picker-ver">v${esc(d.version ?? 1)}</span>
+    </button>`;
+  }).join('');
+  return { html, matched: filtered.length, total: uniqueDefs.length };
+}
+
 function renderSubprocessFields(node) {
   const mode = node.subMode || (node.subProcessStartNodeKey ? 'inline' : (node.subProcessResolver ? 'resolver' : 'instance'));
+  const waitForCompletion = node.waitForCompletion !== false;
   return `<div class="inspector-section sub"><h4>子流程配置</h4>
     <label class="field"><span>模式</span><select data-prop="subMode">
       <option value="inline" ${mode === 'inline' ? 'selected' : ''}>内联片段 · 本图节点组</option>
@@ -669,23 +747,47 @@ function renderSubprocessFields(node) {
     </select></label>
     ${mode === 'inline' ? `<label class="field"><span>子流程起始节点 Key</span><input data-prop="subProcessStartNodeKey" value="${esc(node.subProcessStartNodeKey || '')}" placeholder="例如 subStart"></label>` : ''}
     ${mode === 'instance' ? (() => {
-      const selectedKeys = new Set(node.subProcessKeys || []);
-      const uniqueDefs = [];
-      const seenKeys = new Set();
-      for (const d of (state.defs || [])) {
-        if (Number(d.status) === 0 || !d.keyName || seenKeys.has(d.keyName)) continue;
-        seenKeys.add(d.keyName);
-        uniqueDefs.push(d);
-      }
-      return `<label class="field"><span>子流程 Key（每行一个，可并行）</span><textarea data-prop="subProcessKeysText" rows="4">${esc((node.subProcessKeys || []).join('\n'))}</textarea>
-      <small>可从已发布流程中选择；自引用会递归启动，受最大深度限制。</small></label>
-      <div class="chip-row">${uniqueDefs.map((d) => {
-        const active = selectedKeys.has(d.keyName);
-        return `<button type="button" class="chip-button${active ? ' active' : ''}" data-add-sub-key="${esc(d.keyName)}" title="${esc(d.name || d.keyName)}">${active ? '✓' : '+'} ${esc(d.keyName)}</button>`;
-      }).join('')}</div>`;
+      const selectedList = Array.isArray(node.subProcessKeys) ? node.subProcessKeys : [];
+      const selectedKeys = new Set(selectedList);
+      const uniqueDefs = getPublishedSubProcessDefs();
+      const defByKey = new Map(uniqueDefs.map((d) => [d.keyName, d]));
+      const picker = renderSubPickerRows(uniqueDefs, selectedKeys, subKeySearchQuery);
+      return `<div class="sub-selected-box">
+        <div class="sub-selected-head">
+          <span>已选子流程（${selectedList.length}）</span>
+          ${selectedList.length ? '<button type="button" class="link-btn" data-clear-sub-keys>清空</button>' : ''}
+        </div>
+        ${selectedList.length ? `<div class="sub-selected-tags">${selectedList.map((key) => {
+          const def = defByKey.get(key);
+          const label = def?.name || key;
+          return `<span class="sub-tag" title="${esc(label)}（${esc(key)}）">
+            <span class="sub-tag-text">${esc(label)}</span>
+            <button type="button" class="sub-tag-remove" data-add-sub-key="${esc(key)}" aria-label="移除 ${esc(key)}">×</button>
+          </span>`;
+        }).join('')}</div>` : '<div class="sub-picker-empty compact">尚未选择子流程，请从下方搜索并点选</div>'}
+      </div>
+      <div class="sub-picker">
+        <div class="sub-picker-toolbar">
+          <input type="search" data-sub-search value="${esc(subKeySearchQuery)}" placeholder="搜索流程名称或 Key…">
+          <span class="sub-picker-count" data-sub-picker-count>${picker.matched} / ${picker.total}</span>
+        </div>
+        <div class="sub-picker-list" data-sub-picker-list>${picker.html}</div>
+      </div>
+      <details class="sub-manual-details"${selectedList.some((k) => !defByKey.has(k)) ? ' open' : ''}>
+        <summary>手动输入 / 粘贴 Key（每行一个）</summary>
+        <label class="field" style="margin-top:6px;">
+          <textarea data-prop="subProcessKeysText" rows="3" placeholder="每行填写一个流程 Key">${esc(selectedList.join('\n'))}</textarea>
+          <small>支持批量粘贴或填写尚未发布的流程 Key；自引用会递归启动，受最大深度限制。</small>
+        </label>
+      </details>`;
     })() : ''}
     ${mode === 'resolver' ? `<label class="field"><span>解析器 Bean 名</span><input data-prop="subProcessResolver" value="${esc(node.subProcessResolver || '')}" placeholder="例如 orderSubProcessResolver"></label>` : ''}
     ${mode !== 'inline' ? `<div class="form-grid">
+      <label class="field span-2"><span>执行方式</span><select data-prop="waitForCompletion">
+        <option value="true" ${waitForCompletion ? 'selected' : ''}>同步等待 · 阻塞主流程（等待子流程达标后继续）</option>
+        <option value="false" ${!waitForCompletion ? 'selected' : ''}>异步触发 · 不阻塞主流程（启动后立即流向下一节点）</option>
+      </select></label>
+      ${waitForCompletion ? `
       <label class="field"><span>完成条件</span><select data-prop="completionCondition">
         <option value="ALL" ${node.completionCondition === 'ALL' ? 'selected' : ''}>ALL · 全部完成</option>
         <option value="ANY" ${node.completionCondition === 'ANY' ? 'selected' : ''}>ANY · 任一完成</option>
@@ -699,6 +801,7 @@ function renderSubprocessFields(node) {
       </select></label>
       <label class="field span-2"><span>回写变量（每行一个）</span><textarea data-prop="writebackVariablesText" rows="3">${esc((node.writebackVariables || []).join('\n'))}</textarea></label>
       <label class="check-row span-2"><input type="checkbox" data-prop="cancelRemainingOnComplete" ${node.cancelRemainingOnComplete !== false ? 'checked' : ''}><span>达标放行后自动取消剩余未完成子流程（ANY / M_OF_N 生效）</span></label>
+      ` : `<p class="hint span-2" style="margin:0;">异步模式启动子流程后主流程立即向下流转，子流程独立运行、不阻塞主流程，也不回写主流程变量。</p>`}
     </div>` : ''}
   </div>`;
 }
@@ -734,6 +837,7 @@ function renderEdgeInspector(edge) {
 
 function selectNode(key) {
   commitActiveInspectorField();
+  if (selected?.type !== 'node' || selected?.id !== key) subKeySearchQuery = '';
   selected = { type: 'node', id: key };
   renderCanvas(); renderInspector();
 }
@@ -917,6 +1021,7 @@ function applyInspectorField(target, { rerender = true } = {}) {
           rule.targetNodeKey = pick.key;
           if (nextType === 'GATEWAY_BRANCH') {
             rule.candidateAssigneeIds = [];
+            rule.useTargetNodeAssignees = false;
             if (pick.type === 'EXCLUSIVE_GATEWAY') rule.multiple = false;
           }
         } else if (field === 'targetNodeKey') {
@@ -931,10 +1036,11 @@ function applyInspectorField(target, { rerender = true } = {}) {
             rule.type = 'GATEWAY_BRANCH';
             if (targetNode.type === 'EXCLUSIVE_GATEWAY') rule.multiple = false;
             rule.candidateAssigneeIds = [];
+            rule.useTargetNodeAssignees = false;
           } else {
             rule.type = 'ASSIGNEE';
           }
-        } else if (field === 'required' || field === 'multiple') {
+        } else if (field === 'required' || field === 'multiple' || field === 'useTargetNodeAssignees') {
           rule[field] = Boolean(target.checked);
         } else if (field === 'candidateAssigneeIds') {
           rule.candidateAssigneeIds = target.value.split(/[,\s]+/).map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v > 0);
@@ -960,6 +1066,8 @@ function applyInspectorField(target, { rerender = true } = {}) {
       if (key === 'notify') node.timeout.notify = target.checked;
       else if (key === 'afterSeconds') node.timeout.afterSeconds = Number(target.value);
       else node.timeout[key] = target.value;
+    } else if (prop === 'waitForCompletion') {
+      node.waitForCompletion = target.value !== 'false';
     } else if (prop === 'cancelRemainingOnComplete') {
       node.cancelRemainingOnComplete = Boolean(target.checked);
     } else if (['percentageThreshold', 'loopGuard', 'defaultChainDepth', 'requiredCount'].includes(prop)) {
@@ -1209,7 +1317,7 @@ function addNode(type, x, y) {
     returnPolicy: { mode: 'SEQUENTIAL', fixedTargetNodeKey: '', allowedTargetNodeKeys: [], assigneeMode: 'CONFIGURED_ASSIGNEES' },
     designationTriggerMode: 'LAST_APPROVER_ONLY',
     designations: [],
-    defaultChainDepth: 8, loopGuard: 0, subProcessKeys: [], cancelRemainingOnComplete: true, writebackVariables: [],
+    defaultChainDepth: 8, loopGuard: 0, subProcessKeys: [], waitForCompletion: true, cancelRemainingOnComplete: true, writebackVariables: [],
     multiInstanceTargets: [], edges: [],
   };
   doc.nodes.push(node);
@@ -1527,6 +1635,7 @@ function buildDefinitionJson() {
           ...(d.type === 'ASSIGNEE' && Array.isArray(d.candidateAssigneeIds) && d.candidateAssigneeIds.length
             ? { candidateAssigneeIds: d.candidateAssigneeIds.map(Number).filter((v) => Number.isFinite(v) && v > 0) }
             : {}),
+          ...(d.type === 'ASSIGNEE' && d.useTargetNodeAssignees ? { useTargetNodeAssignees: true } : {}),
         }));
       }
     }
@@ -1538,20 +1647,24 @@ function buildDefinitionJson() {
       const mode = node.subMode || (node.subProcessStartNodeKey ? 'inline' : (node.subProcessResolver ? 'resolver' : 'instance'));
       if (mode === 'inline') out.subProcessStartNodeKey = node.subProcessStartNodeKey;
       if (mode === 'instance') {
+        const waitForCompletion = node.waitForCompletion !== false;
         if (node.subProcessKeys?.length) out.subProcessKeys = [...node.subProcessKeys];
+        out.waitForCompletion = waitForCompletion;
         out.completionCondition = node.completionCondition || 'ALL';
         out.requiredCount = Number(node.requiredCount || 1);
         out.writebackVariables = [...(node.writebackVariables || [])];
         out.onErrorPolicy = node.onErrorPolicy || 'WAIT';
-        out.cancelRemainingOnComplete = node.cancelRemainingOnComplete !== false;
+        out.cancelRemainingOnComplete = waitForCompletion && node.cancelRemainingOnComplete !== false;
       }
       if (mode === 'resolver') {
+        const waitForCompletion = node.waitForCompletion !== false;
         out.subProcessResolver = node.subProcessResolver;
+        out.waitForCompletion = waitForCompletion;
         out.completionCondition = node.completionCondition || 'ALL';
         out.requiredCount = Number(node.requiredCount || 1);
         out.writebackVariables = [...(node.writebackVariables || [])];
         out.onErrorPolicy = node.onErrorPolicy || 'WAIT';
-        out.cancelRemainingOnComplete = node.cancelRemainingOnComplete !== false;
+        out.cancelRemainingOnComplete = waitForCompletion && node.cancelRemainingOnComplete !== false;
       }
     }
     if (node.type === 'MULTI_INSTANCE') out.multiInstanceTargets = [...(node.multiInstanceTargets || [])];

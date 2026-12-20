@@ -1,4 +1,4 @@
-/** 模块说明：统一测试用例矩阵（docs/test-plan.md）的真实 HTTP E2E 套件。
+/** 模块说明：统一测试用例矩阵（docs/testing/test-plan.md）的真实 HTTP E2E 套件。
  * 覆盖并行、分支、或签/会签/比例签、回签、自连、子流程、多实例、异常处理及其组合；
  * 每个参与节点至少两个处理人/目标/分支。默认关闭，显式 WORKFLOW_RUN_E2E_SUITE=true 开启。 */
 package com.workflow.acceptance;

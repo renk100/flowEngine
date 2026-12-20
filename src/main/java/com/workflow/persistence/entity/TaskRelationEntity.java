@@ -12,6 +12,12 @@ public class TaskRelationEntity {
     private Long childTaskId;
     private String relationType;
     private String position;
+    /** 新版三种加签策略；历史记录为空时按 PARALLEL 解释。 */
+    private String strategy;
+    /** 加签被拒绝后的处置策略。 */
+    private String rejectPolicy;
+    /** 最终决定任务的候选处理人（原加签人）。 */
+    private Long decisionAssigneeId;
     private LocalDateTime createdAt;
 
     /** 方法说明：获取任务关系主键。 */
@@ -42,6 +48,18 @@ public class TaskRelationEntity {
     public String getPosition() { return position; }
     /** 方法说明：设置加签位置。 */
     public void setPosition(String position) { this.position = position; }
+    /** 方法说明：获取加签顺序策略。 */
+    public String getStrategy() { return strategy; }
+    /** 方法说明：设置加签顺序策略。 */
+    public void setStrategy(String strategy) { this.strategy = strategy; }
+    /** 方法说明：获取加签拒绝处置策略。 */
+    public String getRejectPolicy() { return rejectPolicy; }
+    /** 方法说明：设置加签拒绝处置策略。 */
+    public void setRejectPolicy(String rejectPolicy) { this.rejectPolicy = rejectPolicy; }
+    /** 方法说明：获取最终决定任务处理人。 */
+    public Long getDecisionAssigneeId() { return decisionAssigneeId; }
+    /** 方法说明：设置最终决定任务处理人。 */
+    public void setDecisionAssigneeId(Long decisionAssigneeId) { this.decisionAssigneeId = decisionAssigneeId; }
     /** 方法说明：获取创建时间。 */
     public LocalDateTime getCreatedAt() { return createdAt; }
     /** 方法说明：设置创建时间。 */

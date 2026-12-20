@@ -837,6 +837,32 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
 .chip-button { border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); padding: 3px 8px; color: var(--muted); font-size: 10px; }
 .chip-button:hover { border-color: var(--primary); color: var(--primary); }
+.sub-selected-box { border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); padding: 7px 8px; display: flex; flex-direction: column; gap: 6px; }
+.sub-selected-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.sub-selected-tags { display: flex; flex-wrap: wrap; gap: 5px; max-height: 84px; overflow-y: auto; }
+.sub-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--line)); background: color-mix(in srgb, var(--primary) 10%, var(--surface)); color: var(--text); border-radius: 999px; padding: 2px 6px 2px 8px; font-size: 11px; }
+.sub-tag-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.sub-tag-remove { border: 0; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.sub-tag-remove:hover { color: var(--danger); }
+.sub-picker { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); overflow: hidden; display: flex; flex-direction: column; }
+.sub-picker-toolbar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--surface-2); }
+.sub-picker-toolbar input[type="search"] { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 11.5px; background: var(--surface); color: var(--text); }
+.sub-picker-count { font-size: 10.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sub-picker-list { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; }
+.sub-picker-item { display: flex; align-items: center; gap: 7px; width: 100%; border: 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent); background: transparent; color: var(--text); padding: 6px 8px; text-align: left; cursor: pointer; }
+.sub-picker-item:last-child { border-bottom: 0; }
+.sub-picker-item:hover { background: var(--surface-2); }
+.sub-picker-item.active { background: color-mix(in srgb, var(--primary) 10%, var(--surface)); }
+.sub-picker-check { width: 16px; height: 16px; flex: 0 0 16px; border-radius: 4px; border: 1px solid var(--line); display: inline-flex; align-items: center; justify-content: center; font-size: 10px; color: var(--muted); background: var(--surface-2); }
+.sub-picker-item.active .sub-picker-check { border-color: var(--primary); background: var(--primary); color: #fff; }
+.sub-picker-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sub-picker-info strong { font-size: 11.5px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-picker-info code { font-size: 10px; color: var(--muted); background: transparent; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-picker-ver { font-size: 10px; color: var(--muted); flex: 0 0 auto; }
+.sub-picker-empty { padding: 14px 10px; text-align: center; font-size: 11px; color: var(--muted); }
+.sub-picker-empty.compact { padding: 4px 2px; text-align: left; }
+.sub-manual-details { border: 1px dashed var(--line); border-radius: 8px; padding: 6px 8px; background: var(--surface-2); }
+.sub-manual-details > summary { cursor: pointer; font-size: 11px; color: var(--muted); user-select: none; }
 .edge-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .edge-summary > div { border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--surface-2); }
 .edge-summary span { display: block; color: var(--muted); font-size: 10px; }

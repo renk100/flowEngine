@@ -8,6 +8,8 @@ import java.time.LocalDateTime;
  */
 public class ProcessDefinitionEntity {
     private Long id;
+    /** 所属租户；共享表模式下流程定义的一级隔离键。 */
+    private String tenantId;
     private String keyName;
     private String name;
     private int version;
@@ -54,6 +56,8 @@ public class ProcessDefinitionEntity {
     public void setId(Long id) {
         this.id = id;
     }
+    public String getTenantId() { return tenantId; }
+    public void setTenantId(String tenantId) { this.tenantId = tenantId; }
 
     /** 方法说明：获取流程定义 Key。 */
     public String getKeyName() {

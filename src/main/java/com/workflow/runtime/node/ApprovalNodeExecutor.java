@@ -16,6 +16,8 @@ import com.workflow.common.enums.ReturnMode;
 import com.workflow.common.enums.TimeoutAction;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.ActionType;
+import com.workflow.common.enums.AddSignStrategy;
+import com.workflow.common.enums.AddSignRejectPolicy;
 import com.workflow.common.enums.NodeStatus;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.model.DesignationRuleConfig;
@@ -112,7 +114,8 @@ public class ApprovalNodeExecutor implements NodeExecutor {
     private record ActionPlan(List<PlannedAction> actions,
                               String parentReturnInstanceStatus,
                               List<ReturnRouteChange> returnRouteChanges,
-                              Map<Long, String> resolvedReturnModes) {
+                              Map<Long, String> resolvedReturnModes,
+                              Set<Long> handoffRejectTaskIds) {
     }
 
     /** 方法说明：执行审批节点命令批次，并输出 ChangeSet 与 Kernel 调度信号。
@@ -159,9 +162,35 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 effectiveCommands.add(timeout);
             }
         }
-        // ⑤ 核心：Planner 在 NodeState 副本上评估签核策略（会签/或签/比例签），
-        //    产出任务终态、节点终态、以及可能的目标节点激活计划动作
-        if (!effectiveCommands.isEmpty()) {
+        List<Command> finalDecisionCommands = effectiveCommands.stream()
+                .filter(item -> item.getTaskId() != null && command.nodeState().isAddSignDecisionTask(item.getTaskId()))
+                .toList();
+        if (finalDecisionCommands.size() > 1) {
+            throw new IllegalArgumentException("only one add-sign final decision may be handled in a command batch");
+        }
+        // ⑤ 最终决定任务不再交给普通会签/或签策略：它拥有当前节点的明确终态决定权。
+        if (!finalDecisionCommands.isEmpty()) {
+            if (effectiveCommands.size() != 1) {
+                throw new IllegalArgumentException("add-sign final decision cannot be mixed with other approval actions");
+            }
+            Command decision = finalDecisionCommands.getFirst();
+            NodeStatus terminalStatus = decision.getAction() == ActionType.APPROVE
+                    ? NodeStatus.APPROVED : NodeStatus.REJECTED;
+            decision.getExtra().put("addSignFinalDecision", true);
+            plannedActions.add(PlannedAction.markTaskDone(decision.getTaskId(),
+                    terminalStatus == NodeStatus.APPROVED ? TaskStatus.APPROVED : TaskStatus.REJECTED));
+            plannedActions.add(PlannedAction.terminateNode(terminalStatus));
+            appendTerminalRouteActions(plannedActions, command, nodeDef, terminalStatus);
+        } else if (!actionPlan.handoffRejectTaskIds().isEmpty()) {
+            // 创建最终决定任务的同一批次只落任务状态，不允许普通签核策略提前结束节点。
+            for (Command item : effectiveCommands) {
+                if (!actionPlan.handoffRejectTaskIds().contains(item.getTaskId())) {
+                    plannedActions.add(PlannedAction.markTaskDone(item.getTaskId(),
+                            item.getAction() == ActionType.APPROVE ? TaskStatus.APPROVED : TaskStatus.REJECTED));
+                }
+            }
+        // ⑥ 核心：Planner 在 NodeState 副本上评估常规会签/或签/比例签。
+        } else if (!effectiveCommands.isEmpty()) {
             plannedActions.addAll(planner.plan(command.nodeState(), effectiveCommands, nodeDef,
                     command.compiledDefinition()));
         }
@@ -526,8 +555,9 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                         "designation rule for " + rule.targetNodeKey() + " at node " + sourceNodeKey
                                 + " only allows a single assignee");
             }
-            Set<Long> candidates = rule.candidateAssigneeIds().isEmpty()
-                    ? Set.of() : new HashSet<>(rule.candidateAssigneeIds());
+            Set<Long> candidates = resolveDesignationCandidates(rule, compiledDef);
+            boolean candidateRestricted = rule.useTargetNodeAssignees()
+                    || !rule.candidateAssigneeIds().isEmpty();
             List<String> normalized = new ArrayList<>(distinct.size());
             for (String raw : distinct) {
                 long uid;
@@ -539,7 +569,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 if (uid <= 0) {
                     throw new IllegalArgumentException("designated assigneeId must be positive: " + raw);
                 }
-                if (!candidates.isEmpty() && !candidates.contains(uid)) {
+                if (candidateRestricted && !candidates.contains(uid)) {
                     throw new IllegalArgumentException(
                             "designated assigneeId " + uid + " is not in allowed candidates for " + rule.targetNodeKey());
                 }
@@ -582,6 +612,20 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                     "designation rule for gateway " + rule.targetNodeKey() + " only allows a single branch");
         }
         return distinct;
+    }
+
+    /**
+     * 方法说明：合并动态指派候选来源。手工候选与目标节点静态审批人取并集；
+     * 两者都未启用时返回空集合，保持历史“可输入任意合法用户 ID”的语义。
+     */
+    private Set<Long> resolveDesignationCandidates(DesignationRuleConfig rule,
+                                                    CompiledDefinition compiledDef) {
+        Set<Long> candidates = new HashSet<>(rule.candidateAssigneeIds());
+        if (rule.useTargetNodeAssignees() && compiledDef != null && compiledDef.graph() != null) {
+            compiledDef.graph().node(rule.targetNodeKey())
+                    .ifPresent(target -> candidates.addAll(target.assigneeIds()));
+        }
+        return Set.copyOf(candidates);
     }
 
     /** 方法说明：解析命令 extra 中的动态指派输入，兼容 DesignationInput 对象与 Map 结构。 */
@@ -687,11 +731,19 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 ? null : item.getOpinion().trim();
         String summary = null;
         // 转办/加签/退回/跳审生成对应动作摘要，随后与原始意见拼接
-        if (action == ActionType.TRANSFER && item.getTargetAssigneeId() != null) {
+        if (Boolean.TRUE.equals(item.getExtra().get("addSignFinalDecision"))) {
+            summary = "加签最终决定：" + (action == ActionType.APPROVE ? "通过" : "拒绝");
+        } else if (action == ActionType.TRANSFER && item.getTargetAssigneeId() != null) {
             summary = "转办给处理人 " + item.getTargetAssigneeId();
         } else if (action == ActionType.ADD_SIGN && item.getTargetAssigneeId() != null) {
-            String pos = String.valueOf(item.getExtra().getOrDefault("position", "AFTER"));
-            summary = ("BEFORE".equalsIgnoreCase(pos) ? "前加签" : "后加签")
+            AddSignStrategy strategy = AddSignStrategy.parse(
+                    String.valueOf(item.getExtra().getOrDefault("addSignStrategy", "PARALLEL")));
+            String label = switch (strategy) {
+                case BEFORE -> "前加签";
+                case AFTER -> "后加签";
+                case PARALLEL -> "并行加签";
+            };
+            summary = label
                     + "处理人 " + item.getTargetAssigneeId();
         } else if (action == ActionType.REJECT_TO_NODE
                 && item.getTargetNodeDefKey() != null && !item.getTargetNodeDefKey().isBlank()) {
@@ -754,6 +806,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         List<PlannedAction> plannedActions = new ArrayList<>();
         List<ReturnRouteChange> returnRouteChanges = new ArrayList<>();
         Map<Long, String> resolvedReturnModes = new HashMap<>();
+        Set<Long> handoffRejectTaskIds = new HashSet<>();
         String parentReturnInstanceStatus = null;
         for (Command item : command.commands()) {
             ActionType action = item.getAction();
@@ -769,9 +822,40 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 if (!position.equals("BEFORE") && !position.equals("AFTER")) {
                     throw new IllegalArgumentException("position must be BEFORE or AFTER");
                 }
+                AddSignStrategy strategy = AddSignStrategy.parse(
+                        String.valueOf(item.getExtra().getOrDefault("addSignStrategy", "PARALLEL")));
+                AddSignRejectPolicy rejectPolicy = AddSignRejectPolicy.parse(
+                        String.valueOf(item.getExtra().getOrDefault("addSignRejectPolicy", "TERMINATE")));
+                if (action == ActionType.ADD_SIGN && rejectPolicy == AddSignRejectPolicy.HANDOFF_TO_ADDER) {
+                    if (strategy == AddSignStrategy.PARALLEL) {
+                        throw new IllegalArgumentException("HANDOFF_TO_ADDER requires BEFORE or AFTER add-sign strategy");
+                    }
+                    if (command.nodeState().hasHandoffAddSignForParent(sourceTaskId)) {
+                        throw new IllegalArgumentException("only one HANDOFF_TO_ADDER add-sign is allowed for the same source task");
+                    }
+                }
                 plannedActions.add(action == ActionType.ADD_SIGN
-                        ? PlannedAction.addSignTask(sourceTaskId, newTaskId, targetAssignee, position)
+                        ? PlannedAction.addSignTask(sourceTaskId, newTaskId, targetAssignee, position,
+                        strategy.name(), rejectPolicy.name())
                         : PlannedAction.transferTask(sourceTaskId, newTaskId, targetAssignee));
+            } else if (action == ActionType.REJECT && item.getTaskId() != null) {
+                command.nodeState().handoffForRejectedTask(item.getTaskId()).ifPresent(handoff -> {
+                    if (taskIdGenerator == null) {
+                        throw new IllegalStateException("task generator is required for add-sign final decision");
+                    }
+                    long finalDecisionTaskId = taskIdGenerator.getAsLong();
+                    plannedActions.add(PlannedAction.markTaskDone(item.getTaskId(), TaskStatus.REJECTED));
+                    if (handoff.supersededTaskId() != item.getTaskId()
+                            && command.nodeState().getStatus(handoff.supersededTaskId()) == TaskStatus.PENDING) {
+                        plannedActions.add(PlannedAction.markTaskDone(handoff.supersededTaskId(), TaskStatus.VOIDED));
+                    }
+                    plannedActions.add(PlannedAction.addSignDecisionTask(handoff.rejectedAddSignTaskId(),
+                            finalDecisionTaskId, handoff.decisionAssigneeId()));
+                    handoffRejectTaskIds.add(item.getTaskId());
+                    log.info("加签拒绝转交最终决定 instanceId={} nodeId={} rejectedTaskId={} decisionTaskId={} assigneeId={}",
+                            command.nodeState().getInstanceId(), command.nodeState().getNodeId(), item.getTaskId(),
+                            finalDecisionTaskId, handoff.decisionAssigneeId());
+                });
             } else if (action == ActionType.JUMP_TO_NODE || action == ActionType.REJECT_TO_NODE) {
                 boolean isParentReturn = item.getExtra().containsKey(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET);
                 String targetKey = item.getTargetNodeDefKey() == null ? null : item.getTargetNodeDefKey().trim();
@@ -846,7 +930,24 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 plannedActions.add(PlannedAction.terminateNode(NodeStatus.VOIDED));
             }
         }
-        return new ActionPlan(plannedActions, parentReturnInstanceStatus, returnRouteChanges, resolvedReturnModes);
+        return new ActionPlan(plannedActions, parentReturnInstanceStatus, returnRouteChanges,
+                resolvedReturnModes, Set.copyOf(handoffRejectTaskIds));
+    }
+
+    /** 方法说明：最终决定任务结束节点后，沿普通审批节点相同的通过/驳回路由继续执行。 */
+    private void appendTerminalRouteActions(List<PlannedAction> plannedActions, NodeExecutionCommand command,
+                                            ExecutionGraphNode nodeDef, NodeStatus terminalStatus) {
+        if (command.compiledDefinition() == null) {
+            return;
+        }
+        if (terminalStatus == NodeStatus.REJECTED) {
+            RouteTableReader.rejectTarget(nodeDef.nodeDefKey(), command.compiledDefinition().routeTable())
+                    .ifPresent(target -> plannedActions.add(PlannedAction.activateTargetNode(target, nodeDef.defaultChainDepth())));
+            return;
+        }
+        for (String target : RouteTableReader.passTargets(nodeDef.nodeDefKey(), command.compiledDefinition().routeTable())) {
+            plannedActions.add(PlannedAction.activateTargetNode(target, nodeDef.defaultChainDepth()));
+        }
     }
 
     /** 方法说明：运行时校验退回目标不是当前节点、存在且类型合法、位于白名单内且为已流转过的历史节点。 */
@@ -929,6 +1030,10 @@ public class ApprovalNodeExecutor implements NodeExecutor {
             if (status != TaskStatus.PENDING) {
                 throw new WorkflowNodeTerminalException(
                         "workflow task is already completed, taskId=" + taskId + ", status=" + status);
+            }
+            if (!command.nodeState().canActOnTask(taskId)) {
+                throw new WorkflowNodeTerminalException(
+                        "task is waiting for add-sign dependency, taskId=" + taskId);
             }
             if (!seenTaskIds.add(taskId)) {
                 throw new WorkflowNodeTerminalException(

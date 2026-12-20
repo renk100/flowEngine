@@ -9,7 +9,7 @@ RUN mvn -q -B -DskipTests package
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /build/target/*.jar app.jar
-# WAL 目录挂载点：生产建议挂复制盘（见 docs/multi-node-deployment.md §5）
+# WAL 目录挂载点：生产建议挂复制盘（见 docs/operations/multi-node-deployment.md §5）
 VOLUME ["/app/data"]
 EXPOSE 8080
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]

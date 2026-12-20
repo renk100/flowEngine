@@ -52,6 +52,18 @@ public final class NodeStateHydrator {
                     state.setTaskVersion(change.taskId(), change.expectedVersion() + 1L);
                 }
             });
+            pending.getTaskRelationChanges().forEach(relation -> {
+                if (!Objects.equals(nodeId, pending.getNodeId())
+                        || !state.hasTask(relation.parentTaskId()) || !state.hasTask(relation.childTaskId())) {
+                    return;
+                }
+                if ("ADD_SIGN".equals(relation.relationType())) {
+                    state.registerAddSignRelation(relation.parentTaskId(), relation.childTaskId(), relation.strategy(),
+                            relation.rejectPolicy(), relation.decisionAssigneeId());
+                } else if ("ADD_SIGN_DECISION".equals(relation.relationType())) {
+                    state.registerAddSignDecisionRelation(relation.parentTaskId(), relation.childTaskId());
+                }
+            });
             for (var nodeChange : pending.getNodeStatusChanges()) {
                 Long targetNodeId = nodeChange.nodeId() != null ? nodeChange.nodeId() : pending.getNodeId();
                 if (Objects.equals(nodeId, targetNodeId)) {

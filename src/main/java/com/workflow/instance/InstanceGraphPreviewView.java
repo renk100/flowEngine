@@ -97,6 +97,7 @@ public record InstanceGraphPreviewView(
      * @param waitingCount        仍在运行/等待中的数量
      * @param remainingRequired   距离放行主流程还需等待的子流程数量
      * @param children            全部子流程明细列表
+     * @param waitForCompletion   是否同步等待子流程完成（false 为异步触发不阻塞主流程）
      */
     public record SubProcessNodeSummary(
             String completionCondition,
@@ -105,11 +106,25 @@ public record InstanceGraphPreviewView(
             int completedCount,
             int waitingCount,
             int remainingRequired,
-            List<SubProcessChildSnapshot> children) {
+            List<SubProcessChildSnapshot> children,
+            boolean waitForCompletion) {
 
         /** 方法说明：将可空的子流程明细列表规范化为不可变列表。 */
         public SubProcessNodeSummary {
             children = children == null ? List.of() : List.copyOf(children);
+        }
+
+        /** 兼容 7 参构造器：默认同步等待子流程完成。 */
+        public SubProcessNodeSummary(
+                String completionCondition,
+                int requiredCount,
+                int totalCount,
+                int completedCount,
+                int waitingCount,
+                int remainingRequired,
+                List<SubProcessChildSnapshot> children) {
+            this(completionCondition, requiredCount, totalCount, completedCount,
+                    waitingCount, remainingRequired, children, true);
         }
     }
 

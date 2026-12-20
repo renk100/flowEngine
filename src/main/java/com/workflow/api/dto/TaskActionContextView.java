@@ -48,6 +48,8 @@ public record TaskActionContextView(
             boolean required,
             boolean multiple,
             List<Long> candidateAssigneeIds,
+            boolean useTargetNodeAssignees,
+            boolean candidateRestricted,
             List<GatewayBranchOption> gatewayBranches,
             List<String> currentValues) {
     }

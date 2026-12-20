@@ -72,6 +72,12 @@
             <groupId>com.github.ben-manes.caffeine</groupId>
             <artifactId>caffeine</artifactId>
         </dependency>
+        <!-- LMAX Disruptor 4.x 基于 VarHandle（无 sun.misc.Unsafe），为分片 drain 任务提供有界环形缓冲区。 -->
+        <dependency>
+            <groupId>com.lmax</groupId>
+            <artifactId>disruptor</artifactId>
+            <version>4.0.0</version>
+        </dependency>
         <!-- MyBatis 将运行时持久化接口映射到 MySQL。 -->
         <dependency>
             <groupId>org.mybatis.spring.boot</groupId>

@@ -3,6 +3,12 @@
  */
 package com.workflow.runtime.worker;
 
+import com.lmax.disruptor.BlockingWaitStrategy;
+import com.lmax.disruptor.EventHandler;
+import com.lmax.disruptor.RingBuffer;
+import com.lmax.disruptor.TimeoutException;
+import com.lmax.disruptor.dsl.Disruptor;
+import com.lmax.disruptor.dsl.ProducerType;
 import com.workflow.api.dto.Command;
 import com.workflow.common.Constants;
 import com.workflow.runtime.ownership.ShardOwnership;
@@ -23,6 +29,7 @@ import com.workflow.runtime.kernel.WorkflowInstanceTerminalException;
 import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
 import com.workflow.runtime.ownership.InstanceNotLocalException;
 import com.workflow.runtime.recall.RecallNotAllowedException;
+import com.workflow.tenant.TenantContext;
 
 
 /**
@@ -116,7 +123,13 @@ public class SerialShardExecutor implements AutoCloseable {
      * 一个 Worker 执行 drainOne 时会阻塞在 action.get()（WAL fsync ~4ms），
      * 期间其他 Worker 可以处理其他分片的命令——这就是"不同实例并行"。
      */
-    private final ExecutorService executor;
+    private final Disruptor<ShardDrainEvent> disruptor;
+
+    /** 多生产者有界环形缓冲区；HTTP 线程通过 tryPublishEvent 快速背压。 */
+    private final RingBuffer<ShardDrainEvent> drainRingBuffer;
+
+    /** 默认容量必须为 2 的幂，既能承受突发又不会退化成无界内存队列。 */
+    private static final int DEFAULT_RING_BUFFER_SIZE = 65_536;
 
     /**
      * 分片注册表：shardKey → SerialShard。
@@ -169,11 +182,18 @@ public class SerialShardExecutor implements AutoCloseable {
      */
     public SerialShardExecutor(ShardOwnership ownership, int workerCount, int queueCapacity,
                            int instanceCommandQuota, EngineMetrics metrics) {
+        this(ownership, workerCount, queueCapacity, instanceCommandQuota, metrics, DEFAULT_RING_BUFFER_SIZE);
+    }
+
+    /** 方法说明：创建指定 RingBuffer 容量的执行池；容量必须是 2 的幂。 */
+    public SerialShardExecutor(ShardOwnership ownership, int workerCount, int queueCapacity,
+                               int instanceCommandQuota, EngineMetrics metrics, int ringBufferSize) {
         if (ownership == null) {
             throw new IllegalArgumentException("ownership is required");
         }
-        if (workerCount <= 0 || queueCapacity <= 0 || instanceCommandQuota <= 0) {
-            throw new IllegalArgumentException("workerCount, queueCapacity and instanceCommandQuota must be positive");
+        if (workerCount <= 0 || queueCapacity <= 0 || instanceCommandQuota <= 0 || !isPowerOfTwo(ringBufferSize)) {
+            throw new IllegalArgumentException("workerCount, queueCapacity and instanceCommandQuota must be positive; "
+                    + "ringBufferSize must be a positive power of two");
         }
         this.ownership = ownership;
         this.queueCapacity = queueCapacity;
@@ -186,12 +206,22 @@ public class SerialShardExecutor implements AutoCloseable {
             thread.setDaemon(true);   // 守护线程：JVM 退出时不阻塞
             return thread;
         };
-        // 固定线程池：32 个 Worker，不会动态扩缩
-        // 每个 Worker 的生命周期：从 executor 队列取 drainOne 任务 → 执行 → 取下一个 → 循环
-        this.executor = new ThreadPoolExecutor(workerCount, workerCount,
-                5L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(50_0000),
-                factory);
+        // RingBuffer 取代原有 LinkedBlockingQueue：固定容量、预分配事件槽位、多个 HTTP 生产者可并发发布。
+        // Disruptor 4.0 移除了 WorkHandler/WorkerPool，按序号取模确保每条 drain 任务恰好由唯一 Worker 执行并清槽。
+        this.disruptor = new Disruptor<>(ShardDrainEvent::new, ringBufferSize, factory,
+                ProducerType.MULTI, new BlockingWaitStrategy());
+        @SuppressWarnings("unchecked")
+        EventHandler<ShardDrainEvent>[] workers = new EventHandler[workerCount];
+        for (int index = 0; index < workerCount; index++) {
+            final int workerIndex = index;
+            workers[index] = (event, seq, endOfBatch) -> {
+                if (Math.floorMod(seq, workerCount) == workerIndex) {
+                    event.runAndClear();
+                }
+            };
+        }
+        disruptor.handleEventsWith(workers);
+        this.drainRingBuffer = disruptor.start();
     }
 
     // ------------------------------------------------------------------
@@ -254,7 +284,14 @@ public class SerialShardExecutor implements AutoCloseable {
         // ---- ④ 入队 + 触发调度 ----
         // 把 command + action 包装成 CommandExecutionQueue 放入分片队列
         // enqueue 内部会调 scheduleDrain() 尝试让 Worker 来取
-        CompletableFuture<Boolean> result = shard.enqueue(CommandExecutionQueue.of(command, action));
+        // Disruptor Worker 与 HTTP 线程不同，必须显式捕获租户并在执行动作前恢复，不能依赖 ThreadLocal 自动继承。
+        String tenantId = TenantContext.currentOrLegacy();
+        Supplier<Boolean> tenantScopedAction = () -> {
+            try (TenantContext.Scope ignored = TenantContext.open(tenantId)) {
+                return action.get();
+            }
+        };
+        CompletableFuture<Boolean> result = shard.enqueue(CommandExecutionQueue.of(command, tenantScopedAction));
 
         // 记录接受/拒绝指标
         if (result.isCompletedExceptionally()) {
@@ -307,17 +344,23 @@ public class SerialShardExecutor implements AutoCloseable {
     @Override
     public void close() {
         accepting.set(false);
-        executor.shutdown();
         try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-                var dropped = executor.shutdownNow();
-                dropped.forEach(task -> log.error("分片 Worker 强制停止，未执行任务将由 WAL 恢复 taskType={}",
-                        task.getClass().getSimpleName()));
-            }
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            executor.shutdownNow();
+            disruptor.shutdown(10, TimeUnit.SECONDS);
+        } catch (TimeoutException error) {
+            log.error("分片 RingBuffer 优雅停止超时，未执行任务将由 WAL 恢复 queued={}", queuedCount());
+            disruptor.halt();
+            failQueuedShards(error);
         }
+    }
+
+    /** 方法说明：强制停止后将尚在分片队列中的命令显式失败，避免调用方无限等待。 */
+    private void failQueuedShards(Throwable error) {
+        shards.values().forEach(shard -> shard.failPending(error));
+    }
+
+    /** 方法说明：校验 Disruptor 要求的正整数 2 的幂容量。 */
+    private static boolean isPowerOfTwo(int value) {
+        return value > 0 && (value & (value - 1)) == 0;
     }
 
     /**
@@ -452,18 +495,27 @@ public class SerialShardExecutor implements AutoCloseable {
                 return;
             }
             try {
-                // 把 drainOne 提交给 32 个共享 Worker 之一的任务队列
-                // Worker 空闲时立即执行；全忙时在 executor 内部排队等待
-                executor.execute(this::drainOne);
-            } catch (RuntimeException error) {
-                // 极端情况：executor 已 shutdown（close() 被调用）
-                // 回滚 scheduled 标志，并从队列取出全部命令标记失败
-                scheduled.set(false);
-                CommandExecutionQueue task;
-                while ((task = queue.poll()) != null) {
-                    totalQueued.decrementAndGet();
-                    task.result().completeExceptionally(error);
+                Runnable drainTask = this::drainOne;
+                boolean published = drainRingBuffer.tryPublishEvent(
+                        (ShardDrainEvent event, long sequence, Runnable runnable) -> event.setRunnable(runnable), drainTask);
+                if (published) {
+                    return;
                 }
+                throw new RejectedExecutionException("shard drain RingBuffer is full shardKey=" + shardKey);
+            } catch (RuntimeException error) {
+                scheduled.set(false);
+                failPending(error);
+                log.warn("分片 drain 发布被拒绝 shardKey={} ringRemainingCapacity={}",
+                        shardKey, drainRingBuffer.remainingCapacity());
+            }
+        }
+
+        /** 方法说明：清空尚未被 drain 的命令并完成其 Future，供发布失败和强制停机复用。 */
+        private void failPending(Throwable error) {
+            CommandExecutionQueue task;
+            while ((task = queue.poll()) != null) {
+                totalQueued.decrementAndGet();
+                task.result().completeExceptionally(error);
             }
         }
 

@@ -35,7 +35,7 @@ class ReturnAndDesignationCompilerTest {
                       "key": "a", "type": "APPROVAL", "strategy": "COUNTERSIGN", "assignees": [101, 102],
                       "designationTriggerMode": "EVERY_APPROVER",
                       "designations": [
-                        { "targetNodeKey": "b", "type": "ASSIGNEE", "required": true, "multiple": true, "candidateAssigneeIds": [201, 202, 203] },
+                        { "targetNodeKey": "b", "type": "ASSIGNEE", "required": true, "multiple": true, "candidateAssigneeIds": [201, 202, 203], "useTargetNodeAssignees": true },
                         { "targetNodeKey": "gw1", "type": "GATEWAY_BRANCH", "required": true, "multiple": false }
                       ],
                       "edges": [{ "target": "gw1" }]
@@ -77,6 +77,7 @@ class ReturnAndDesignationCompilerTest {
         assertTrue(nodeA.designations().get(0).required());
         assertTrue(nodeA.designations().get(0).multiple());
         assertEquals(List.of(201L, 202L, 203L), nodeA.designations().get(0).candidateAssigneeIds());
+        assertTrue(nodeA.designations().get(0).useTargetNodeAssignees());
         assertEquals(DesignationType.GATEWAY_BRANCH, nodeA.designations().get(1).type());
 
         ExecutionGraphNode nodeB = def.graph().node("b").orElseThrow();

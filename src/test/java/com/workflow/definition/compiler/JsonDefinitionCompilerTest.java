@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -406,5 +407,26 @@ class JsonDefinitionCompilerTest {
         DefinitionCompileException ex = assertThrows(DefinitionCompileException.class,
                 () -> new JsonDefinitionCompiler().compileArtifacts(invalidJson));
         assertTrue(ex.getMessage().contains("unknown recallStrategy"));
+    }
+
+    /** 方法说明：验证子流程节点 waitForCompletion 缺省为 true，显式配置 false 时正确编译为异步不阻塞模式。 */
+    @Test
+    void parsesSubProcessWaitForCompletionFlag() {
+        String json = """
+                {
+                  "processDefId": 403,
+                  "version": 1,
+                  "startNodeKey": "start",
+                  "nodes": [
+                    {"key":"start","type":"START","edges":[{"target":"syncSub"}]},
+                    {"key":"syncSub","type":"SUBPROCESS","subProcessKeys":["childA"],"edges":[{"target":"asyncSub"}]},
+                    {"key":"asyncSub","type":"SUBPROCESS","subProcessKeys":["childB"],"waitForCompletion":false,"edges":[{"target":"end"}]},
+                    {"key":"end","type":"END","edges":[]}
+                  ]
+                }
+                """;
+        CompiledDefinition compiled = new JsonDefinitionCompiler().compileArtifacts(json);
+        assertTrue(compiled.graph().node("syncSub").orElseThrow().subProcessConfig().waitForCompletion());
+        assertFalse(compiled.graph().node("asyncSub").orElseThrow().subProcessConfig().waitForCompletion());
     }
 }

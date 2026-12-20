@@ -71,6 +71,7 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                     throw new IllegalStateException("Invalid task ordinal");
                 }
             } else if (plannedAction.type() == PlannedActionType.ADD_SIGN_TASK
+                    || plannedAction.type() == PlannedActionType.ADD_SIGN_DECISION_TASK
                     || plannedAction.type() == PlannedActionType.TRANSFER_TASK) {
                 if (plannedAction.taskId() == null || plannedAction.newTaskId() == null || plannedAction.assigneeId() == null) {
                     throw new IllegalArgumentException("task relation plannedAction requires source, target and assignee");
@@ -88,11 +89,15 @@ public class DefaultPlannedActionApplier implements PlannedActionApplier {
                 PlannedAction.TaskRelationSpec spec = (PlannedAction.TaskRelationSpec) plannedAction.snapshotPayload();
                 // 加签关系登记进节点状态：策略需要据此等待加签人完成后再终态。
                 if (plannedAction.type() == PlannedActionType.ADD_SIGN_TASK) {
-                    state.registerAddSignRelation(plannedAction.taskId(), plannedAction.newTaskId(), spec.position());
+                    state.registerAddSignRelation(plannedAction.taskId(), plannedAction.newTaskId(), spec.strategy(),
+                            spec.rejectPolicy(), spec.decisionAssigneeId());
+                } else if (plannedAction.type() == PlannedActionType.ADD_SIGN_DECISION_TASK) {
+                    state.registerAddSignDecisionRelation(plannedAction.taskId(), plannedAction.newTaskId());
                 }
                 changeSet.addTaskRelationChange(new TaskRelationChange(
                         plannedAction.newTaskId(), plannedAction.taskId(), plannedAction.newTaskId(),
-                        spec.relationType(), spec.position()));
+                        spec.relationType(), spec.position(), spec.strategy(),
+                        spec.rejectPolicy(), spec.decisionAssigneeId()));
             } else {
                 throw new IllegalStateException("Unhandled plannedAction type: " + plannedAction.type());
             }

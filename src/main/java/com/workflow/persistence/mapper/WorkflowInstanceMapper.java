@@ -23,9 +23,9 @@ import java.time.LocalDateTime;
 public interface WorkflowInstanceMapper {
 
     @Insert("""
-            INSERT INTO process_instance(id, process_def_id, process_def_version, status, started_by, business_key, variables,
+            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, variables,
                                          parent_process_instance_id, parent_activity_id, sub_process_depth, started_at, finished_at)
-            VALUES(#{id}, #{processDefId}, #{processDefVersion}, #{status}, #{startedBy}, #{businessKey}, #{variablesJson},
+            VALUES(#{id}, #{tenantId}, #{processDefId}, #{processDefVersion}, #{status}, #{startedBy}, #{businessKey}, #{variablesJson},
                    #{parentProcessInstanceId}, #{parentActivityId}, #{subProcessDepth}, #{startedAt}, #{finishedAt})
             ON DUPLICATE KEY UPDATE id = id
             """)
@@ -34,11 +34,11 @@ public interface WorkflowInstanceMapper {
 
     @Insert("""
             <script>
-            INSERT INTO process_instance(id, process_def_id, process_def_version, status, started_by, business_key, variables,
+            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, variables,
                                          parent_process_instance_id, parent_activity_id, sub_process_depth, started_at, finished_at)
             VALUES
             <foreach collection='list' item='item' separator=','>
-            (#{item.id}, #{item.processDefId}, #{item.processDefVersion}, #{item.status}, #{item.startedBy}, #{item.businessKey}, #{item.variablesJson},
+            (#{item.id}, #{item.tenantId}, #{item.processDefId}, #{item.processDefVersion}, #{item.status}, #{item.startedBy}, #{item.businessKey}, #{item.variablesJson},
              #{item.parentProcessInstanceId}, #{item.parentActivityId}, #{item.subProcessDepth}, #{item.startedAt}, #{item.finishedAt})
             </foreach>
             ON DUPLICATE KEY UPDATE id = id
@@ -97,7 +97,7 @@ public interface WorkflowInstanceMapper {
                    sub_process_depth AS subProcessDepth,
                    started_at AS startedAt, finished_at AS finishedAt
             FROM process_instance
-            WHERE id = #{instanceId}
+            WHERE id = #{instanceId} AND tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
             """)
     /** 方法说明：按实例 ID 查询流程定义绑定、状态和变量基线。 */
     Optional<ProcessInstanceEntity> findInstanceById(@Param("instanceId") Long instanceId);
@@ -110,7 +110,7 @@ public interface WorkflowInstanceMapper {
                    sub_process_depth AS subProcessDepth,
                    started_at AS startedAt, finished_at AS finishedAt
             FROM process_instance
-            WHERE business_key = #{businessKey}
+            WHERE business_key = #{businessKey} AND tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
             LIMIT 1
             """)
     /** 方法说明：按客户端传入的唯一业务幂等键查询已创建的流程实例。 */
@@ -120,7 +120,7 @@ public interface WorkflowInstanceMapper {
             <script>
             SELECT id, business_key AS businessKey
             FROM process_instance
-            WHERE business_key IN
+            WHERE tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND business_key IN
             <foreach collection='businessKeys' item='key' open='(' separator=',' close=')'>#{key}</foreach>
             </script>
             """)
@@ -132,7 +132,7 @@ public interface WorkflowInstanceMapper {
             <script>
             SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
                    status, started_by AS startedBy, started_at AS startedAt, finished_at AS finishedAt
-            FROM process_instance WHERE id IN
+            FROM process_instance WHERE tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND id IN
             <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>
             </script>
             """)
@@ -146,7 +146,7 @@ public interface WorkflowInstanceMapper {
                    sub_process_depth AS subProcessDepth,
                    started_at AS startedAt, finished_at AS finishedAt
             FROM process_instance
-            WHERE process_def_id = #{processDefId}
+            WHERE process_def_id = #{processDefId} AND tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
             ORDER BY started_at DESC, id DESC
             LIMIT 200
             """)
@@ -161,7 +161,7 @@ public interface WorkflowInstanceMapper {
                    sub_process_depth AS subProcessDepth,
                    started_at AS startedAt, finished_at AS finishedAt
             FROM process_instance
-            WHERE parent_process_instance_id = #{parentInstanceId}
+            WHERE parent_process_instance_id = #{parentInstanceId} AND tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
             ORDER BY started_at, id
             """)
     /** 方法说明：按父流程实例查询全部子流程实例，供父子关联查询与执行轨迹追踪。 */
@@ -170,7 +170,7 @@ public interface WorkflowInstanceMapper {
     @Select("""
             SELECT instance_id AS instanceId, node_id AS nodeId, node_def_key AS nodeDefKey, status, activated_at AS activatedAt
             FROM current_nodes
-            WHERE instance_id = #{instanceId}
+            WHERE instance_id = #{instanceId} AND EXISTS (SELECT 1 FROM process_instance p WHERE p.id=current_nodes.instance_id AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}')
             ORDER BY node_id
             """)
     /** 方法说明：查询实例全部当前活动节点。 */
@@ -180,7 +180,7 @@ public interface WorkflowInstanceMapper {
             SELECT id, instance_id AS instanceId, from_node_def_key AS fromNodeDefKey, to_node_def_key AS toNodeDefKey,
                    transition_type AS transitionType, trigger_lsn AS triggerLsn, occurred_at AS occurredAt
             FROM node_transition_log
-            WHERE instance_id = #{instanceId}
+            WHERE instance_id = #{instanceId} AND EXISTS (SELECT 1 FROM process_instance p WHERE p.id=node_transition_log.instance_id AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}')
             ORDER BY occurred_at ASC, trigger_lsn ASC, id ASC
             """)
     /** 方法说明：查询实例节点流转记录，按发生时间与 LSN 升序排列（避免 nanoTime 与 Snowflake ID 混排倒置）。 */

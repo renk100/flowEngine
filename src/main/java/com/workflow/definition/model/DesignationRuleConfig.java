@@ -12,14 +12,16 @@ import java.util.List;
  * @param type                 指派类型（ASSIGNEE / GATEWAY_BRANCH）
  * @param required             是否必填
  * @param multiple             是否允许多选（排他网关强制为 false）
- * @param candidateAssigneeIds 审批人指派时的可选候选人 ID 白名单；空表示不限制
+ * @param candidateAssigneeIds 审批人指派时手工维护的候选人 ID 白名单；空表示不限制
+ * @param useTargetNodeAssignees 是否把目标审批节点配置的审批人并入候选范围
  */
 public record DesignationRuleConfig(
         String targetNodeKey,
         DesignationType type,
         boolean required,
         boolean multiple,
-        List<Long> candidateAssigneeIds) {
+        List<Long> candidateAssigneeIds,
+        boolean useTargetNodeAssignees) {
 
     /** 方法说明：规范化目标节点 Key 与指派类型，并清洗候选人 ID 列表。 */
     public DesignationRuleConfig {
@@ -30,5 +32,11 @@ public record DesignationRuleConfig(
                 .filter(id -> id != null && id > 0)
                 .distinct()
                 .toList();
+    }
+
+    /** 兼容历史定义：旧版只有手工候选人，缺省不引用目标节点审批人。 */
+    public DesignationRuleConfig(String targetNodeKey, DesignationType type, boolean required,
+                                 boolean multiple, List<Long> candidateAssigneeIds) {
+        this(targetNodeKey, type, required, multiple, candidateAssigneeIds, false);
     }
 }

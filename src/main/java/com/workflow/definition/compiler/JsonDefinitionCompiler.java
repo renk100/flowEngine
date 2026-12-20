@@ -246,7 +246,8 @@ public class JsonDefinitionCompiler {
                     type,
                     Boolean.TRUE.equals(doc.required),
                     Boolean.TRUE.equals(doc.multiple),
-                    doc.candidateAssigneeIds));
+                    doc.candidateAssigneeIds,
+                    Boolean.TRUE.equals(doc.useTargetNodeAssignees)));
         }
         return List.copyOf(rules);
     }
@@ -308,6 +309,7 @@ public class JsonDefinitionCompiler {
                     "requiredCount must be >= 1 for M_OF_N completion: " + node.key);
         }
         boolean cancelRemaining = node.cancelRemainingOnComplete == null || node.cancelRemainingOnComplete;
+        boolean waitForCompletion = node.waitForCompletion == null || node.waitForCompletion;
         return new SubProcessNodeConfig(
                 node.subProcessKeys == null ? List.of() : node.subProcessKeys,
                 node.subProcessResolver,
@@ -315,7 +317,8 @@ public class JsonDefinitionCompiler {
                 requiredCount,
                 node.writebackVariables == null ? List.of() : node.writebackVariables,
                 onError,
-                cancelRemaining);
+                cancelRemaining,
+                waitForCompletion);
     }
 
     /** 方法说明：解析完成条件枚举，非法值直接拒绝编译。 */
@@ -479,6 +482,8 @@ public class JsonDefinitionCompiler {
         public Integer requiredCount;
         /** 达标放行后是否自动取消剩余未完成子流程（默认 true，仅 ANY / M_OF_N 场景生效）。 */
         public Boolean cancelRemainingOnComplete;
+        /** 是否等待子流程完成（默认 true 阻塞主流程；false 为异步触发不阻塞主流程）。 */
+        public Boolean waitForCompletion;
         /** 子流程完成后回写父流程的变量名列表（仅 SUBPROCESS 节点使用）。 */
         public List<String> writebackVariables;
         /** 子流程异常终止策略：WAIT/CONTINUE/TERMINATE_PARENT（默认 WAIT）。 */
@@ -533,5 +538,7 @@ public class JsonDefinitionCompiler {
         public Boolean multiple;
         /** 候选审批人 ID 白名单（仅 ASSIGNEE 类型适用）。 */
         public List<Long> candidateAssigneeIds;
+        /** 审批人指派候选池是否追加目标审批节点的静态审批人。 */
+        public Boolean useTargetNodeAssignees;
     }
 }

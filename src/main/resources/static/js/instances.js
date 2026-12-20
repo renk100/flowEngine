@@ -588,22 +588,29 @@ function renderNodePopoverHtml(node, ctx) {
   if (nodeType === 'SUBPROCESS') {
     const sub = pNode?.subProcessSummary;
     if (sub && Array.isArray(sub.children) && sub.children.length) {
-      const condText = sub.completionCondition === 'ANY' ? '任一完成(ANY)'
-        : ((sub.completionCondition === 'M_OF_N' || sub.completionCondition === 'N_OF_M') ? `满 ${sub.requiredCount} 个完成(M_OF_N)` : '全部完成(ALL)');
+      const isAsync = sub.waitForCompletion === false;
+      const condText = isAsync
+        ? '异步触发（不阻塞主流程）'
+        : (sub.completionCondition === 'ANY' ? '任一完成(ANY)'
+          : ((sub.completionCondition === 'M_OF_N' || sub.completionCondition === 'N_OF_M') ? `满 ${sub.requiredCount} 个完成(M_OF_N)` : '全部完成(ALL)'));
+      const progressText = isAsync
+        ? `已触发 ${sub.totalCount} 个 · 已完成 ${sub.completedCount}/${sub.totalCount}`
+        : `完成 ${sub.completedCount}/${sub.totalCount}${sub.remainingRequired > 0 ? ` · 还需等 ${sub.remainingRequired} 个` : ' · 已放行'}`;
       return `${header}
         <div class="popover-badges">
           <span class="pill muted">${esc(condText)}</span>
-          <span class="pill ${sub.remainingRequired > 0 ? 'todo' : 'ok'}">完成 ${sub.completedCount}/${sub.totalCount}${sub.remainingRequired > 0 ? ` · 还需等 ${sub.remainingRequired} 个` : ' · 已放行'}</span>
+          <span class="pill ${!isAsync && sub.remainingRequired > 0 ? 'todo' : 'ok'}">${esc(progressText)}</span>
         </div>
         <div class="popover-section">
           <div class="popover-section-title"><span>子流程实例列表（${sub.children.length}）</span></div>
           <div class="popover-sub-list">${sub.children.map((child) => {
             const pTasks = Array.isArray(child.pendingTasks) ? child.pendingTasks : [];
+            const isChildRunning = ['CREATED', 'RUNNING', 'ACTIVE', 'WAITING', 'JOINING'].includes(String(child.status || '').toUpperCase());
             return `<div class="popover-sub-card ${child.blockingParent ? 'is-blocking' : ''}">
               <div class="popover-sub-head">
                 <strong>${esc(child.childProcessName || child.childProcessKey || child.childProcessDefId || '子流程')}</strong>
                 <div class="row gap">
-                  ${child.blockingParent ? '<span class="popover-blocking-tag">⏳ 等待中 · 阻塞主流程</span>' : ''}
+                  ${child.blockingParent ? '<span class="popover-blocking-tag">⏳ 等待中 · 阻塞主流程</span>' : (isAsync && isChildRunning ? '<span class="pill muted">异步运行中</span>' : '')}
                   <span class="pill ${child.status === 'COMPLETED' ? 'ok' : (child.status === 'RECALLED' || child.status === 'CANCELED') ? 'muted' : 'running'}">${esc(child.status)}</span>
                 </div>
               </div>

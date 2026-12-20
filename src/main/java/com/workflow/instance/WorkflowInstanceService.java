@@ -44,6 +44,7 @@ import com.workflow.writebuffer.AsyncPipelineCommitter;
 import com.workflow.writebuffer.MyBatisStorageSink;
 import com.workflow.writebuffer.MySqlGroupCommitter;
 import com.workflow.runtime.worker.SerialShardExecutor;
+import com.workflow.tenant.TenantContext;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.identity.PermissionPolicy;
 import org.slf4j.Logger;
@@ -964,7 +965,7 @@ public class WorkflowInstanceService {
             startupChangeSet.setInstanceStartChange(new InstanceStartChange(
                     instanceId, request.processDefId(), request.definitionVersion(), request.startedBy(),
                     "RUNNING", request.variables(), now, rootTokenId,
-                    parentInstanceId, parentActivityId, subProcessDepth, request.businessKey()));
+                    parentInstanceId, parentActivityId, subProcessDepth, request.businessKey(), TenantContext.currentOrLegacy()));
             // (b) 当前停留的活动节点记录 (对应 current_nodes 表)
             startupChangeSet.setCurrentNodeChange(new CurrentNodeChange(
                     instanceId, rootTokenId, currentToken.currentNodeKey(), "ACTIVE", now));

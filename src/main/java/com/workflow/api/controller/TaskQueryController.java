@@ -633,13 +633,20 @@ public class TaskQueryController {
                                 condByTarget.getOrDefault(tKey, "")));
                     }
                 }
+                // 前端弹窗只需要最终可选名单：手工候选与目标节点静态审批人合并后返回。
+                java.util.LinkedHashSet<Long> candidates = new java.util.LinkedHashSet<>(rule.candidateAssigneeIds());
+                if (rule.useTargetNodeAssignees() && compiledDef != null && compiledDef.graph() != null) {
+                    compiledDef.graph().node(targetKey).ifPresent(target -> candidates.addAll(target.assigneeIds()));
+                }
                 designationRuleViews.add(new DesignationRuleView(
                         targetKey,
                         nodeNames.getOrDefault(targetKey, targetKey),
                         rule.type().name(),
                         rule.required(),
                         rule.multiple(),
-                        rule.candidateAssigneeIds(),
+                        List.copyOf(candidates),
+                        rule.useTargetNodeAssignees(),
+                        rule.useTargetNodeAssignees() || !rule.candidateAssigneeIds().isEmpty(),
                         branches,
                         latestDesignations.getOrDefault(targetKey, List.of())));
             }

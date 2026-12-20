@@ -34,6 +34,10 @@ public class PercentageSignStrategy implements SignStrategy {
                 state.setStatus(command.getTaskId(), TaskStatus.REJECTED);
             }
         }
+        // 前加签驳回是前置条件失败，不受比例阈值影响，必须直接结束当前节点。
+        if (state.hasRejectedBeforeAddSignTask()) {
+            return StrategyResult.terminate(NodeStatus.REJECTED);
+        }
         double ratio = (double) state.doneCount(TaskStatus.APPROVED) / Math.max(1, state.getTaskCount());
         // 与会签/或签一致：存在未完成的加签任务时不得提前终态，否则加签人会被绕过
         if (ratio >= threshold && !state.hasPendingAddSignTask()) {

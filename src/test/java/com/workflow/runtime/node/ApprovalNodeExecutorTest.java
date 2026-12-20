@@ -6,6 +6,13 @@ import com.workflow.common.enums.ActionType;
 import com.workflow.common.enums.NodeStatus;
 import com.workflow.common.enums.SignStrategyType;
 import com.workflow.common.enums.TimeoutAction;
+import com.workflow.common.enums.DesignationTriggerMode;
+import com.workflow.common.enums.DesignationType;
+import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.RecallStrategy;
+import com.workflow.common.enums.ReturnAssigneeMode;
+import com.workflow.common.enums.ReturnMode;
+import com.workflow.api.dto.DesignationInput;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.model.Edge;
 import com.workflow.definition.model.ExecutionGraph;
@@ -13,7 +20,11 @@ import com.workflow.definition.model.ExecutionGraphNode;
 import com.workflow.definition.model.JoinDependency;
 import com.workflow.definition.model.RouteTable;
 import com.workflow.definition.model.TimeoutPolicy;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.ReturnPolicyConfig;
+import com.workflow.definition.model.SubProcessNodeConfig;
 import com.workflow.runtime.applier.DefaultPlannedActionApplier;
+import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
 import com.workflow.runtime.model.ExecutionToken;
 import com.workflow.runtime.planner.ApprovalPlanner;
 import com.workflow.runtime.planner.strategy.CountersignStrategy;
@@ -26,6 +37,9 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ApprovalNodeExecutorTest {
 
@@ -172,6 +186,190 @@ class ApprovalNodeExecutorTest {
         assertEquals(1, result.changeSet().getTaskRelationChanges().size());
         assertEquals("ADD_SIGN", result.changeSet().getTaskRelationChanges().getFirst().relationType());
         assertEquals("BEFORE", result.changeSet().getTaskRelationChanges().getFirst().position());
+        assertEquals("PARALLEL", result.changeSet().getTaskRelationChanges().getFirst().strategy(),
+                "旧 position 不应改变历史并行加签语义");
+    }
+
+    @Test
+    /** 方法说明：前加签必须由加签人先通过，随后才允许原审批人操作。 */
+    void beforeAddSignBlocksParentUntilChildApproves() {
+        NodeExecutor executor = addSignExecutor(902L);
+        NodeState state = NodeState.freshInit(1001L, 11L, "approve", 1);
+        state.registerTask(901L);
+        executeAddSign(executor, state, "BEFORE");
+
+        assertFalse(state.canActOnTask(901L));
+        assertTrue(state.canActOnTask(902L));
+        assertThrows(WorkflowNodeTerminalException.class,
+                () -> executeApproval(executor, state, 901L));
+
+        executeApproval(executor, state, 902L);
+        assertTrue(state.canActOnTask(901L));
+        NodeExecutionResult completed = executeApproval(executor, state, 901L);
+        assertEquals(NodeStatus.APPROVED, completed.changeSet().getNodeStatusChange().newStatus());
+    }
+
+    @Test
+    /** 方法说明：后加签必须由原审批人先通过，随后才允许加签人操作并完成节点。 */
+    void afterAddSignBlocksChildUntilParentApproves() {
+        NodeExecutor executor = addSignExecutor(902L);
+        NodeState state = NodeState.freshInit(1001L, 11L, "approve", 1);
+        state.registerTask(901L);
+        executeAddSign(executor, state, "AFTER");
+
+        assertTrue(state.canActOnTask(901L));
+        assertFalse(state.canActOnTask(902L));
+        assertThrows(WorkflowNodeTerminalException.class,
+                () -> executeApproval(executor, state, 902L));
+
+        NodeExecutionResult parentResult = executeApproval(executor, state, 901L);
+        assertEquals(null, parentResult.changeSet().getNodeStatusChange());
+        assertTrue(state.canActOnTask(902L));
+        NodeExecutionResult completed = executeApproval(executor, state, 902L);
+        assertEquals(NodeStatus.APPROVED, completed.changeSet().getNodeStatusChange().newStatus());
+    }
+
+    @Test
+    /** 方法说明：前加签拒绝转交时，原任务作废并由原加签人通过新的最终决定任务收口节点。 */
+    void beforeAddSignRejectCanHandoffToAdderForFinalDecision() {
+        NodeExecutor executor = handoffExecutor(902L, 903L);
+        NodeState state = NodeState.freshInit(1001L, 11L, "approve", 1);
+        state.registerTask(901L);
+        executeAddSign(executor, state, "BEFORE", "HANDOFF_TO_ADDER");
+
+        NodeExecutionResult handoff = executeReject(executor, state, 902L);
+        assertEquals(1, handoff.changeSet().getNewTasks().size());
+        assertEquals(903L, handoff.changeSet().getNewTasks().getFirst().id());
+        assertEquals(com.workflow.common.enums.TaskStatus.VOIDED, state.getStatus(901L));
+        assertTrue(state.isAddSignDecisionTask(903L));
+        assertTrue(state.canActOnTask(903L));
+
+        NodeExecutionResult completed = executeApproval(executor, state, 903L);
+        assertEquals(NodeStatus.APPROVED, completed.changeSet().getNodeStatusChange().newStatus());
+    }
+
+    @Test
+    /** 方法说明：后加签场景当前人拒绝可转交，最终决定人拒绝才结束节点并走拒绝结果。 */
+    void afterAddSignRejectCanHandoffToAdderForFinalDecision() {
+        NodeExecutor executor = handoffExecutor(902L, 903L);
+        NodeState state = NodeState.freshInit(1001L, 11L, "approve", 1);
+        state.registerTask(901L);
+        executeAddSign(executor, state, "AFTER", "HANDOFF_TO_ADDER");
+
+        NodeExecutionResult handoff = executeReject(executor, state, 901L);
+        assertEquals(com.workflow.common.enums.TaskStatus.VOIDED, state.getStatus(902L));
+        assertTrue(state.isAddSignDecisionTask(903L));
+        assertTrue(state.canActOnTask(903L));
+
+        NodeExecutionResult completed = executeReject(executor, state, 903L);
+        assertEquals(NodeStatus.REJECTED, completed.changeSet().getNodeStatusChange().newStatus());
+    }
+
+    @Test
+    /**
+     * 方法说明：最终决定通过必须与普通审批完整叠加：写入动态指派、消费直送退回路由，
+     * 且直送退回优先级高于节点默认出线，避免加签能力绕开既有的退回/指派语义。
+     */
+    void finalDecisionComposesWithDesignationAndDirectReturn() {
+        ExecutionGraphNode approve = new ExecutionGraphNode(
+                "approve", NodeType.APPROVAL, SignStrategyType.COUNTERSIGN, 1.0, 8,
+                null, List.of(), List.of(), 0, TimeoutPolicy.disabled(), SubProcessNodeConfig.empty(),
+                null, RecallStrategy.SELF_ONLY, ReturnPolicyConfig.defaultPolicy(),
+                DesignationTriggerMode.LAST_APPROVER_ONLY,
+                List.of(new DesignationRuleConfig("return-to", DesignationType.ASSIGNEE,
+                        true, false, List.of(3001L), false)));
+        ExecutionGraphNode returnTo = ExecutionGraphNode.approval(
+                "return-to", SignStrategyType.OR_SIGN, 1.0, 8, List.of());
+        CompiledDefinition definition = new CompiledDefinition(
+                new ExecutionGraph(1L, 1, Map.of("approve", approve, "return-to", returnTo)),
+                "approve", new RouteTable(Map.of("approve", List.of(new Edge("normal-next", null, null)))),
+                JoinDependency.empty(), Set.of("approve", "return-to"), List.of());
+        NodeExecutor executor = new ApprovalNodeExecutor(
+                new ApprovalPlanner(Map.of(SignStrategyType.COUNTERSIGN, new CountersignStrategy())),
+                new DefaultPlannedActionApplier(), key -> definition.graph().node(key).orElseThrow());
+        NodeState state = NodeState.freshInit(1001L, 11L, "approve", 3);
+        state.registerTask(901L);
+        state.registerTask(902L);
+        state.registerTask(903L);
+        state.setStatus(901L, com.workflow.common.enums.TaskStatus.VOIDED);
+        state.setStatus(902L, com.workflow.common.enums.TaskStatus.REJECTED);
+        state.registerAddSignRelation(901L, 902L, "BEFORE", "HANDOFF_TO_ADDER", 3001L);
+        state.registerAddSignDecisionRelation(902L, 903L);
+
+        Command decision = new Command();
+        decision.setTaskId(903L);
+        decision.setAction(ActionType.APPROVE);
+        decision.getExtra().put("designations", List.of(
+                new DesignationInput("return-to", "ASSIGNEE", List.of("3001"))));
+        RuntimeExecutionOverrides overrides = new RuntimeExecutionOverrides(
+                Map.of(), Map.of(), List.of(new RuntimeExecutionOverrides.ActiveReturnRoute(
+                71L, 9001L, "return-to", "approve", ReturnMode.DIRECT_RETURN,
+                ReturnAssigneeMode.CONFIGURED_ASSIGNEES)), Map.of(), null, false, null);
+
+        NodeExecutionResult result = executor.execute(new NodeExecutionCommand(
+                ExecutionToken.root(9001L, "approve"), state, List.of(decision), Map.of(), definition,
+                key -> definition.graph().node(key).orElseThrow(), overrides));
+
+        assertEquals(NodeStatus.APPROVED, result.changeSet().getNodeStatusChange().newStatus());
+        assertEquals("return-to", result.changeSet().getNodeActivationRecords().getFirst().targetNodeDefKey(),
+                "直送退回应覆盖默认 normal-next 出线");
+        assertEquals(1, result.changeSet().getNodeDesignationChanges().size());
+        assertEquals("return-to", result.changeSet().getNodeDesignationChanges().getFirst().targetNodeKey());
+        assertEquals("CONSUMED", result.changeSet().getReturnRouteChanges().getFirst().status());
+    }
+
+    /** 方法说明：构造带确定性任务 ID 的会签执行器，供三种加签策略回归。 */
+    private static NodeExecutor addSignExecutor(long childTaskId) {
+        ExecutionGraphNode nodeDef = ExecutionGraphNode.approval(
+                "approve", SignStrategyType.COUNTERSIGN, 1.0, 8, List.of());
+        return new ApprovalNodeExecutor(
+                new ApprovalPlanner(Map.of(SignStrategyType.COUNTERSIGN, new CountersignStrategy())),
+                new DefaultPlannedActionApplier(), key -> nodeDef, () -> childTaskId);
+    }
+
+    /** 方法说明：构造连续任务 ID 的执行器，覆盖拒绝后新建最终决定任务的链路。 */
+    private static NodeExecutor handoffExecutor(long... taskIds) {
+        ExecutionGraphNode nodeDef = ExecutionGraphNode.approval(
+                "approve", SignStrategyType.COUNTERSIGN, 1.0, 8, List.of());
+        int[] index = {0};
+        return new ApprovalNodeExecutor(
+                new ApprovalPlanner(Map.of(SignStrategyType.COUNTERSIGN, new CountersignStrategy())),
+                new DefaultPlannedActionApplier(), key -> nodeDef, () -> taskIds[index[0]++]);
+    }
+
+    /** 方法说明：提交明确 strategy 的加签命令。 */
+    private static void executeAddSign(NodeExecutor executor, NodeState state, String strategy) {
+        executeAddSign(executor, state, strategy, "TERMINATE");
+    }
+
+    /** 方法说明：提交带拒绝处置策略的加签命令。 */
+    private static void executeAddSign(NodeExecutor executor, NodeState state, String strategy, String rejectPolicy) {
+        Command addSign = new Command();
+        addSign.setTaskId(901L);
+        addSign.setAction(ActionType.ADD_SIGN);
+        addSign.setTargetAssigneeId(3001L);
+        addSign.getExtra().put("position", "AFTER");
+        addSign.getExtra().put("addSignStrategy", strategy);
+        addSign.getExtra().put("addSignRejectPolicy", rejectPolicy);
+        executor.execute(new NodeExecutionCommand(ExecutionToken.root(9001L, "approve"), state, List.of(addSign), Map.of()));
+    }
+
+    /** 方法说明：提交单个审批通过命令并返回节点执行结果。 */
+    private static NodeExecutionResult executeApproval(NodeExecutor executor, NodeState state, long taskId) {
+        Command approve = new Command();
+        approve.setTaskId(taskId);
+        approve.setAction(ActionType.APPROVE);
+        return executor.execute(new NodeExecutionCommand(
+                ExecutionToken.root(9001L, "approve"), state, List.of(approve), Map.of()));
+    }
+
+    /** 方法说明：提交单个驳回命令并返回节点执行结果。 */
+    private static NodeExecutionResult executeReject(NodeExecutor executor, NodeState state, long taskId) {
+        Command reject = new Command();
+        reject.setTaskId(taskId);
+        reject.setAction(ActionType.REJECT);
+        return executor.execute(new NodeExecutionCommand(
+                ExecutionToken.root(9001L, "approve"), state, List.of(reject), Map.of()));
     }
 
     @Test

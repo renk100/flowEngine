@@ -30,6 +30,10 @@ public class OrSignStrategy implements SignStrategy {
             }
             if (command.getAction() == ActionType.REJECT) {
                 state.setStatus(command.getTaskId(), TaskStatus.REJECTED);
+                // 前加签是原任务的前置条件，前签驳回不能由原审批人绕过。
+                if (state.hasRejectedBeforeAddSignTask()) {
+                    return StrategyResult.terminate(NodeStatus.REJECTED, lateTaskIds(batch, i + 1));
+                }
             }
         }
         return state.allDone() ? StrategyResult.terminate(NodeStatus.REJECTED) : StrategyResult.pending();

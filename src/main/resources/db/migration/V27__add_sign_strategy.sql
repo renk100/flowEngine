@@ -1,0 +1,4 @@
+-- 三种加签策略：历史 BEFORE/AFTER 字段此前仅作展示，不得在升级后改变其并行执行行为。
+ALTER TABLE task_relation
+    ADD COLUMN IF NOT EXISTS strategy VARCHAR(16) NOT NULL DEFAULT 'PARALLEL'
+    COMMENT 'PARALLEL/BEFORE/AFTER；历史关系统一 PARALLEL';

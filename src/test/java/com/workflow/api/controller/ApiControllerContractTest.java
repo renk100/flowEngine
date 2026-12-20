@@ -272,7 +272,7 @@ class ApiControllerContractTest {
         mvc.perform(post("/api/v1/instances/101/add-sign")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"commandId":"cmd-add-sign","targetAssigneeId":77,"taskId":10,"position":"BEFORE"}"""))
+                                {"commandId":"cmd-add-sign","targetAssigneeId":77,"taskId":10,"position":"BEFORE","strategy":"BEFORE","rejectPolicy":"HANDOFF_TO_ADDER"}"""))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
 
@@ -314,6 +314,8 @@ class ApiControllerContractTest {
         org.junit.jupiter.api.Assertions.assertEquals(101L, commands.get(3).getInstanceId());
         org.junit.jupiter.api.Assertions.assertEquals(10L, commands.get(3).getTaskId());
         org.junit.jupiter.api.Assertions.assertEquals("BEFORE", commands.get(3).getExtra().get("position"));
+        org.junit.jupiter.api.Assertions.assertEquals("BEFORE", commands.get(3).getExtra().get("addSignStrategy"));
+        org.junit.jupiter.api.Assertions.assertEquals("HANDOFF_TO_ADDER", commands.get(3).getExtra().get("addSignRejectPolicy"));
         org.junit.jupiter.api.Assertions.assertEquals(com.workflow.common.enums.ActionType.REJECT_TO_NODE, commands.get(4).getAction());
         org.junit.jupiter.api.Assertions.assertEquals("ap1", commands.get(4).getTargetNodeDefKey());
         org.junit.jupiter.api.Assertions.assertEquals("退回重填", commands.get(4).getOpinion());

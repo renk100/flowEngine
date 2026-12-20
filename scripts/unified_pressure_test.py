@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""统一测试用例（docs/test-plan.md）性能压测脚本。
+"""统一测试用例（docs/testing/test-plan.md）性能压测脚本。
 
 模式：
   --mode start     压测 ASYNC 流程启动（统一启动载荷，P-01/P-02）

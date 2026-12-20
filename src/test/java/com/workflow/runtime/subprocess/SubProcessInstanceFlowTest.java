@@ -149,7 +149,7 @@ class SubProcessInstanceFlowTest {
                 approvalExecutor, new StartNodeExecutor(registry.getNodeDefinitionProvider(PARENT_DEF_ID, 1)),
                 new EndNodeExecutor(), approvalExecutor);
         WorkflowKernel kernel = new DefaultWorkflowKernel(
-                router, null, new com.workflow.runtime.token.DefaultExecutionTokenManager(() -> 9000L),
+                router, null, new com.workflow.runtime.token.DefaultExecutionTokenManager(new AtomicLong(9000L)::incrementAndGet),
                 registry.find(PARENT_DEF_ID, 1).orElseThrow());
 
         coordinator = new SubProcessCoordinator(
@@ -544,6 +544,92 @@ class SubProcessInstanceFlowTest {
                 .filter(cs -> !cs.getNewTasks().isEmpty())
                 .reduce((a, b) -> b).orElseThrow();
         assertTrue(resumeChangeSet.getNewTasks().size() >= 1, "父流程目标节点 jumpTarget 必须创建新任务");
+    }
+
+    @Test
+    /** 方法说明：异步不阻塞子流程（waitForCompletion=false）启动后父流程立即流向下游，且可先于子流程完成；
+     *  子流程后续完成回调仍正确收敛父子关系终态为 COMPLETED，且不扰动父流程状态。 */
+    void asyncSubProcessDoesNotBlockParentAndConvergesRelationAfterParentCompletes() throws Exception {
+        String parentAsync = "{\"processDefId\":" + PARENT_DEF_ID + ",\"version\":1,\"startNodeKey\":\"start\",\"nodes\":["
+                + "{\"key\":\"start\",\"type\":\"START\",\"edges\":[{\"target\":\"sub\"}]},"
+                + "{\"key\":\"sub\",\"type\":\"SUBPROCESS\",\"subProcessKeys\":[\"" + CHILD_KEY + "\",\"" + CHILD_KEY + "\"],"
+                + "\"waitForCompletion\":false,\"onErrorPolicy\":\"TERMINATE_PARENT\",\"writebackVariables\":[\"result\"],"
+                + "\"edges\":[{\"target\":\"afterSub\"}]},"
+                + "{\"key\":\"afterSub\",\"type\":\"APPROVAL\",\"strategy\":\"OR_SIGN\",\"assignees\":[88],"
+                + "\"edges\":[{\"target\":\"end\"},{\"target\":\"end\",\"trigger\":\"REJECT\"}]},"
+                + "{\"key\":\"end\",\"type\":\"END\"}]}";
+        init(parentAsync);
+        WorkflowInstanceView parent = startParent();
+        awaitSink(3); // 父实例 + 2 个子实例
+
+        // 父流程不等待子流程，启动后即抵达 afterSub 并处于 ACTIVE
+        awaitParentAt(parent.instanceId(), "afterSub");
+        assertEquals(TokenState.ACTIVE, sink.lastTokenOf(parent.instanceId()).tokenState());
+        assertEquals(2, relationMapper.findByParentInstance(parent.instanceId()).size());
+        assertEquals("CREATED", relationMapper.findByChildInstance(5001L).getStatus());
+        assertEquals("CREATED", relationMapper.findByChildInstance(5002L).getStatus());
+
+        // 父流程可先于子流程审批完成到 COMPLETED
+        long parentTask = pendingTaskId(parent.instanceId());
+        approveTask(parent.instanceId(), parentTask, Map.of());
+        awaitSink(4);
+        assertEquals("COMPLETED", service.detail(parent.instanceId()).status());
+
+        // 子流程随后完成回调：父流程保持 COMPLETED，关系仍被收敛为 COMPLETED
+        long child1Task = pendingTaskId(5001L);
+        approveTask(5001L, child1Task, Map.of("result", "ok"));
+        awaitSink(5);
+        dispatchCompletionEvents();
+        awaitPendingEvicted(parent.instanceId());
+        assertEquals("COMPLETED", service.detail(parent.instanceId()).status());
+        assertEquals("COMPLETED", relationMapper.findByChildInstance(5001L).getStatus());
+        assertEquals("CREATED", relationMapper.findByChildInstance(5002L).getStatus());
+    }
+
+    @Test
+    /** 方法说明：并行网关分支中的异步子流程（waitForCompletion=false）直接穿过并到达 Join，无需等待子流程完成即可与兄弟分支汇聚。 */
+    void asyncSubProcessInsideParallelBranchPassesStraightToJoin() throws Exception {
+        String parentParallelAsync = "{\"processDefId\":" + PARENT_DEF_ID + ",\"version\":1,\"startNodeKey\":\"start\",\"nodes\":["
+                + "{\"key\":\"start\",\"type\":\"START\",\"edges\":[{\"target\":\"pg\"}]},"
+                + "{\"key\":\"pg\",\"type\":\"PARALLEL_GATEWAY\",\"edges\":[{\"target\":\"sub\"},{\"target\":\"branchAp\"}]},"
+                + "{\"key\":\"sub\",\"type\":\"SUBPROCESS\",\"subProcessKeys\":[\"" + CHILD_KEY + "\"],"
+                + "\"waitForCompletion\":false,\"edges\":[{\"target\":\"jg\"}]},"
+                + "{\"key\":\"branchAp\",\"type\":\"APPROVAL\",\"strategy\":\"OR_SIGN\",\"assignees\":[88],"
+                + "\"edges\":[{\"target\":\"jg\"}]},"
+                + "{\"key\":\"jg\",\"type\":\"JOIN_GATEWAY\",\"edges\":[{\"target\":\"afterJoin\"}]},"
+                + "{\"key\":\"afterJoin\",\"type\":\"APPROVAL\",\"strategy\":\"OR_SIGN\",\"assignees\":[88],"
+                + "\"edges\":[{\"target\":\"end\"},{\"target\":\"end\",\"trigger\":\"REJECT\"}]},"
+                + "{\"key\":\"end\",\"type\":\"END\"}]}";
+        init(parentParallelAsync);
+        WorkflowInstanceView parent = startParent();
+        awaitSink(2); // 父实例 + 1 个异步子实例
+
+        // 兄弟分支审批通过后（携带真实 nodeId/tokenId，与生产命令解析器一致），
+        // 立即与已穿过的异步子流程分支在 jg 汇聚到 afterJoin（子流程仍未完成且不得重复启动第二个子流程）
+        assertEquals("CREATED", relationMapper.findByChildInstance(5001L).getStatus());
+        long branchTask = pendingTaskId(parent.instanceId());
+        long branchTokenId = executionRepo.findByInstanceId(parent.instanceId()).stream()
+                .map(com.workflow.runtime.token.StoredExecutionToken::token)
+                .filter(t -> "branchAp".equals(t.currentNodeKey()))
+                .findFirst().orElseThrow().tokenId();
+        Command approveBranch = new Command();
+        approveBranch.setCommandId("approve-branch-" + branchTask);
+        approveBranch.setAction(ActionType.APPROVE);
+        approveBranch.setTaskId(branchTask);
+        approveBranch.setInstanceId(parent.instanceId());
+        approveBranch.setTokenId(branchTokenId);
+        approveBranch.setNodeId(com.workflow.common.NodeIdCodec.nodeIdFor(branchTokenId, "branchAp"));
+        approveBranch.setOperatorId(88L);
+        assertTrue(submitter.submit(approveBranch), "并行分支审批命令应被受理");
+
+        awaitSink(3);
+        assertTrue(executionRepo.findByInstanceId(parent.instanceId()).stream()
+                .map(com.workflow.runtime.token.StoredExecutionToken::token)
+                .anyMatch(t -> "afterJoin".equals(t.currentNodeKey()) && t.tokenState() == TokenState.ACTIVE),
+                "异步子流程分支穿过 Join 后，兄弟分支完成应立即推进到 afterJoin");
+        assertEquals(1, relationMapper.findByParentInstance(parent.instanceId()).size(),
+                "并行分支审批不得重复触发异步子流程启动");
+        assertEquals("CREATED", relationMapper.findByChildInstance(5001L).getStatus());
     }
 
     /** 方法说明：等待指定实例的未落库变更全部刷盘清空（用于模拟重启/过期回调前 DB 为唯一事实源）。 */

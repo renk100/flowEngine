@@ -80,6 +80,7 @@ export function normalizeDefinition(doc = {}) {
       loopGuard: Number.isFinite(Number(n.loopGuard)) ? Number(n.loopGuard) : 0,
       defaultChainDepth: Number.isFinite(Number(n.defaultChainDepth)) ? Number(n.defaultChainDepth) : 8,
       subProcessKeys: Array.isArray(n.subProcessKeys) ? [...n.subProcessKeys] : [],
+      waitForCompletion: n.waitForCompletion !== false,
       cancelRemainingOnComplete: n.cancelRemainingOnComplete !== false,
       writebackVariables: Array.isArray(n.writebackVariables) ? [...n.writebackVariables] : [],
       multiInstanceTargets: Array.isArray(n.multiInstanceTargets) ? [...n.multiInstanceTargets] : [],

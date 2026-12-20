@@ -9,14 +9,14 @@ public record InstanceStartChange(Long instanceId, Long processDefId, int defini
                                   Long startedBy, String status, Map<String, Object> variables,
                                   LocalDateTime startedAt, Long rootTokenId,
                                   Long parentProcessInstanceId, Long parentActivityId,
-                                  int subProcessDepth, String businessKey) {
+                                  int subProcessDepth, String businessKey, String tenantId) {
 
     /** 兼容旧构造函数（非子流程实例，父链路为空、深度为 0、无 businessKey）。 */
     public InstanceStartChange(Long instanceId, Long processDefId, int definitionVersion,
                                Long startedBy, String status, Map<String, Object> variables,
                                LocalDateTime startedAt, Long rootTokenId) {
         this(instanceId, processDefId, definitionVersion, startedBy, status, variables,
-                startedAt, rootTokenId, null, null, 0, null);
+                startedAt, rootTokenId, null, null, 0, null, null);
     }
 
     /** 兼容 11 参构造函数（无 businessKey）。 */
@@ -25,7 +25,17 @@ public record InstanceStartChange(Long instanceId, Long processDefId, int defini
                                LocalDateTime startedAt, Long rootTokenId,
                                Long parentProcessInstanceId, Long parentActivityId, int subProcessDepth) {
         this(instanceId, processDefId, definitionVersion, startedBy, status, variables,
-                startedAt, rootTokenId, parentProcessInstanceId, parentActivityId, subProcessDepth, null);
+                startedAt, rootTokenId, parentProcessInstanceId, parentActivityId, subProcessDepth, null, null);
+    }
+
+    /** 兼容租户字段引入前的完整构造形式。 */
+    public InstanceStartChange(Long instanceId, Long processDefId, int definitionVersion,
+                               Long startedBy, String status, Map<String, Object> variables,
+                               LocalDateTime startedAt, Long rootTokenId,
+                               Long parentProcessInstanceId, Long parentActivityId,
+                               int subProcessDepth, String businessKey) {
+        this(instanceId, processDefId, definitionVersion, startedBy, status, variables,
+                startedAt, rootTokenId, parentProcessInstanceId, parentActivityId, subProcessDepth, businessKey, null);
     }
 
     public InstanceStartChange {

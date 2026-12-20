@@ -531,6 +531,7 @@ public class MyBatisStorageSink implements StorageSink {
                         statusCode(start.status()), start.startedBy(), serializeVariables(start.variables()),
                         start.startedAt(), null);
                 entity.setBusinessKey(start.businessKey());
+                entity.setTenantId(start.tenantId() == null ? com.workflow.tenant.TenantContext.LEGACY_TENANT : start.tenantId());
                 entity.setParentProcessInstanceId(start.parentProcessInstanceId());
                 entity.setParentActivityId(start.parentActivityId());
                 entity.setSubProcessDepth(start.subProcessDepth());
@@ -793,6 +794,9 @@ public class MyBatisStorageSink implements StorageSink {
             entity.setChildTaskId(relation.childTaskId());
             entity.setRelationType(relation.relationType());
             entity.setPosition(relation.position());
+            entity.setStrategy(relation.strategy());
+            entity.setRejectPolicy(relation.rejectPolicy());
+            entity.setDecisionAssigneeId(relation.decisionAssigneeId());
             entities.add(entity);
         }
         taskRelationMapper.batchInsertIgnore(entities);

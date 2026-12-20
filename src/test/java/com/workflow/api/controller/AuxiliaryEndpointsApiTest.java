@@ -200,9 +200,9 @@ class AuxiliaryEndpointsApiTest {
                   {"key":"a","type":"APPROVAL","name":"初审","strategy":"OR_SIGN","assignees":[7],
                     "returnPolicy":{"mode":"SEQUENTIAL"},
                     "designations":[{"targetNodeKey":"b","type":"ASSIGNEE","required":false,"multiple":true,
-                      "candidateAssigneeIds":[201,202]}],
+                    "candidateAssigneeIds":[201,202],"useTargetNodeAssignees":true}],
                     "edges":[{"target":"b"}]},
-                  {"key":"b","type":"APPROVAL","name":"复审","strategy":"OR_SIGN","assignees":[201],
+                  {"key":"b","type":"APPROVAL","name":"复审","strategy":"OR_SIGN","assignees":[201,301],
                     "edges":[{"target":"end"}]},
                   {"key":"end","type":"END"}
                 ]}""";
@@ -227,7 +227,10 @@ class AuxiliaryEndpointsApiTest {
                 .andExpect(jsonPath("$.data.returnPolicy.mode").value("SEQUENTIAL"))
                 .andExpect(jsonPath("$.data.designationRules[0].targetNodeKey").value("b"))
                 .andExpect(jsonPath("$.data.designationRules[0].designationType").value("ASSIGNEE"))
-                .andExpect(jsonPath("$.data.designationRules[0].candidateAssigneeIds[0]").value(201));
+                .andExpect(jsonPath("$.data.designationRules[0].candidateAssigneeIds[0]").value(201))
+                .andExpect(jsonPath("$.data.designationRules[0].candidateAssigneeIds[2]").value(301))
+                .andExpect(jsonPath("$.data.designationRules[0].useTargetNodeAssignees").value(true))
+                .andExpect(jsonPath("$.data.designationRules[0].candidateRestricted").value(true));
 
         mvc.perform(get("/api/v1/tasks/404/action-context"))
                 .andExpect(status().isOk())

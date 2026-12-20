@@ -559,21 +559,34 @@ public class InstanceGraphPreviewService {
 
         // 子流程节点优先使用关联子实例汇总，否则按静态/动态配置给出预计启动说明
         if (node.nodeType() == NodeType.SUBPROCESS) {
+            SubProcessNodeConfig cfg = node.subProcessConfig();
+            boolean isAsync = subSummary != null
+                    ? !subSummary.waitForCompletion()
+                    : (cfg != null && !cfg.waitForCompletion());
             String summary;
             if (subSummary != null && subSummary.totalCount() > 0) {
-                summary = subSummary.remainingRequired() > 0
-                        ? "等待中 " + subSummary.completedCount() + "/" + subSummary.totalCount()
-                        + "（还需 " + subSummary.remainingRequired() + " 个）"
-                        : "子流程已满足（" + subSummary.completedCount() + "/" + subSummary.totalCount() + "）";
+                if (isAsync) {
+                    summary = "异步已触发 " + subSummary.totalCount() + " 个子流程（已完成 "
+                            + subSummary.completedCount() + "/" + subSummary.totalCount() + "，不阻塞主流程）";
+                } else {
+                    summary = subSummary.remainingRequired() > 0
+                            ? "等待中 " + subSummary.completedCount() + "/" + subSummary.totalCount()
+                            + "（还需 " + subSummary.remainingRequired() + " 个）"
+                            : "子流程已满足（" + subSummary.completedCount() + "/" + subSummary.totalCount() + "）";
+                }
             } else {
-                SubProcessNodeConfig cfg = node.subProcessConfig();
-                summary = cfg != null && !cfg.keys().isEmpty()
-                        ? "预计启动 " + cfg.keys().size() + " 个子流程（" + cfg.completionCondition().name() + "）"
-                        : (cfg != null && cfg.resolverName() != null && !cfg.resolverName().isBlank()
-                        ? "动态解析子流程，暂无法预测" : "子流程");
+                if (isAsync) {
+                    summary = cfg != null && !cfg.keys().isEmpty()
+                            ? "预计异步触发 " + cfg.keys().size() + " 个子流程（不阻塞主流程）"
+                            : "动态解析异步子流程（不阻塞主流程）";
+                } else {
+                    summary = cfg != null && !cfg.keys().isEmpty()
+                            ? "预计启动 " + cfg.keys().size() + " 个子流程（" + cfg.completionCondition().name() + "）"
+                            : (cfg != null && cfg.resolverName() != null && !cfg.resolverName().isBlank()
+                            ? "动态解析子流程，暂无法预测" : "子流程");
+                }
             }
-            boolean predictable = subSummary != null || (node.subProcessConfig() != null
-                    && node.subProcessConfig().isStatic());
+            boolean predictable = subSummary != null || (cfg != null && cfg.isStatic());
             return new NodeGraphPreview(key, state, predictable, node.nodeType().name(), null, 0,
                     List.of(), 0, "NONE", targets, routeSource, summary, subSummary);
         }
@@ -621,6 +634,7 @@ public class InstanceGraphPreviewService {
             List<SubProcessLinkView> nodeLinks = entry.getValue();
             SubProcessNodeConfig cfg = compiled.graph().node(nodeKey)
                     .map(ExecutionGraphNode::subProcessConfig).orElse(SubProcessNodeConfig.empty());
+            boolean waitForCompletion = cfg.waitForCompletion();
             String condition = nodeLinks.stream()
                     .map(SubProcessLinkView::completionCondition)
                     .filter(c -> c != null && !c.isBlank())
@@ -630,7 +644,7 @@ public class InstanceGraphPreviewService {
                     .filter(v -> v > 0)
                     .findFirst().orElse(cfg.requiredCount());
 
-            // 统计完成/等待数量，并按 ALL/ANY/M_OF_N 计算距离放行还需的子流程数
+            // 统计完成/等待数量；异步模式不阻塞主流程（remainingRequired 恒为 0）
             int total = nodeLinks.size();
             int completed = 0;
             int waiting = 0;
@@ -642,7 +656,7 @@ public class InstanceGraphPreviewService {
                     waiting++;
                 }
             }
-            int remainingRequired = switch (condition) {
+            int remainingRequired = !waitForCompletion ? 0 : switch (condition) {
                 case "ANY" -> completed >= 1 ? 0 : (waiting > 0 ? 1 : 0);
                 case "M_OF_N", "N_OF_M" -> Math.max(0, Math.min(Math.max(1, required), total) - completed);
                 default -> Math.max(0, total - completed);
@@ -652,7 +666,7 @@ public class InstanceGraphPreviewService {
             List<SubProcessChildSnapshot> children = new ArrayList<>();
             for (SubProcessLinkView link : nodeLinks) {
                 String st = normalizeStatus(link.status());
-                boolean blocking = remainingRequired > 0 && RUNNING_CHILD_STATUSES.contains(st);
+                boolean blocking = waitForCompletion && remainingRequired > 0 && RUNNING_CHILD_STATUSES.contains(st);
                 String defName = resolveDefinitionName(link.childProcessDefId(), link.childProcessKey());
                 List<String> childCurrentNodes = List.of();
                 List<ChildPendingTask> childPendingTasks = List.of();
@@ -678,7 +692,7 @@ public class InstanceGraphPreviewService {
                         childPendingTasks));
             }
             result.put(nodeKey, new SubProcessNodeSummary(
-                    condition, required, total, completed, waiting, remainingRequired, children));
+                    condition, required, total, completed, waiting, remainingRequired, children, waitForCompletion));
         }
         return result;
     }

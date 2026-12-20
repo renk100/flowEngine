@@ -2,11 +2,15 @@
 package com.workflow.runtime.state;
 
 import com.workflow.common.enums.TaskStatus;
+import com.workflow.common.enums.AddSignStrategy;
+import com.workflow.common.enums.AddSignRejectPolicy;
 
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.stream.IntStream;
 
 
@@ -34,24 +38,86 @@ public class NodeState {
     private final Map<Long, Integer> taskIdToOrdinal = new HashMap<>();
     /** 任务行自己的乐观锁版本；不能复用节点聚合版本。 */
     private final Map<Long, Long> taskVersions = new HashMap<>();
-    /** 加签关系：childTaskId -> (parentTaskId, position)；仅 ADD_SIGN 关系参与加签完成度判定。
+    /** 加签关系：childTaskId -> (parentTaskId, strategy)；仅 ADD_SIGN 关系参与加签完成度判定。
      * 加签人必须完成签字后节点才允许按策略终态，否则会绕过新签批人直接结束。 */
     private final Map<Long, TaskRelation> addSignRelations = new HashMap<>();
+    /** 最终决定任务 -> 被拒绝的加签任务；最终决定通过/拒绝直接结束节点。 */
+    private final Map<Long, Long> addSignDecisionRelations = new HashMap<>();
+    /** 原任务 -> 尚未通过的前加签数；作为 O(1) 门控索引，不保存到快照。 */
+    private final Map<Long, Integer> pendingBeforeAddSignCounts = new HashMap<>();
+    /** 原任务 -> 后加签子任务；仅在原任务通过时批量切换其阻塞计数。 */
+    private final Map<Long, Set<Long>> afterAddSignChildren = new HashMap<>();
+    /** 当前会阻止节点终态的加签数，保证签核策略检查为 O(1)。 */
+    private int pendingBlockingAddSignCount;
+    /** 当前待处理的最终决定任务数，通常最多一条。 */
+    private int pendingAddSignDecisionCount;
     private int taskCount;
     private boolean terminated;
 
-    /** 加签关系值对象：记录原任务和加签位置（前加签 BEFORE / 后加签 AFTER）。 */
-    public record TaskRelation(long parentTaskId, String position) {
+    /** 加签关系值对象：记录原任务和三种可执行顺序策略。 */
+    public record TaskRelation(long parentTaskId, AddSignStrategy strategy,
+                               AddSignRejectPolicy rejectPolicy, Long decisionAssigneeId) {
+    }
+
+    /** 拒绝转交计划：作废任务、被拒绝加签任务和最终决定处理人。 */
+    public record AddSignHandoff(long supersededTaskId, long rejectedAddSignTaskId, long decisionAssigneeId) {
     }
 
     /** 方法说明：登记加签任务关系，供策略判断加签链是否已全部完成。 */
-    public void registerAddSignRelation(long parentTaskId, long childTaskId, String position) {
-        addSignRelations.put(childTaskId, new TaskRelation(parentTaskId, position));
+    public void registerAddSignRelation(long parentTaskId, long childTaskId, String strategy) {
+        registerAddSignRelation(parentTaskId, childTaskId, strategy, "TERMINATE", null);
+    }
+
+    /** 方法说明：登记含拒绝处置与最终决定人的加签关系，同时维护 O(1) 前加签门控索引。 */
+    public void registerAddSignRelation(long parentTaskId, long childTaskId, String strategy,
+                                        String rejectPolicy, Long decisionAssigneeId) {
+        TaskRelation old = addSignRelations.get(childTaskId);
+        if (old != null) {
+            removeAddSignRelation(childTaskId);
+        }
+        TaskRelation added = new TaskRelation(parentTaskId,
+                AddSignStrategy.parse(strategy), AddSignRejectPolicy.parse(rejectPolicy), decisionAssigneeId);
+        addSignRelations.put(childTaskId, added);
+        if (added.strategy() == AddSignStrategy.BEFORE && getStatus(childTaskId) != TaskStatus.APPROVED) {
+            pendingBeforeAddSignCounts.merge(parentTaskId, 1, Integer::sum);
+        }
+        if (added.strategy() == AddSignStrategy.AFTER) {
+            afterAddSignChildren.computeIfAbsent(parentTaskId, ignored -> new HashSet<>()).add(childTaskId);
+        }
+        if (isBlockingAddSign(added, getStatus(childTaskId))) {
+            pendingBlockingAddSignCount++;
+        }
+    }
+
+    /** 方法说明：登记最终决定任务关系，任务语义独立于常规会签/或签规则。 */
+    public void registerAddSignDecisionRelation(long rejectedAddSignTaskId, long decisionTaskId) {
+        Long old = addSignDecisionRelations.put(decisionTaskId, rejectedAddSignTaskId);
+        if (old == null && getStatus(decisionTaskId) == TaskStatus.PENDING) {
+            pendingAddSignDecisionCount++;
+        }
     }
 
     /** 方法说明：移除被撤回/作废的加签任务关系，恢复原节点签核完成度判定。 */
     public void removeAddSignRelation(long childTaskId) {
-        addSignRelations.remove(childTaskId);
+        TaskRelation removed = addSignRelations.remove(childTaskId);
+        if (removed != null) {
+            TaskStatus childStatus = getStatus(childTaskId);
+            if (removed.strategy() == AddSignStrategy.BEFORE && childStatus != TaskStatus.APPROVED) {
+                decrementPendingBefore(removed.parentTaskId());
+            }
+            if (removed.strategy() == AddSignStrategy.AFTER) {
+                afterAddSignChildren.computeIfPresent(removed.parentTaskId(), (ignored, children) -> {
+                    children.remove(childTaskId);
+                    return children.isEmpty() ? null : children;
+                });
+            }
+            if (isBlockingAddSign(removed, childStatus)) {
+                pendingBlockingAddSignCount--;
+            }
+        }
+        if (addSignDecisionRelations.remove(childTaskId) != null && getStatus(childTaskId) == TaskStatus.PENDING) {
+            pendingAddSignDecisionCount--;
+        }
     }
 
     /** 方法说明：返回节点已登记的全部任务 ID 快照（含待办与已终态）。 */
@@ -59,14 +125,57 @@ public class NodeState {
         return List.copyOf(taskIdToOrdinal.keySet());
     }
 
-    /** 方法说明：判断是否存在仍未完成的加签任务；存在时任何单一动作都不得提前结束节点。 */
+    /** 方法说明：判断是否存在会阻止节点结束的加签任务。 */
     public boolean hasPendingAddSignTask() {
-        for (Long childTaskId : addSignRelations.keySet()) {
-            if (getStatus(childTaskId) == TaskStatus.PENDING) {
-                return true;
+        return pendingBlockingAddSignCount > 0 || pendingAddSignDecisionCount > 0;
+    }
+
+    /** 方法说明：判断任务是否已满足加签顺序依赖，可用于所有人工操作入口的统一门控。 */
+    public boolean canActOnTask(long taskId) {
+        if (getStatus(taskId) != TaskStatus.PENDING) {
+            return false;
+        }
+        TaskRelation self = addSignRelations.get(taskId);
+        if (self != null && self.strategy() == AddSignStrategy.AFTER
+                && getStatus(self.parentTaskId()) != TaskStatus.APPROVED) {
+            return false;
+        }
+        return pendingBeforeAddSignCounts.getOrDefault(taskId, 0) == 0;
+    }
+
+    /** 方法说明：判断任务是否是加签拒绝后创建的最终决定任务。 */
+    public boolean isAddSignDecisionTask(long taskId) {
+        return addSignDecisionRelations.containsKey(taskId);
+    }
+
+    /**
+     * 方法说明：根据拒绝任务解析是否需要创建最终决定任务。
+     * 前加签拒绝时作废原任务；后加签模式下原任务拒绝时作废后加签任务。
+     */
+    public java.util.Optional<AddSignHandoff> handoffForRejectedTask(long rejectedTaskId) {
+        TaskRelation self = addSignRelations.get(rejectedTaskId);
+        if (self != null && self.strategy() == AddSignStrategy.BEFORE
+                && self.rejectPolicy() == AddSignRejectPolicy.HANDOFF_TO_ADDER
+                && self.decisionAssigneeId() != null) {
+            return java.util.Optional.of(new AddSignHandoff(
+                    self.parentTaskId(), rejectedTaskId, self.decisionAssigneeId()));
+        }
+        for (Map.Entry<Long, TaskRelation> entry : addSignRelations.entrySet()) {
+            TaskRelation relation = entry.getValue();
+            if (relation.parentTaskId() == rejectedTaskId && relation.strategy() == AddSignStrategy.AFTER
+                    && relation.rejectPolicy() == AddSignRejectPolicy.HANDOFF_TO_ADDER
+                    && relation.decisionAssigneeId() != null) {
+                return java.util.Optional.of(new AddSignHandoff(
+                        entry.getKey(), entry.getKey(), relation.decisionAssigneeId()));
             }
         }
-        return false;
+        return java.util.Optional.empty();
+    }
+
+    /** 方法说明：防止同一源任务配置多个会竞争节点终态的最终决定加签。 */
+    public boolean hasHandoffAddSignForParent(long parentTaskId) {
+        return addSignRelations.values().stream().anyMatch(relation -> relation.parentTaskId() == parentTaskId
+                && relation.rejectPolicy() == AddSignRejectPolicy.HANDOFF_TO_ADDER);
     }
 
     /** 方法说明：返回从指定任务集合派生、且当前仍处于 PENDING 的加签子任务 ID（含连续加签）。 */
@@ -130,7 +239,33 @@ public void setStatus(Long taskId, TaskStatus status) {
         if (ordinal == null) {
             throw new IllegalStateException("Task does not belong to node, taskId=" + taskId);
         }
+        TaskStatus oldStatus = getStatusByOrdinal(ordinal);
+        TaskRelation relation = addSignRelations.get(taskId);
+        if (relation != null && isBlockingAddSign(relation, oldStatus)) {
+            pendingBlockingAddSignCount--;
+        }
+        if (addSignDecisionRelations.containsKey(taskId) && oldStatus == TaskStatus.PENDING) {
+            pendingAddSignDecisionCount--;
+        }
+        if (oldStatus != TaskStatus.APPROVED && status == TaskStatus.APPROVED) {
+            adjustAfterChildrenBlocking(taskId, 1);
+        } else if (oldStatus == TaskStatus.APPROVED && status != TaskStatus.APPROVED) {
+            adjustAfterChildrenBlocking(taskId, -1);
+        }
         setStatusByOrdinal(ordinal, status);
+        if (relation != null && isBlockingAddSign(relation, status)) {
+            pendingBlockingAddSignCount++;
+        }
+        if (addSignDecisionRelations.containsKey(taskId) && status == TaskStatus.PENDING) {
+            pendingAddSignDecisionCount++;
+        }
+        if (relation != null && relation.strategy() == AddSignStrategy.BEFORE) {
+            if (oldStatus != TaskStatus.APPROVED && status == TaskStatus.APPROVED) {
+                decrementPendingBefore(relation.parentTaskId());
+            } else if (oldStatus == TaskStatus.APPROVED && status != TaskStatus.APPROVED) {
+                pendingBeforeAddSignCounts.merge(relation.parentTaskId(), 1, Integer::sum);
+            }
+        }
     }
 
 /** 方法说明：读取任务当前状态；未登记任务返回默认状态。 */
@@ -166,7 +301,53 @@ public int completedCount() {
 
 /** 方法说明：判断节点下的全部任务是否已经完成。 */
     public boolean allDone() {
-        return taskCount > 0 && completedCount() == taskCount;
+        if (taskCount == 0) {
+            return false;
+        }
+        for (int ordinal = 0; ordinal < taskCount; ordinal++) {
+            Long taskId = ordinalToTaskId.get(ordinal);
+            if (getStatusByOrdinal(ordinal) == TaskStatus.PENDING && !isSkippedAfterSign(taskId)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 方法说明：原任务已驳回时，其后加签永远不会被开放，节点完成判定将它视作待自动作废。
+     * 这样单人或签/比例签不会留下一个不可操作的 PENDING 后加签任务。
+     */
+    private boolean isSkippedAfterSign(Long taskId) {
+        TaskRelation relation = addSignRelations.get(taskId);
+        return relation != null && relation.strategy() == AddSignStrategy.AFTER
+                && getStatus(relation.parentTaskId()) == TaskStatus.REJECTED;
+    }
+
+    /** 方法说明：检测被驳回的前加签；其拒绝应直接拒绝所在审批节点。 */
+    public boolean hasRejectedBeforeAddSignTask() {
+        return addSignRelations.entrySet().stream()
+                .anyMatch(entry -> entry.getValue().strategy() == AddSignStrategy.BEFORE
+                        && getStatus(entry.getKey()) == TaskStatus.REJECTED);
+    }
+
+    /** 方法说明：减少原任务尚未满足的前加签数量，归零后删除索引项降低常驻内存。 */
+    private void decrementPendingBefore(long parentTaskId) {
+        pendingBeforeAddSignCounts.computeIfPresent(parentTaskId, (ignored, count) -> count <= 1 ? null : count - 1);
+    }
+
+    /** 方法说明：仅在原任务通过状态切换时调整其后加签的阻塞计数，成本与该任务的后签数量成正比。 */
+    private void adjustAfterChildrenBlocking(long parentTaskId, int delta) {
+        for (Long childTaskId : afterAddSignChildren.getOrDefault(parentTaskId, Set.of())) {
+            if (getStatus(childTaskId) == TaskStatus.PENDING) {
+                pendingBlockingAddSignCount += delta;
+            }
+        }
+    }
+
+    /** 方法说明：判断某条加签关系在给定子任务状态下是否会阻止节点结束。 */
+    private boolean isBlockingAddSign(TaskRelation relation, TaskStatus childStatus) {
+        return childStatus == TaskStatus.PENDING && (relation.strategy() != AddSignStrategy.AFTER
+                || getStatus(relation.parentTaskId()) == TaskStatus.APPROVED);
     }
 
     /** 方法说明：返回当前仍待处理的任务 ID，供加签/转办校验唯一操作目标。 */
@@ -228,6 +409,11 @@ public void advanceLsn(long lsn) {
         taskIdToOrdinal.clear();
         taskVersions.clear();
         addSignRelations.clear();
+        addSignDecisionRelations.clear();
+        pendingBeforeAddSignCounts.clear();
+        afterAddSignChildren.clear();
+        pendingBlockingAddSignCount = 0;
+        pendingAddSignDecisionCount = 0;
         Arrays.fill(statusBitmap, 0L);
         taskCount = 0;
         terminated = false;
@@ -246,6 +432,11 @@ public void advanceLsn(long lsn) {
         copy.taskIdToOrdinal.putAll(taskIdToOrdinal);
         copy.taskVersions.putAll(taskVersions);
         copy.addSignRelations.putAll(addSignRelations);
+        copy.addSignDecisionRelations.putAll(addSignDecisionRelations);
+        copy.pendingBeforeAddSignCounts.putAll(pendingBeforeAddSignCounts);
+        afterAddSignChildren.forEach((parent, children) -> copy.afterAddSignChildren.put(parent, new HashSet<>(children)));
+        copy.pendingBlockingAddSignCount = pendingBlockingAddSignCount;
+        copy.pendingAddSignDecisionCount = pendingAddSignDecisionCount;
         copy.taskCount = taskCount;
         copy.terminated = terminated;
         return copy;

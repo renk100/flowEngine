@@ -253,4 +253,60 @@ class GraphPreviewApiTest {
                 .andExpect(jsonPath("$.data.nodes.finalAp.state").value("PREDICTED"))
                 .andExpect(jsonPath("$.data.nodes.finalAp.predictedAssigneeCount").value(1));
     }
+
+    @Test
+    /** 场景 4：异步不阻塞子流程（waitForCompletion=false）在运行图中不得标为 WAITING 或阻塞主流程。 */
+    void graphPreviewMarksAsyncSubProcessAsNonBlockingCompleted() throws Exception {
+        String json = """
+                {
+                  "processDefId": 310, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "subAsync" }] },
+                    { "key": "subAsync", "type": "SUBPROCESS",
+                      "subProcessKeys": ["subA"], "waitForCompletion": false,
+                      "edges": [{ "target": "finalAp" }] },
+                    { "key": "finalAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [501], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        CompiledDefinition compiled = compiler.compileArtifacts(json);
+        InMemoryProcessDefinitionRegistry registry = new InMemoryProcessDefinitionRegistry();
+        registry.register(compiled);
+
+        InstanceQueryService queryService = mock(InstanceQueryService.class);
+        WorkflowInstanceService instanceService = mock(WorkflowInstanceService.class);
+        TaskInstanceMapper taskMapper = mock(TaskInstanceMapper.class);
+
+        when(queryService.queryDetail(3101L)).thenReturn(Optional.of(new WorkflowInstanceView(
+                3101L, 310L, 1, 3101L, "RUNNING", 88L, Map.of(), LocalDateTime.now(), null)));
+        when(queryService.queryCurrentNodes(3101L)).thenReturn(List.of(
+                new CurrentNodeView(3101L, 2L, "finalAp", "ACTIVE", LocalDateTime.now())));
+        when(queryService.queryVariables(3101L)).thenReturn(Map.of());
+        when(instanceService.records(3101L)).thenReturn(List.of(
+                new WorkflowRecordView(1L, 3101L, "start", "subAsync", "START", 1L, LocalDateTime.now()),
+                new WorkflowRecordView(2L, 3101L, "subAsync", "finalAp", "AUTO", 2L, LocalDateTime.now())));
+        when(instanceService.subProcessLinks(3101L)).thenReturn(List.of(
+                new SubProcessLinkView(4101L, 311L, 1, "subA", "CREATED", "ALL", 1, "WAIT",
+                        List.of(), LocalDateTime.now(), null, "INSTANCE", null, null, null, "subAsync")));
+        when(queryService.queryCurrentNodes(4101L)).thenReturn(List.of(
+                new CurrentNodeView(4101L, 3L, "subTask", "ACTIVE", LocalDateTime.now())));
+        when(taskMapper.selectByInstanceId(4101L)).thenReturn(List.of());
+
+        InstanceGraphPreviewService previewService = new InstanceGraphPreviewService(queryService, instanceService, registry);
+        previewService.setDependencies(null, null, taskMapper, null, null);
+        WorkflowInstanceController controller = new WorkflowInstanceController(instanceService, queryService);
+        controller.setGraphPreviewService(previewService);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                .setMessageConverters(new JacksonJsonHttpMessageConverter(objectMapper))
+                .build();
+
+        mvc.perform(get("/api/v1/instances/3101/graph-preview"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.nodes.subAsync.state").value("COMPLETED"))
+                .andExpect(jsonPath("$.data.nodes.subAsync.subProcessSummary.waitForCompletion").value(false))
+                .andExpect(jsonPath("$.data.nodes.subAsync.subProcessSummary.remainingRequired").value(0))
+                .andExpect(jsonPath("$.data.nodes.subAsync.subProcessSummary.children[0].blockingParent").value(false))
+                .andExpect(jsonPath("$.data.nodes.finalAp.state").value("ACTIVE"));
+    }
 }

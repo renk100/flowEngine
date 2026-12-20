@@ -15,6 +15,7 @@ import com.workflow.infra.id.SnowflakeGenerator;
 import com.workflow.infra.datasource.DatabasePoolPressure;
 import com.workflow.infra.datasource.MyBatisSqlMetricsInterceptor;
 import com.workflow.api.filter.RequestDeduplicationFilter;
+import com.workflow.tenant.TenantContextFilter;
 import com.workflow.infra.idempotent.IdempotencyGuard;
 import com.workflow.infra.idempotent.IdempotencyStore;
 import com.workflow.infra.idempotent.InMemoryRequestDeduplicationStore;
@@ -516,6 +517,16 @@ public class WorkflowEngineConfiguration {
     }
 
     @Bean
+    /** 方法说明：最先建立租户上下文，后续幂等、控制器和 MyBatis 查询均在同一租户作用域内执行。 */
+    public FilterRegistrationBean<TenantContextFilter> tenantContextFilter(ObjectMapper objectMapper) {
+        FilterRegistrationBean<TenantContextFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new TenantContextFilter(objectMapper));
+        registration.addUrlPatterns("/api/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return registration;
+    }
+
+    @Bean
     /** 方法说明：创建后台任务仓库，事务内 CAS 领取到期任务（无锁快照读 + status 条件抢占）。 */
     public ScheduledJobRepository scheduledJobRepository(
             ScheduledJobMapper mapper,
@@ -571,8 +582,9 @@ public class WorkflowEngineConfiguration {
     @Bean
     /** 方法说明：创建生产 NodeState 恢复仓库，连续审批必须读取完整任务聚合而非空状态。 */
     public NodeStateRepository nodeStateRepository(NodeAggregateMapper nodeAggregateMapper,
-                                                   TaskInstanceMapper taskInstanceMapper) {
-        return new MyBatisNodeStateRepository(nodeAggregateMapper, taskInstanceMapper);
+                                                   TaskInstanceMapper taskInstanceMapper,
+                                                   TaskRelationMapper taskRelationMapper) {
+        return new MyBatisNodeStateRepository(nodeAggregateMapper, taskInstanceMapper, taskRelationMapper);
     }
 
     @Bean

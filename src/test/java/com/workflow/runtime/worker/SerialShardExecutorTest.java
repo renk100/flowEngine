@@ -1,9 +1,11 @@
 /** 模块说明：验证分片内单写者、分片间并行和有界背压。 */
 package com.workflow.runtime.worker;
 
+import com.lmax.disruptor.RingBuffer;
 import com.workflow.api.dto.Command;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.runtime.ownership.ModuloShardOwnership;
+import com.workflow.tenant.TenantContext;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -18,6 +20,27 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SerialShardExecutorTest {
+
+    @Test
+    /** 方法说明：异步 Worker 必须恢复提交线程的租户上下文，避免 tenant-a 命令落入 legacy。 */
+    void propagatesTenantContextIntoDrainWorker() throws Exception {
+        try (SerialShardExecutor pool = new SerialShardExecutor(new ModuloShardOwnership(16, 0, 1), 1, 8);
+             TenantContext.Scope ignored = TenantContext.open("tenant-a")) {
+            java.util.concurrent.atomic.AtomicReference<String> seen = new java.util.concurrent.atomic.AtomicReference<>();
+            var result = pool.submit(command(1L), () -> { seen.set(TenantContext.currentOrLegacy()); return true; });
+            assertTrue(result.get(2, TimeUnit.SECONDS));
+            assertEquals("tenant-a", seen.get());
+        }
+    }
+
+    @Test
+    /** 方法说明：全局 drain 调度必须使用 LMAX 有界 RingBuffer，不能回退到无界链表工作队列。 */
+    void usesRingBufferForSharedDrainDispatch() {
+        boolean hasRingBuffer = java.util.Arrays.stream(SerialShardExecutor.class.getDeclaredFields())
+                .anyMatch(field -> RingBuffer.class.isAssignableFrom(field.getType()));
+
+        assertTrue(hasRingBuffer, "shared drain dispatcher must be backed by an LMAX RingBuffer");
+    }
 
     @Test
     /** 方法说明：同一分片的命令必须串行执行且互不重叠，并保持提交顺序。 */
@@ -107,6 +130,133 @@ class SerialShardExecutorTest {
                 Thread.sleep(5);
             }
             assertEquals(0, metrics.snapshot().queueDepth());
+        }
+    }
+
+    @Test
+    /** 方法说明：RingBuffer 容量必须为正整数且是 2 的幂，非法容量应在构造期快速拒绝。 */
+    void rejectsNonPowerOfTwoRingBufferSize() {
+        ModuloShardOwnership ownership = new ModuloShardOwnership(16, 0, 1);
+        assertThrows(IllegalArgumentException.class,
+                () -> new SerialShardExecutor(ownership, 2, 8, 32, null, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SerialShardExecutor(ownership, 2, 8, 32, null, -4));
+        assertThrows(IllegalArgumentException.class,
+                () -> new SerialShardExecutor(ownership, 2, 8, 32, null, 3));
+    }
+
+    @Test
+    /** 方法说明：不同分片的命令应能并发进入工作线程执行，互不串行阻塞。 */
+    void executesDifferentShardsInParallel() throws Exception {
+        int shardCount = 16;
+        long instA = 1L;
+        int shardA = com.workflow.common.ShardHash.shardOf(instA, shardCount);
+        long instB = 2L;
+        while (com.workflow.common.ShardHash.shardOf(instB, shardCount) == shardA) {
+            instB++;
+        }
+        try (SerialShardExecutor pool = new SerialShardExecutor(
+                new ModuloShardOwnership(shardCount, 0, 1), 2, 8, 32, null, 16)) {
+            CountDownLatch bothEntered = new CountDownLatch(2);
+            var futureA = pool.submit(command(instA), () -> awaitBarrier(bothEntered));
+            var futureB = pool.submit(command(instB), () -> awaitBarrier(bothEntered));
+
+            assertTrue(await(futureA), "不同分片应在 2 个 Worker 上并行放行");
+            assertTrue(await(futureB), "不同分片应在 2 个 Worker 上并行放行");
+        }
+    }
+
+    @Test
+    /** 方法说明：多线程并发发布任务均能完成，优雅 close 后新提交必须被拒绝。 */
+    void handlesConcurrentProducersAndRejectsAfterGracefulClose() throws Exception {
+        SerialShardExecutor pool = new SerialShardExecutor(
+                new ModuloShardOwnership(16, 0, 1), 4, 32, 32, null, 64);
+        int producers = 4;
+        int perProducer = 20;
+        CountDownLatch start = new CountDownLatch(1);
+        List<java.util.concurrent.CompletableFuture<Boolean>> futures = new CopyOnWriteArrayList<>();
+        AtomicInteger completed = new AtomicInteger();
+
+        List<Thread> threads = new java.util.ArrayList<>();
+        for (int p = 0; p < producers; p++) {
+            final int producerIdx = p;
+            Thread t = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < perProducer; i++) {
+                        long instanceId = producerIdx * 100L + i + 1;
+                        futures.add(pool.submit(command(instanceId), () -> {
+                            completed.incrementAndGet();
+                            return true;
+                        }));
+                    }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            t.start();
+            threads.add(t);
+        }
+        start.countDown();
+        for (Thread t : threads) {
+            t.join(5_000);
+        }
+        for (var f : futures) {
+            assertTrue(await(f));
+        }
+        assertEquals(producers * perProducer, completed.get());
+
+        pool.close();
+        var afterClose = pool.submit(command(999L), () -> true);
+        assertTrue(afterClose.isCompletedExceptionally(), "close() 后新提交必须失败");
+    }
+
+    @Test
+    /** 方法说明：小容量 RingBuffer 被活跃分片占满时，应快速背压拒绝而不是阻塞提交线程。 */
+    void rejectsQuicklyWhenRingBufferSaturated() throws Exception {
+        int shardCount = 8;
+        long[] distinct = new long[4];
+        boolean[] used = new boolean[shardCount];
+        int found = 0;
+        for (long id = 1L; found < distinct.length; id++) {
+            int s = com.workflow.common.ShardHash.shardOf(id, shardCount);
+            if (!used[s]) {
+                used[s] = true;
+                distinct[found++] = id;
+            }
+        }
+        try (SerialShardExecutor pool = new SerialShardExecutor(
+                new ModuloShardOwnership(shardCount, 0, 1), 1, 4, 32, null, 2)) {
+            CountDownLatch release = new CountDownLatch(1);
+            var f0 = pool.submit(command(distinct[0]), () -> awaitLatch(release));
+            var f1 = pool.submit(command(distinct[1]), () -> awaitLatch(release));
+            var f2 = pool.submit(command(distinct[2]), () -> awaitLatch(release));
+            var f3 = pool.submit(command(distinct[3]), () -> awaitLatch(release));
+            release.countDown();
+
+            int rejectedCount = 0;
+            for (var f : List.of(f0, f1, f2, f3)) {
+                if (f.isCompletedExceptionally()) {
+                    rejectedCount++;
+                    Throwable cause = assertThrows(java.util.concurrent.ExecutionException.class, f::get).getCause();
+                    assertTrue(cause instanceof java.util.concurrent.RejectedExecutionException,
+                            "背压异常应为 RejectedExecutionException，实际=" + cause);
+                } else {
+                    assertTrue(await(f));
+                }
+            }
+            assertTrue(rejectedCount >= 1, "RingBuffer 容量=2 时 4 个同时阻塞的分片至少应触发 1 次背压拒绝");
+        }
+    }
+
+    /** 方法说明：两个不同分片必须在同一个栅栏处会合，证明存在真并行。 */
+    private static boolean awaitBarrier(CountDownLatch latch) {
+        latch.countDown();
+        try {
+            return latch.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

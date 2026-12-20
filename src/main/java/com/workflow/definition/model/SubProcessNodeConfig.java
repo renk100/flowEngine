@@ -24,7 +24,8 @@ public record SubProcessNodeConfig(
         int requiredCount,
         List<String> writebackVariables,
         SubProcessErrorPolicy onErrorPolicy,
-        boolean cancelRemainingOnComplete) {
+        boolean cancelRemainingOnComplete,
+        boolean waitForCompletion) {
 
     /** 方法说明：规范化默认值并复制集合字段，保证配置不可变。 */
     public SubProcessNodeConfig {
@@ -38,7 +39,20 @@ public record SubProcessNodeConfig(
         }
     }
 
-    /** 兼容 6 参构造器：默认达标放行后自动取消剩余未完成子流程。 */
+    /** 兼容 7 参构造器：默认同步等待子流程完成（阻塞主流程）。 */
+    public SubProcessNodeConfig(
+            List<String> keys,
+            String resolverName,
+            SubProcessCompletionCondition completionCondition,
+            int requiredCount,
+            List<String> writebackVariables,
+            SubProcessErrorPolicy onErrorPolicy,
+            boolean cancelRemainingOnComplete) {
+        this(keys, resolverName, completionCondition, requiredCount, writebackVariables,
+                onErrorPolicy, cancelRemainingOnComplete, true);
+    }
+
+    /** 兼容 6 参构造器：默认达标放行后自动取消剩余未完成子流程，且同步等待子流程完成。 */
     public SubProcessNodeConfig(
             List<String> keys,
             String resolverName,
@@ -46,7 +60,7 @@ public record SubProcessNodeConfig(
             int requiredCount,
             List<String> writebackVariables,
             SubProcessErrorPolicy onErrorPolicy) {
-        this(keys, resolverName, completionCondition, requiredCount, writebackVariables, onErrorPolicy, true);
+        this(keys, resolverName, completionCondition, requiredCount, writebackVariables, onErrorPolicy, true, true);
     }
 
     /** 方法说明：判断节点是否启用独立实例模式（静态 key 或动态解析器任一非空）。 */
@@ -62,6 +76,6 @@ public record SubProcessNodeConfig(
     /** 方法说明：创建全部默认值的空配置（非实例模式）。 */
     public static SubProcessNodeConfig empty() {
         return new SubProcessNodeConfig(List.of(), null,
-                SubProcessCompletionCondition.ALL, 1, List.of(), SubProcessErrorPolicy.WAIT, true);
+                SubProcessCompletionCondition.ALL, 1, List.of(), SubProcessErrorPolicy.WAIT, true, true);
     }
 }

@@ -6,6 +6,8 @@ public enum PlannedActionType {
     MARK_TASK_DONE,
     ADD_TASK,
     ADD_SIGN_TASK,
+    /** 加签拒绝后的最终决定任务；通过/拒绝直接决定节点结果。 */
+    ADD_SIGN_DECISION_TASK,
     TRANSFER_TASK,
     TERMINATE_NODE,
     ACTIVATE_TARGET_NODE,

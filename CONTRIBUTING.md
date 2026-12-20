@@ -45,15 +45,27 @@ mvn test -Dtest=SomeTest        # 单测
 - **性能**：大表查询必须走索引且可用 `EXPLAIN` 验证；新增后台通道必须定义
   "领取租约 + 崩溃回收"（参考 `scheduled_job`/`event_outbox` 的 claimed_at 模式）。
 
+### 复合状态机变更（强制）
+
+流程能力不是孤立功能。任何涉及节点、任务、Token、路由或运行时覆盖的修改，必须先列出并验证它与以下状态的叠加语义：
+
+- 加签、转办、撤回、退回/直送退回、跳审、会签/或签/比例签、超时；
+- 动态审批人/网关指派、子流程、多实例、条件路由、租户边界；
+- 同批命令、重复提交、并发到达、WAL 重放、异步落库，以及进程宕机后的冷恢复。
+
+实现前需明确每种组合的优先级、任务作废范围、节点/实例终态、审计记录和恢复事实来源；
+不能因为单功能测试通过就认为改动完成。核心状态机变更至少新增一条跨功能复合回归，且覆盖一次“持久化后重启恢复”。
+
 ## 架构入口
 
 | 主题 | 文档 |
 |---|---|
 | 总览与配置 | `README.md` |
-| 多节点部署 | `docs/multi-node-deployment.md` |
-| 架构演进 | `docs/architecture-next-generation.md` |
-| 生产运维 | `docs/production-runbook.md` |
-| 测试计划 | `docs/test-plan.md` |
+| 全部文档索引 | `docs/README.md` |
+| 多节点部署 | `docs/operations/multi-node-deployment.md` |
+| 架构演进 | `docs/architecture/target-architecture.md` |
+| 生产运维 | `docs/operations/production-runbook.md` |
+| 测试计划 | `docs/testing/test-plan.md` |
 
 ## 提交 PR
 

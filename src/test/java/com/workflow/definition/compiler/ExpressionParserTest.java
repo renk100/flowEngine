@@ -5,6 +5,7 @@ import com.workflow.definition.model.ExpressionIR;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -12,6 +13,19 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ExpressionParserTest {
+
+    @Test
+    /** 方法说明：安全 FEEL 子集支持嵌套变量、括号、布尔逻辑和白名单集合函数。 */
+    void evaluatesNestedBooleanAndCollectionExpression() {
+        ExpressionIR ir = ExpressionParser.compile(
+                "applicant.department == 'R&D' and (amount >= 1000 or contains(tags, 'urgent'))");
+
+        assertTrue(ir.evaluate(Map.of(
+                "applicant", Map.of("department", "R&D"),
+                "amount", new BigDecimal("999"),
+                "tags", List.of("urgent", "budget"))));
+        assertTrue(ir.referencedVariables().containsAll(java.util.Set.of("applicant", "amount", "tags")));
+    }
 
     @Test
     /** 方法说明：流程变量以字符串落库（"10"）时，== 数字字面量必须命中（修复自连线不生效）。 */
@@ -81,5 +95,71 @@ class ExpressionParserTest {
     void nonNumericLiteralForRelationalComparisonFailsAtCompileTime() {
         assertThrows(DefinitionCompileException.class,
                 () -> ExpressionParser.compile("amount > HIGH"));
+    }
+
+    @Test
+    /** 方法说明：验证 in 运算符、列表字面量、not/! 以及布尔优先级（or < and < not）。 */
+    void evaluatesInListNotAndBooleanPrecedence() {
+        ExpressionIR inIr = ExpressionParser.compile("status in ['APPROVED', 'DONE'] and not (flagged == true)");
+        assertTrue(inIr.evaluate(Map.of("status", "APPROVED", "flagged", false)));
+        assertFalse(inIr.evaluate(Map.of("status", "APPROVED", "flagged", true)));
+        assertFalse(inIr.evaluate(Map.of("status", "REJECTED", "flagged", false)));
+
+        // or 优先级低于 and：true or false and false == true or (false and false) == true
+        ExpressionIR precedence = ExpressionParser.compile("a == 1 or b == 1 and c == 1");
+        assertTrue(precedence.evaluate(Map.of("a", 1, "b", 0, "c", 0)));
+        assertFalse(precedence.evaluate(Map.of("a", 0, "b", 1, "c", 0)));
+        assertTrue(precedence.evaluate(Map.of("a", 0, "b", 1, "c", 1)));
+
+        // ! 与括号覆盖优先级
+        ExpressionIR grouped = ExpressionParser.compile("!(a == 1 or b == 1) and c == 2");
+        assertTrue(grouped.evaluate(Map.of("a", 0, "b", 0, "c", 2)));
+        assertFalse(grouped.evaluate(Map.of("a", 1, "b", 0, "c", 2)));
+    }
+
+    @Test
+    /** 方法说明：验证全部白名单函数（contains/startsWith/endsWith/isEmpty/size/exists）及参数个数校验。 */
+    void evaluatesAllAllowListedFunctionsAndChecksArity() {
+        assertTrue(ExpressionParser.compile("startsWith(code, 'PRJ-') and endsWith(code, '-CN')")
+                .evaluate(Map.of("code", "PRJ-1001-CN")));
+        assertTrue(ExpressionParser.compile("contains(meta, 'vip') and contains(title, '紧急')")
+                .evaluate(Map.of("meta", Map.of("vip", true), "title", "紧急审批单")));
+        assertTrue(ExpressionParser.compile("isEmpty(note) and isEmpty(items)")
+                .evaluate(Map.of("note", "", "items", List.of())));
+        assertTrue(ExpressionParser.compile("size(items) >= 2 and size(title) == 3")
+                .evaluate(Map.of("items", List.of("a", "b"), "title", "abc")));
+        assertTrue(ExpressionParser.compile("exists(user.name) and not exists(user.missing)")
+                .evaluate(Map.of("user", Map.of("name", "alice"))));
+
+        assertThrows(DefinitionCompileException.class, () -> ExpressionParser.compile("contains(tags)"));
+        assertThrows(DefinitionCompileException.class, () -> ExpressionParser.compile("size(a, b)"));
+    }
+
+    @Test
+    /** 方法说明：缺失路径、null 等值比较、转义字符串与空表达式恒真语义均保持确定性。 */
+    void handlesNullMissingPathsEscapedStringsAndBlankExpression() {
+        assertTrue(ExpressionParser.compile("").evaluate(Map.of()));
+        assertTrue(ExpressionParser.compile("   ").evaluate(Map.of()));
+        assertTrue(ExpressionParser.compile("a.b.c == null").evaluate(Map.of("a", Map.of())));
+        assertFalse(ExpressionParser.compile("a.b.c != null").evaluate(Map.of()));
+        assertFalse(ExpressionParser.compile("a.b.c > 0").evaluate(Map.of()));
+        assertTrue(ExpressionParser.compile("msg == 'it\\'s ok'").evaluate(Map.of("msg", "it's ok")));
+    }
+
+    @Test
+    /** 方法说明：非白名单函数调用与非法语法必须在编译期拒绝并携带 offset 偏移位置。 */
+    void rejectsUnsafeFunctionsAndSyntaxErrorsWithOffset() {
+        DefinitionCompileException unsafe = assertThrows(DefinitionCompileException.class,
+                () -> ExpressionParser.compile("exec('id')"));
+        assertTrue(unsafe.getMessage().contains("offset"), unsafe.getMessage());
+        assertTrue(unsafe.getMessage().contains("not allow-listed"), unsafe.getMessage());
+
+        DefinitionCompileException unterminated = assertThrows(DefinitionCompileException.class,
+                () -> ExpressionParser.compile("name == 'unterminated"));
+        assertTrue(unterminated.getMessage().contains("offset"), unterminated.getMessage());
+
+        DefinitionCompileException badChar = assertThrows(DefinitionCompileException.class,
+                () -> ExpressionParser.compile("a + b"));
+        assertTrue(badChar.getMessage().contains("offset"), badChar.getMessage());
     }
 }

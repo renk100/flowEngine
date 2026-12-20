@@ -8,6 +8,8 @@ import java.time.LocalDateTime;
  */
 public class ProcessInstanceEntity {
     private Long id;
+    /** 所属租户；实例及其所有子表的授权锚点。 */
+    private String tenantId;
     private Long processDefId;
     private Integer processDefVersion;
     private Integer status;
@@ -41,6 +43,8 @@ public class ProcessInstanceEntity {
     public Long getId() { return id; }
     /** 方法说明：更新对象的 `id` 属性，保持后续处理使用最新运行时数据。 */
     public void setId(Long id) { this.id = id; }
+    public String getTenantId() { return tenantId; }
+    public void setTenantId(String tenantId) { this.tenantId = tenantId; }
     /** 方法说明：读取对象的 `processDefId` 属性，向调用方提供当前运行时数据。 */
     public Long getProcessDefId() { return processDefId; }
     /** 方法说明：更新对象的 `processDefId` 属性，保持后续处理使用最新运行时数据。 */

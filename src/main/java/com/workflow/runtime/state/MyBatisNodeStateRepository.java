@@ -5,6 +5,7 @@ import com.workflow.common.enums.TaskStatus;
 import com.workflow.persistence.entity.NodeAggregateEntity;
 import com.workflow.persistence.mapper.NodeAggregateMapper;
 import com.workflow.persistence.mapper.TaskInstanceMapper;
+import com.workflow.persistence.mapper.TaskRelationMapper;
 
 import java.util.Optional;
 
@@ -21,12 +22,21 @@ import java.util.Optional;
 public class MyBatisNodeStateRepository implements NodeStateRepository {
     private final NodeAggregateMapper nodeAggregateMapper;
     private final TaskInstanceMapper taskInstanceMapper;
+    private final TaskRelationMapper taskRelationMapper;
 
     /** 方法说明：注入节点聚合和任务实例 Mapper。 */
     public MyBatisNodeStateRepository(NodeAggregateMapper nodeAggregateMapper,
                                       TaskInstanceMapper taskInstanceMapper) {
+        this(nodeAggregateMapper, taskInstanceMapper, null);
+    }
+
+    /** 方法说明：注入任务关系 Mapper，使重启恢复时保留加签顺序约束。 */
+    public MyBatisNodeStateRepository(NodeAggregateMapper nodeAggregateMapper,
+                                      TaskInstanceMapper taskInstanceMapper,
+                                      TaskRelationMapper taskRelationMapper) {
         this.nodeAggregateMapper = nodeAggregateMapper;
         this.taskInstanceMapper = taskInstanceMapper;
+        this.taskRelationMapper = taskRelationMapper;
     }
 
     @Override
@@ -73,6 +83,20 @@ public class MyBatisNodeStateRepository implements NodeStateRepository {
             state.setStatus(task.getId(), TaskStatus.fromCode(task.getStatus()));
             state.setTaskVersion(task.getId(), task.getVersion() == null ? 0L : task.getVersion());
         });
+        if (taskRelationMapper != null) {
+            var relations = taskRelationMapper.selectByInstanceAndNode(instanceId, nodeId);
+            relations.stream()
+                    .filter(relation -> "ADD_SIGN".equals(relation.getRelationType()))
+                    .filter(relation -> state.hasTask(relation.getParentTaskId()) && state.hasTask(relation.getChildTaskId()))
+                    .forEach(relation -> state.registerAddSignRelation(
+                            relation.getParentTaskId(), relation.getChildTaskId(), relation.getStrategy(),
+                            relation.getRejectPolicy(), relation.getDecisionAssigneeId()));
+            relations.stream()
+                    .filter(relation -> "ADD_SIGN_DECISION".equals(relation.getRelationType()))
+                    .filter(relation -> state.hasTask(relation.getParentTaskId()) && state.hasTask(relation.getChildTaskId()))
+                    .forEach(relation -> state.registerAddSignDecisionRelation(
+                            relation.getParentTaskId(), relation.getChildTaskId()));
+        }
         if (aggregate != null) {
             state.setVersion(aggregate.getVersion() == null ? 0L : aggregate.getVersion());
             state.advanceLsn(aggregate.getLastAppliedLsn() == null ? 0L : aggregate.getLastAppliedLsn());

@@ -9,6 +9,7 @@ import com.workflow.definition.registry.ProcessDefinitionRegistry;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessDefinitionEntity;
 import com.workflow.runtime.cache.PendingChangeStore;
+import com.workflow.tenant.TenantContext;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -116,6 +117,7 @@ public class ProcessDefinitionService {
                     1,
                     now,
                     now);
+            entity.setTenantId(TenantContext.currentOrLegacy());
             try {
                 repository.save(entity);
                 return new PersistedDefinition(version, definitionJson, compiled);

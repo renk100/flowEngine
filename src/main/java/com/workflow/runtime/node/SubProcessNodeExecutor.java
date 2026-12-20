@@ -113,8 +113,13 @@ public class SubProcessNodeExecutor implements NodeExecutor {
         boolean resume = command.commands().stream().anyMatch(c -> c.getAction() == ActionType.SUB_PROCESS_RESUME);
         if (!resume) {
             // ① 首次进入：登记触发分支的 tokenId 与节点 key，避免并行网关下挂起错误分支
+            int chainDepth = defaultChainDepth(command);
             cs.addSubProcessLaunch(new SubProcessLaunchChange(
-                    key, defaultChainDepth(command), command.token().tokenId()));
+                    key, chainDepth, command.token().tokenId()));
+            // ② 异步不阻塞模式：启动意图已登记，主流程不等待子流程完成，立即按出边继续向下流转
+            if (!configuration.instanceConfig().waitForCompletion()) {
+                return advanceAsync(command, cs, key, Math.max(chainDepth, 1));
+            }
             return new NodeExecutionResult(cs, List.of(KernelSignal.none()));
         }
         // ② 子流程完成恢复：读取恢复命令
@@ -128,6 +133,30 @@ public class SubProcessNodeExecutor implements NodeExecutor {
         String moveTo = String.valueOf(rc.getExtra().getOrDefault("subProcessMoveTo", ""));
         if (moveTo.isBlank()) return new NodeExecutionResult(cs, List.of(KernelSignal.none()));
         return new NodeExecutionResult(cs, List.of(KernelSignal.moveTo(moveTo, defaultChainDepth(command))));
+    }
+
+    /** 方法说明：异步不阻塞子流程触发后立即解析非驳回出边并推进父流程 Token。 */
+    private NodeExecutionResult advanceAsync(NodeExecutionCommand command, ChangeSet cs, String nodeKey, int depth) {
+        CompiledDefinition definition = command.compiledDefinition();
+        if (definition == null || definition.routeTable() == null) {
+            return new NodeExecutionResult(cs, List.of(KernelSignal.none()));
+        }
+        List<String> targets = RouteTableReader.passTargets(nodeKey, definition.routeTable());
+        if (targets.isEmpty() && definition.graph() != null) {
+            targets = definition.graph().nodes().values().stream()
+                    .filter(node -> node.nodeType() == NodeType.END)
+                    .map(ExecutionGraphNode::nodeDefKey)
+                    .findFirst()
+                    .map(List::of)
+                    .orElse(List.of());
+        }
+        if (targets.isEmpty()) {
+            return new NodeExecutionResult(cs, List.of(KernelSignal.none()));
+        }
+        if (targets.size() == 1) {
+            return new NodeExecutionResult(cs, List.of(KernelSignal.moveTo(targets.getFirst(), depth)));
+        }
+        return new NodeExecutionResult(cs, List.of(KernelSignal.fork(targets, command.token().scopeType(), depth)));
     }
 
     /** 方法说明：解析当前节点默认自动流转链深度，定义提供者缺失时返回 0。 */

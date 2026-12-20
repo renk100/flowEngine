@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Optional;
 import com.workflow.common.InstanceStatusCodec;
 import com.workflow.writebuffer.MyBatisStorageSink;
+import com.workflow.tenant.TenantContext;
 
 
 /**
@@ -58,6 +59,7 @@ public class MyBatisWorkflowInstanceRepository implements WorkflowInstanceReposi
                 instance.startedAt(),
                 instance.finishedAt());
         entity.setBusinessKey(instance.businessKey());
+        entity.setTenantId(TenantContext.currentOrLegacy());
         entity.setParentProcessInstanceId(instance.parentProcessInstanceId());
         entity.setParentActivityId(instance.parentActivityId());
         entity.setSubProcessDepth(instance.subProcessDepth());

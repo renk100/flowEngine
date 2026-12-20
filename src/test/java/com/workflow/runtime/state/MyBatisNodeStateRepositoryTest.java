@@ -7,6 +7,8 @@ import com.workflow.persistence.entity.NodeAggregateEntity;
 import com.workflow.persistence.entity.TaskInstanceEntity;
 import com.workflow.persistence.mapper.NodeAggregateMapper;
 import com.workflow.persistence.mapper.TaskInstanceMapper;
+import com.workflow.persistence.mapper.TaskRelationMapper;
+import com.workflow.persistence.entity.TaskRelationEntity;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
@@ -14,8 +16,67 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class MyBatisNodeStateRepositoryTest {
+
+    @Test
+    /** 方法说明：服务重启后必须从 task_relation 恢复前/后加签依赖，不能降级为并行处理。 */
+    void restoresAddSignStrategyFromTaskRelations() {
+        TaskInstanceEntity parent = task(101L, 100L, 10L, TaskStatus.PENDING.code);
+        TaskInstanceEntity child = task(102L, 100L, 10L, TaskStatus.PENDING.code);
+        NodeAggregateMapper aggregateMapper = mock(NodeAggregateMapper.class);
+        TaskInstanceMapper taskMapper = mock(TaskInstanceMapper.class);
+        TaskRelationMapper relationMapper = mock(TaskRelationMapper.class);
+        when(taskMapper.selectByNodeId(10L)).thenReturn(List.of(parent, child));
+
+        TaskRelationEntity relation = new TaskRelationEntity();
+        relation.setRelationType("ADD_SIGN");
+        relation.setParentTaskId(101L);
+        relation.setChildTaskId(102L);
+        relation.setStrategy("AFTER");
+        when(relationMapper.selectByInstanceAndNode(100L, 10L)).thenReturn(List.of(relation));
+
+        NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper, relationMapper)
+                .find(100L, 10L, "approve").orElseThrow();
+
+        assertTrue(restored.canActOnTask(101L));
+        assertFalse(restored.canActOnTask(102L), "后加签必须等原任务通过后才可处理");
+    }
+
+    @Test
+    /** 方法说明：最终决定任务在进程重启后仍需保留其节点终态决定权。 */
+    void restoresAddSignFinalDecisionTaskFromRelations() {
+        TaskInstanceEntity original = task(101L, 100L, 10L, TaskStatus.VOIDED.code);
+        TaskInstanceEntity rejectedAddSign = task(102L, 100L, 10L, TaskStatus.REJECTED.code);
+        TaskInstanceEntity finalDecision = task(103L, 100L, 10L, TaskStatus.PENDING.code);
+        NodeAggregateMapper aggregateMapper = mock(NodeAggregateMapper.class);
+        TaskInstanceMapper taskMapper = mock(TaskInstanceMapper.class);
+        TaskRelationMapper relationMapper = mock(TaskRelationMapper.class);
+        when(taskMapper.selectByNodeId(10L)).thenReturn(List.of(original, rejectedAddSign, finalDecision));
+
+        TaskRelationEntity addSign = new TaskRelationEntity();
+        addSign.setRelationType("ADD_SIGN");
+        addSign.setParentTaskId(101L);
+        addSign.setChildTaskId(102L);
+        addSign.setStrategy("BEFORE");
+        addSign.setRejectPolicy("HANDOFF_TO_ADDER");
+        addSign.setDecisionAssigneeId(3001L);
+        TaskRelationEntity decision = new TaskRelationEntity();
+        decision.setRelationType("ADD_SIGN_DECISION");
+        decision.setParentTaskId(102L);
+        decision.setChildTaskId(103L);
+        when(relationMapper.selectByInstanceAndNode(100L, 10L)).thenReturn(List.of(addSign, decision));
+
+        NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper, relationMapper)
+                .find(100L, 10L, "approve").orElseThrow();
+
+        assertTrue(restored.isAddSignDecisionTask(103L));
+        assertTrue(restored.canActOnTask(103L));
+        assertTrue(restored.hasPendingAddSignTask());
+    }
 
     @Test
     /** 方法说明：验证恢复任务状态、节点版本、LSN 和终止标志，供会签连续命令使用。 */

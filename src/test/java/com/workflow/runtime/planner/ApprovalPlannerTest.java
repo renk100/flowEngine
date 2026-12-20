@@ -185,6 +185,25 @@ class ApprovalPlannerTest {
         assertTrue(state.hasPendingAddSignTask());
     }
 
+    @Test
+    /** 方法说明：前加签在或签节点被驳回时必须结束节点，不能留下被锁住的原任务。 */
+    void orSignRejectsWhenBeforeAddSignIsRejected() {
+        NodeState state = NodeState.freshInit(1L, 10L, "approve", 2);
+        state.registerTask(101L);
+        state.registerTask(102L);
+        state.registerAddSignRelation(101L, 102L, "BEFORE");
+        ExecutionGraphNode node = ExecutionGraphNode.approval(
+                "approve", SignStrategyType.OR_SIGN, 1.0, 8, List.of());
+        ApprovalPlanner planner = new ApprovalPlanner(Map.of(SignStrategyType.OR_SIGN, new OrSignStrategy()));
+        Command rejectChild = new Command();
+        rejectChild.setTaskId(102L);
+        rejectChild.setAction(ActionType.REJECT);
+
+        List<PlannedAction> actions = planner.plan(state, List.of(rejectChild), node, null);
+
+        assertEquals(NodeStatus.REJECTED, actions.get(1).nodeStatus());
+    }
+
     /** 方法说明：构建单条无条件出线的编译制品。 */
     private static CompiledDefinition definitionWithEdge(String from, String to) {
         return definitionWithEdges(from, List.of(to));

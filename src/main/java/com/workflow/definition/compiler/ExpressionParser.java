@@ -1,4 +1,4 @@
-/** 模块说明：实现简单的表达式解析器，将条件字符串编译为 ExpressionIR。 */
+/** 模块说明：安全 FEEL 子集表达式的编译入口。 */
 package com.workflow.definition.compiler;
 
 import com.workflow.definition.model.ExpressionIR;
@@ -7,153 +7,324 @@ import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.function.IntPredicate;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
- * 简单表达式解析器，将条件字符串编译为可运行的 ExpressionIR。
+ * 编译安全的类 FEEL 条件表达式。
  *
- * 依赖说明：
- * - 支持比较运算：>、>=、<、<=、==、!=
- * - 支持字符串字面量（单引号或双引号）
- * - 支持数字字面量
- * - 数值统一用 BigDecimal 比较，避免 double 在超大整数、高精度小数、Float 尾差上的精度丢失。
- * - 编译期一次性解析为 Lambda，运行时直接求值。
- * - 后续可替换为 ANTLR/Janino 等完整表达式引擎。
+ * <p>仅使用 JDK 标量、Map 和 Collection：没有脚本引擎、反射调用、赋值或循环。支持布尔逻辑、
+ * 括号、嵌套变量路径、比较、in、列表及固定白名单函数。表达式仅在部署期解析，运行期直接执行 AST。</p>
  */
 public final class ExpressionParser {
     private static final Logger log = LoggerFactory.getLogger(ExpressionParser.class);
 
-    /** 匹配：变量名 比较运算符 值 */
-    private static final Pattern COMPARISON_PATTERN = Pattern.compile(
-            "\\s*(\\w+)\\s*(>=|<=|==|!=|>|<)\\s*(.+?)\\s*");
-
-    /** 方法说明：工具类禁止实例化。 */
     private ExpressionParser() {
     }
 
-    /** 方法说明：将条件字符串编译为 ExpressionIR，编译失败时抛出异常。 */
+    /** 方法说明：编译 DSL；空表达式沿用旧版恒真语义。 */
     public static ExpressionIR compile(String expression) {
         if (expression == null || expression.isBlank()) {
             return variables -> true;
         }
-        String trimmed = expression.trim();
-        Matcher matcher = COMPARISON_PATTERN.matcher(trimmed);
-        if (!matcher.matches()) {
-            throw new DefinitionCompileException("无法解析表达式: " + expression);
-        }
-        String variableName = matcher.group(1);
-        String operator = matcher.group(2);
-        String rawValue = matcher.group(3);
-
-        Object parsedValue = parseValue(rawValue);
-        log.debug("表达式编译成功 expr={} variable={} operator={} value={}({})",
-                trimmed, variableName, operator, rawValue, parsedValue.getClass().getSimpleName());
-
-        return createIR(variableName, operator, parsedValue, trimmed);
+        Parser parser = new Parser(expression);
+        ValueNode root = parser.parseExpression();
+        parser.expect(TokenType.EOF);
+        Set<String> references = Set.copyOf(parser.references);
+        log.debug("安全表达式编译成功 expr={} referencedRoots={}", expression, references);
+        return new CompiledExpression(expression, references, root);
     }
 
-    /** 方法说明：解析字面量值，区分数字和字符串。
-     *  数字用 BigDecimal 保留原始精度：若用 Double，9007199254740993 会在编译期
-     *  就被截成 9007199254740992，运行时再精确也无法恢复。 */
-    private static Object parseValue(String raw) {
-        String literal = raw.trim();
-        if (literal.startsWith("'") && literal.endsWith("'")) {
-            return literal.substring(1, literal.length() - 1);
+    /** 方法说明：携带表达式元数据的不可变编译制品。 */
+    private record CompiledExpression(String raw, Set<String> references, ValueNode root) implements ExpressionIR {
+        @Override public boolean evaluate(Map<String, Object> variables) {
+            return Values.bool(root.value(variables == null ? Map.of() : variables));
         }
-        if (literal.startsWith("\"") && literal.endsWith("\"")) {
-            return literal.substring(1, literal.length() - 1);
-        }
-        try {
-            return new BigDecimal(literal);
-        } catch (NumberFormatException e) {
-            return literal;
-        }
+        @Override public Set<String> referencedVariables() { return references; }
+        @Override public String rawExpression() { return raw; }
     }
 
-    /** 方法说明：按运算符创建对应的 ExpressionIR（保留引用变量名与原始表达式供运行图预测）。
-     *  数值比较统一走 BigDecimal.compareTo，避免 double 的精度丢失。 */
-    private static ExpressionIR createIR(String varName, String operator, Object literal, String rawExpr) {
-        ExpressionIR delegate = switch (operator) {
-            case ">" -> numericComparison(varName, literal, rawExpr, cmp -> cmp > 0);
-            case ">=" -> numericComparison(varName, literal, rawExpr, cmp -> cmp >= 0);
-            case "<" -> numericComparison(varName, literal, rawExpr, cmp -> cmp < 0);
-            case "<=" -> numericComparison(varName, literal, rawExpr, cmp -> cmp <= 0);
-            case "==" -> variables -> {
-                Object v = variables.get(varName);
-                return v != null && valuesEqual(v, literal);
-            };
-            case "!=" -> variables -> {
-                Object v = variables.get(varName);
-                return v != null && !valuesEqual(v, literal);
-            };
-            default -> throw new DefinitionCompileException("不支持的运算符: " + operator + " in " + rawExpr);
-        };
-        return new CompiledExpression(Set.of(varName), rawExpr, delegate);
-    }
+    @FunctionalInterface
+    private interface ValueNode { Object value(Map<String, Object> variables); }
 
-    /** 携带元数据（引用变量名与原始表达式）的编译后表达式，支持预测阶段缺变量判定。 */
-    private record CompiledExpression(Set<String> referencedVariables, String rawExpression,
-                                      ExpressionIR delegate) implements ExpressionIR {
-        /** 方法说明：委托底层表达式执行求值。 */
-        @Override
-        public boolean evaluate(Map<String, Object> variables) {
-            return delegate.evaluate(variables);
-        }
-    }
+    /** 递归下降解析器，优先级从低到高为 or、and、not、comparison、primary。 */
+    private static final class Parser {
+        private static final int MAX_TOKENS = 1_024;
+        private final String source;
+        private final Lexer lexer;
+        private final Set<String> references = new LinkedHashSet<>();
+        private Token current;
+        private int tokenCount;
 
-    /** 方法说明：创建数值比较 IR。
-     *  字面量在编译期转 BigDecimal（非法字面量直接编译失败）；变量缺失时返回 false。 */
-    private static ExpressionIR numericComparison(String varName, Object literal, String rawExpr,
-                                                  IntPredicate predicate) {
-        BigDecimal expected;
-        try {
-            expected = toBigDecimal(literal);
-        } catch (NumberFormatException e) {
-            throw new DefinitionCompileException("数值比较要求数值字面量: " + rawExpr);
+        private Parser(String source) {
+            this.source = source;
+            this.lexer = new Lexer(source);
+            advance();
         }
-        return variables -> {
-            Object v = variables.get(varName);
-            return v != null && predicate.test(toBigDecimal(v).compareTo(expected));
-        };
-    }
 
-    /** 方法说明：把数值或数字字符串转成 BigDecimal，保留十进制精度。
-     *  - Float 用 Float.toString，避免 0.1f 扩宽成 double 后变成 0.10000000149011612；
-     *  - Double 用 BigDecimal.valueOf（内部 Double.toString），得到最短往返表示；
-     *  - 整型/BigInteger 精确转换；其余 Number/字符串按 toString 解析。 */
-    private static BigDecimal toBigDecimal(Object v) {
-        if (v instanceof BigDecimal bd) {
-            return bd;
-        }
-        if (v instanceof BigInteger bi) {
-            return new BigDecimal(bi);
-        }
-        if (v instanceof Byte || v instanceof Short || v instanceof Integer || v instanceof Long) {
-            return BigDecimal.valueOf(((Number) v).longValue());
-        }
-        if (v instanceof Float f) {
-            return new BigDecimal(Float.toString(f));
-        }
-        if (v instanceof Double d) {
-            return BigDecimal.valueOf(d);
-        }
-        return new BigDecimal(v.toString().trim());
-    }
+        private ValueNode parseExpression() { return parseOr(); }
 
-    /** 方法说明：等值比较时做数值强转，兼容流程变量以字符串落库（如 "10" == 10）的场景。
-     *  数值转 BigDecimal 后用 compareTo 比较：既不丢精度，也忽略 1 与 1.00 的 scale 差异。 */
-    private static boolean valuesEqual(Object v, Object literal) {
-        if (v instanceof Number || literal instanceof Number) {
-            try {
-                return toBigDecimal(v).compareTo(toBigDecimal(literal)) == 0;
-            } catch (NumberFormatException e) {
-                return false;
+        private ValueNode parseOr() {
+            ValueNode node = parseAnd();
+            while (match(TokenType.OR)) {
+                ValueNode left = node;
+                ValueNode right = parseAnd();
+                node = vars -> Values.bool(left.value(vars)) || Values.bool(right.value(vars));
             }
+            return node;
         }
-        return v.equals(literal);
+
+        private ValueNode parseAnd() {
+            ValueNode node = parseNot();
+            while (match(TokenType.AND)) {
+                ValueNode left = node;
+                ValueNode right = parseNot();
+                node = vars -> Values.bool(left.value(vars)) && Values.bool(right.value(vars));
+            }
+            return node;
+        }
+
+        private ValueNode parseNot() {
+            if (!match(TokenType.NOT)) return parseComparison();
+            ValueNode value = parseNot();
+            return vars -> !Values.bool(value.value(vars));
+        }
+
+        private ValueNode parseComparison() {
+            ValueNode left = parsePrimary();
+            TokenType operator = current.type;
+            if (!operator.comparison()) return left;
+            advance();
+            Token rightStart = current;
+            ValueNode right = parsePrimary();
+            // 保持历史 DSL 契约：关系比较右侧必须是数值字面量，防止把未加引号的 HIGH
+            // 误当变量后延迟到运行期才静默返回 false。复杂表达式仍可用函数/布尔组合完成分支判断。
+            if ((operator == TokenType.GT || operator == TokenType.GE || operator == TokenType.LT || operator == TokenType.LE)
+                    && rightStart.type == TokenType.IDENTIFIER) {
+                throw errorAt(rightStart.position, "numeric comparison requires numeric literal");
+            }
+            return switch (operator) {
+                case EQ -> vars -> Values.equals(left.value(vars), right.value(vars));
+                case NE -> vars -> !Values.equals(left.value(vars), right.value(vars));
+                case GT -> vars -> Values.greater(left.value(vars), right.value(vars));
+                case GE -> vars -> Values.greaterOrEqual(left.value(vars), right.value(vars));
+                case LT -> vars -> Values.less(left.value(vars), right.value(vars));
+                case LE -> vars -> Values.lessOrEqual(left.value(vars), right.value(vars));
+                case IN -> vars -> Values.contains(right.value(vars), left.value(vars));
+                default -> throw error("unsupported comparison");
+            };
+        }
+
+        private ValueNode parsePrimary() {
+            Token token = current;
+            if (match(TokenType.LPAREN)) {
+                ValueNode node = parseExpression();
+                expect(TokenType.RPAREN);
+                return node;
+            }
+            if (match(TokenType.LBRACKET)) {
+                List<ValueNode> values = new ArrayList<>();
+                if (!match(TokenType.RBRACKET)) {
+                    do values.add(parseExpression()); while (match(TokenType.COMMA));
+                    expect(TokenType.RBRACKET);
+                }
+                return vars -> values.stream().map(value -> value.value(vars)).toList();
+            }
+            if (match(TokenType.NUMBER) || match(TokenType.STRING)) return ignored -> token.value;
+            if (match(TokenType.TRUE)) return ignored -> Boolean.TRUE;
+            if (match(TokenType.FALSE)) return ignored -> Boolean.FALSE;
+            if (match(TokenType.NULL)) return ignored -> null;
+            if (!match(TokenType.IDENTIFIER)) throw error("expected value");
+
+            String name = token.text;
+            if (match(TokenType.LPAREN)) {
+                List<ValueNode> arguments = new ArrayList<>();
+                if (!match(TokenType.RPAREN)) {
+                    do arguments.add(parseExpression()); while (match(TokenType.COMMA));
+                    expect(TokenType.RPAREN);
+                }
+                return function(name, arguments, token.position);
+            }
+            List<String> path = new ArrayList<>(List.of(name));
+            while (match(TokenType.DOT)) {
+                Token segment = current;
+                expect(TokenType.IDENTIFIER);
+                path.add(segment.text);
+            }
+            references.add(name);
+            return vars -> Values.path(vars, path);
+        }
+
+        private ValueNode function(String name, List<ValueNode> arguments, int position) {
+            return switch (name.toLowerCase(Locale.ROOT)) {
+                case "contains" -> arity(name, arguments, 2, position,
+                        vars -> Values.contains(arguments.get(0).value(vars), arguments.get(1).value(vars)));
+                case "startswith" -> arity(name, arguments, 2, position,
+                        vars -> Values.string(arguments.get(0).value(vars)).startsWith(Values.string(arguments.get(1).value(vars))));
+                case "endswith" -> arity(name, arguments, 2, position,
+                        vars -> Values.string(arguments.get(0).value(vars)).endsWith(Values.string(arguments.get(1).value(vars))));
+                case "isempty" -> arity(name, arguments, 1, position, vars -> Values.empty(arguments.getFirst().value(vars)));
+                case "size" -> arity(name, arguments, 1, position, vars -> Values.size(arguments.getFirst().value(vars)));
+                case "exists" -> arity(name, arguments, 1, position, vars -> arguments.getFirst().value(vars) != null);
+                default -> throw errorAt(position, "function is not allow-listed: " + name);
+            };
+        }
+
+        private ValueNode arity(String name, List<ValueNode> values, int expected, int position, ValueNode node) {
+            if (values.size() != expected) throw errorAt(position, name + " expects " + expected + " argument(s)");
+            return node;
+        }
+
+        private boolean match(TokenType type) {
+            if (current.type != type) return false;
+            advance();
+            return true;
+        }
+        private void expect(TokenType type) { if (!match(type)) throw error("expected " + type); }
+        private void advance() {
+            if (++tokenCount > MAX_TOKENS) throw error("expression exceeds " + MAX_TOKENS + " tokens");
+            current = lexer.next();
+        }
+        private DefinitionCompileException error(String message) { return errorAt(current == null ? 0 : current.position, message); }
+        private DefinitionCompileException errorAt(int position, String message) {
+            return new DefinitionCompileException("无法解析表达式 at offset " + position + ": " + message + " in " + source);
+        }
+    }
+
+    /** 只处理白名单数据类型的值操作，绝不通过 getter 或反射读取业务对象。 */
+    private static final class Values {
+        private static boolean bool(Object value) { return value instanceof Boolean result && result; }
+        private static Object path(Map<String, Object> variables, List<String> path) {
+            Object result = variables.get(path.getFirst());
+            for (int i = 1; i < path.size() && result != null; i++) {
+                if (!(result instanceof Map<?, ?> map)) return null;
+                result = map.get(path.get(i));
+            }
+            return result;
+        }
+        private static boolean equals(Object left, Object right) {
+            if (left == null || right == null) return left == right;
+            try {
+                if (left instanceof Number || right instanceof Number) return decimal(left).compareTo(decimal(right)) == 0;
+            } catch (NumberFormatException ignored) { return false; }
+            return Objects.equals(left, right);
+        }
+        private static boolean greater(Object left, Object right) { return relation(left, right, value -> value > 0); }
+        private static boolean greaterOrEqual(Object left, Object right) { return relation(left, right, value -> value >= 0); }
+        private static boolean less(Object left, Object right) { return relation(left, right, value -> value < 0); }
+        private static boolean lessOrEqual(Object left, Object right) { return relation(left, right, value -> value <= 0); }
+        private static boolean relation(Object left, Object right, java.util.function.IntPredicate predicate) {
+            if (left == null || right == null) return false;
+            try { return predicate.test(decimal(left).compareTo(decimal(right))); }
+            catch (NumberFormatException ignored) { return false; }
+        }
+        private static BigDecimal decimal(Object value) {
+            if (value instanceof BigDecimal decimal) return decimal;
+            if (value instanceof BigInteger integer) return new BigDecimal(integer);
+            if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) return BigDecimal.valueOf(((Number) value).longValue());
+            if (value instanceof Float floating) return new BigDecimal(Float.toString(floating));
+            if (value instanceof Double floating) return BigDecimal.valueOf(floating);
+            return new BigDecimal(value.toString().trim());
+        }
+        private static boolean contains(Object container, Object expected) {
+            if (container instanceof Collection<?> collection) return collection.stream().anyMatch(item -> equals(item, expected));
+            if (container instanceof Map<?, ?> map) return map.containsKey(expected);
+            return container != null && expected != null && string(container).contains(string(expected));
+        }
+        private static String string(Object value) { return value == null ? "" : String.valueOf(value); }
+        private static boolean empty(Object value) {
+            return value == null || value instanceof CharSequence text && text.isEmpty()
+                    || value instanceof Collection<?> collection && collection.isEmpty()
+                    || value instanceof Map<?, ?> map && map.isEmpty();
+        }
+        private static int size(Object value) {
+            if (value instanceof CharSequence text) return text.length();
+            if (value instanceof Collection<?> collection) return collection.size();
+            if (value instanceof Map<?, ?> map) return map.size();
+            return 0;
+        }
+    }
+
+    private enum TokenType {
+        IDENTIFIER, NUMBER, STRING, TRUE, FALSE, NULL, AND, OR, NOT, IN,
+        EQ, NE, GT, GE, LT, LE, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, DOT, EOF;
+        private boolean comparison() { return this == EQ || this == NE || this == GT || this == GE || this == LT || this == LE || this == IN; }
+    }
+    private record Token(TokenType type, String text, Object value, int position) { }
+
+    /** 极小 lexer：字符串仅允许转义下一个字符，拒绝脚本语法。 */
+    private static final class Lexer {
+        private final String source;
+        private int index;
+        private Lexer(String source) { this.source = source; }
+        private Token next() {
+            whitespace();
+            int start = index;
+            if (index >= source.length()) return new Token(TokenType.EOF, "", null, index);
+            char ch = source.charAt(index++);
+            return switch (ch) {
+                case '(' -> token(TokenType.LPAREN, start); case ')' -> token(TokenType.RPAREN, start);
+                case '[' -> token(TokenType.LBRACKET, start); case ']' -> token(TokenType.RBRACKET, start);
+                case ',' -> token(TokenType.COMMA, start); case '.' -> token(TokenType.DOT, start);
+                case '=' -> operator('=', TokenType.EQ, TokenType.EQ, start);
+                case '!' -> operator('=', TokenType.NE, TokenType.NOT, start);
+                case '>' -> operator('=', TokenType.GE, TokenType.GT, start);
+                case '<' -> operator('=', TokenType.LE, TokenType.LT, start);
+                case '&' -> pair('&', TokenType.AND, start); case '|' -> pair('|', TokenType.OR, start);
+                case '\'', '"' -> string(ch, start);
+                default -> value(ch, start);
+            };
+        }
+        private Token value(char ch, int start) {
+            if (Character.isDigit(ch) || ch == '-' && index < source.length() && Character.isDigit(source.charAt(index))) {
+                return number(start);
+            }
+            if (Character.isLetter(ch) || ch == '_') {
+                return identifier(start);
+            }
+            throw invalid(start, "unexpected character '" + ch + "'");
+        }
+        private Token number(int start) {
+            while (index < source.length() && (Character.isDigit(source.charAt(index)) || source.charAt(index) == '.')) index++;
+            String text = source.substring(start, index);
+            try { return new Token(TokenType.NUMBER, text, new BigDecimal(text), start); }
+            catch (NumberFormatException ignored) { throw invalid(start, "invalid number"); }
+        }
+        private Token identifier(int start) {
+            while (index < source.length() && (Character.isLetterOrDigit(source.charAt(index)) || source.charAt(index) == '_')) index++;
+            String text = source.substring(start, index);
+            return switch (text.toLowerCase(Locale.ROOT)) {
+                case "true" -> new Token(TokenType.TRUE, text, true, start); case "false" -> new Token(TokenType.FALSE, text, false, start);
+                case "null" -> new Token(TokenType.NULL, text, null, start); case "and" -> token(TokenType.AND, start);
+                case "or" -> token(TokenType.OR, start); case "not" -> token(TokenType.NOT, start); case "in" -> token(TokenType.IN, start);
+                default -> new Token(TokenType.IDENTIFIER, text, text, start);
+            };
+        }
+        private Token string(char quote, int start) {
+            StringBuilder result = new StringBuilder();
+            while (index < source.length()) {
+                char ch = source.charAt(index++);
+                if (ch == quote) return new Token(TokenType.STRING, result.toString(), result.toString(), start);
+                if (ch == '\\' && index < source.length()) result.append(source.charAt(index++)); else result.append(ch);
+            }
+            throw invalid(start, "unterminated string");
+        }
+        private Token operator(char expected, TokenType paired, TokenType single, int start) {
+            if (index < source.length() && source.charAt(index) == expected) { index++; return token(paired, start); }
+            return token(single, start);
+        }
+        private Token pair(char expected, TokenType type, int start) {
+            if (index >= source.length() || source.charAt(index++) != expected) throw invalid(start, "expected '" + expected + "'");
+            return token(type, start);
+        }
+        private Token token(TokenType type, int start) { return new Token(type, source.substring(start, index), null, start); }
+        private void whitespace() { while (index < source.length() && Character.isWhitespace(source.charAt(index))) index++; }
+        private DefinitionCompileException invalid(int position, String message) { return new DefinitionCompileException("无法解析表达式 at offset " + position + ": " + message + " in " + source); }
     }
 }

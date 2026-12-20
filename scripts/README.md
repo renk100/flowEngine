@@ -3,20 +3,34 @@
 所有脚本默认访问 `http://127.0.0.1:8080`，可用命令行参数（`--base` / `--base-url`）或环境变量
 `WORKFLOW_BASE_URL` 覆盖。真实接口脚本需要先启动 Spring Boot 服务（依赖 MySQL/Redis），并确保目标库可写。
 
-## 脚本清单
+## 工具分组
+
+这些脚本只通过 HTTP 调用已启动服务，不主动清空业务表；需要清库的隔离基准在 [`../perf/`](../perf/README.md)。
+
+### 功能与接口验证
 
 | 脚本 | 用途 |
 |---|---|
-| `test_definitions.py` | 公共模块：默认地址解析、动态部署等价功能/压测流程定义 |
-| `api_functional_test.py` | 全接口功能完整性测试（定义/实例/任务/批量/集群/异步/管理面） |
-| `functional_cases.py` | 用例驱动业务流程测试（支持 `--case uc01` 单测） |
-| `api_pressure_test.py` | 实例启动接口 HTTP 压测（未指定定义时自动部署） |
-| `full_api_stress_test.py` | 全接口压测 + 运行图/子流程断言（支持 `--def-id` 复用定义） |
-| `action_query_pressure_test.py` | 动作矩阵（transfer/reject/jump/withdraw）+ 查询接口压测 |
-| `unified_pressure_test.py` | 统一模式压测：start / approve / strong / approve-only / add-sign，支持 `--duration-s` |
-| `sustained_pressure_test.py` | 长时稳态压测（start 或 approve 模式） |
-| `async_pressure_test.py` | ASYNC 模式启动压测 + 激活意图/首节点续跑验证 |
-| `mysql_status_sampler.py` | MariaDB 状态采样（fsync、锁等待、慢查询、网络吞吐） |
+| `api_functional_test.py` | 全接口功能完整性测试（定义、实例、任务、批量、集群、异步、管理面） |
+| `functional_cases.py` | 用例驱动的端到端业务流程验证，支持 `--case uc01` 聚焦单用例 |
+| `test_definitions.py` | 公共模块：默认地址解析和动态部署等价测试定义，不单独执行 |
+
+### 压力与稳定性验证
+
+| 脚本 | 用途 |
+|---|---|
+| `api_pressure_test.py` | 流程启动接口压测；未指定定义时自动部署临时定义 |
+| `full_api_stress_test.py` | 全接口压力测试与运行图/子流程断言 |
+| `action_query_pressure_test.py` | 转办、驳回、跳审、撤回等动作矩阵及查询接口压测 |
+| `unified_pressure_test.py` | 与 [`docs/testing/test-plan.md`](../docs/testing/test-plan.md) 对应的统一压力场景 |
+| `sustained_pressure_test.py` | 长时稳态压测（start 或 approve） |
+| `async_pressure_test.py` | ASYNC 启动压测及激活意图、首节点续跑验证 |
+
+### 数据库观测
+
+| 脚本 | 用途 |
+|---|---|
+| `mysql_status_sampler.py` | MariaDB fsync、锁等待、慢查询和网络吞吐采样；应与压测脚本并行运行 |
 
 ## 常用示例
 

@@ -1,4 +1,7 @@
-# flowEngine 性能压测工程
+# flowEngine 隔离库性能基准工程
+
+> 常规接口、功能与稳态测试请使用 [`../scripts/`](../scripts/README.md)。本目录的脚本可重置业务表，
+> 仅可连接名称含 `test`、`perf` 或 `isolated` 的独立压测数据库。
 
 ## 概览
 

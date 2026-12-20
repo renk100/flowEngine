@@ -431,8 +431,21 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             instanceView = workflowInstanceRepository.findById(instanceId).orElse(null);
         }
         if (isInstanceTerminalOrTombstoned(instanceId, instanceView)) {
-            log.debug("忽略父流程已终态/墓碑化的子流程恢复命令 commandId={} instanceId={} childInstanceId={}",
-                    command.getCommandId(), instanceId, command.getExtra().get(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID));
+            // 父流程先结束、异步子流程后结束时，仍需收敛父子关系终态，避免关系行长期滞留 CREATED
+            WorkflowInstanceView resolvedParent = resolveInstanceViewForSubProcess(instanceId, instanceView);
+            SubProcessCoordinator.ResumeDecision terminalOnlyDecision =
+                    subProcessCoordinator.prepareResume(command, resolvedParent);
+            if (terminalOnlyDecision.terminalRelation() != null) {
+                log.debug("父流程已终态，仅收敛子流程关系终态 commandId={} instanceId={} childInstanceId={} status={}",
+                        command.getCommandId(), instanceId,
+                        terminalOnlyDecision.terminalRelation().childInstanceId(),
+                        terminalOnlyDecision.terminalRelation().status());
+                persistRelationOnly(command, instanceId, shardKey, terminalOnlyDecision, commandStarted);
+            } else {
+                log.debug("忽略父流程已终态/墓碑化的子流程恢复命令 commandId={} instanceId={} childInstanceId={}",
+                        command.getCommandId(), instanceId,
+                        command.getExtra().get(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID));
+            }
             return true;
         }
         instanceView = resolveInstanceViewForSubProcess(instanceId, instanceView);

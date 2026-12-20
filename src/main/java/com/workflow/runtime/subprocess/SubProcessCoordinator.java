@@ -430,8 +430,8 @@ public class SubProcessCoordinator implements AutoCloseable {
                         targetNodeId,
                         launch.nodeDefKey(), childDepth));
             }
-            // 仅当本次确实产生子实例时，才将该分支 Token 置为 WAITING
-            if (!keys.isEmpty()) {
+            // 仅当本次确实产生子实例且配置为同步等待（阻塞主流程）时，才将该分支 Token 置为 WAITING
+            if (!keys.isEmpty() && config.waitForCompletion()) {
                 waitingTokenIds.add(targetTokenId);
             }
         }
@@ -677,6 +677,14 @@ public class SubProcessCoordinator implements AutoCloseable {
         });
         statuses.put(terminal.childInstanceId(), terminal.status());
 
+        // 异步不阻塞子流程：父流程已在启动子实例时继续向前流转，这里仅收敛子流程关系终态，
+        // 绝不移动父 Token、不触发 TERMINATE_PARENT、不回写变量、也不取消其他异步兄弟子流程。
+        if (!resolveWaitForCompletion(parentView, relation.getParentNodeDefKey())) {
+            log.debug("异步子流程完成，仅收敛关系终态不恢复父流程 childInstanceId={} parentInstanceId={} status={}",
+                    childInstanceId, relation.getParentInstanceId(), terminal.status());
+            return new ResumeDecision(terminal, "", false, Map.of());
+        }
+
         // 显式退回/跳转到主流程：优先于异常策略（如 TERMINATE_PARENT）和完成条件，控制权交回父流程目标节点
         if (!parentReturnTarget.isBlank()) {
             Map<String, Object> writeback = resolveWriteback(terminal, parentView);
@@ -754,6 +762,18 @@ public class SubProcessCoordinator implements AutoCloseable {
         return definition.graph().node(parentNodeKey)
                 .map(com.workflow.definition.model.ExecutionGraphNode::subProcessConfig)
                 .map(SubProcessNodeConfig::cancelRemainingOnComplete)
+                .orElse(true);
+    }
+
+    /** 方法说明：读取父流程子流程节点的 waitForCompletion 开关，缺省为 true（同步等待阻塞主流程）。 */
+    private boolean resolveWaitForCompletion(WorkflowInstanceView parentView, String parentNodeKey) {
+        CompiledDefinition definition = resolveDefinition(parentView);
+        if (definition == null || parentNodeKey == null || parentNodeKey.isBlank()) {
+            return true;
+        }
+        return definition.graph().node(parentNodeKey)
+                .map(com.workflow.definition.model.ExecutionGraphNode::subProcessConfig)
+                .map(SubProcessNodeConfig::waitForCompletion)
                 .orElse(true);
     }
 

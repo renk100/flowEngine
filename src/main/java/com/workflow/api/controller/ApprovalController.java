@@ -224,7 +224,11 @@ public class ApprovalController {
         Command command = instanceCommand(instanceId, request.nodeId(), request.commandId(), ActionType.ADD_SIGN, operatorId);
         command.setTaskId(request.taskId());
         command.setTargetAssigneeId(request.targetAssigneeId());
+        // position 仅保留给旧审计/客户端；实际顺序语义由新 strategy 字段决定。
         command.getExtra().put("position", request.position() == null ? "AFTER" : request.position());
+        command.getExtra().put("addSignStrategy", request.strategy() == null ? "PARALLEL" : request.strategy());
+        command.getExtra().put("addSignRejectPolicy",
+                request.rejectPolicy() == null ? "TERMINATE" : request.rejectPolicy());
         return confirm(resolver.resolve(command));
     }
 
