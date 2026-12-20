@@ -32,6 +32,7 @@ import com.workflow.changeset.ForkGroupRemoval;
 import com.workflow.changeset.InstanceStatusChange;
 import com.workflow.changeset.JoinArrivalChange;
 import com.workflow.changeset.JoinArrivalRemoval;
+import com.workflow.runtime.model.ExecutionToken;
 
 /**
  * 启动恢复编排器。
@@ -259,6 +260,7 @@ public class RecoveryOrchestrator {
         }
     }
 
+    /** 方法说明：判断实例状态字符串是否属于终态，用于识别终态复活并回填撤回屏障。 */
     private static boolean isTerminalStatusForRecall(String status) {
         return "COMPLETED".equalsIgnoreCase(status)
                 || "REJECTED".equalsIgnoreCase(status)
@@ -272,6 +274,7 @@ public class RecoveryOrchestrator {
         if (kernel == null) {
             return 0;
         }
+        // 先加载数据库半汇聚到达，再按 WAL 覆盖层先移除旧到达再加新增到达
         Map<JoinGroupKey, Set<Long>> merged = new LinkedHashMap<>();
         int dbRowsCount = 0;
         if (joinArrivalMapper != null) {
@@ -294,6 +297,7 @@ public class RecoveryOrchestrator {
         for (var entry : replay.additions.entrySet()) {
             merged.computeIfAbsent(entry.getKey(), k -> new LinkedHashSet<>()).addAll(entry.getValue());
         }
+        // 将合并结果逐条回填 Kernel 内存 Join 到达，返回重建执行数
         int seeded = 0;
         for (var entry : merged.entrySet()) {
             JoinGroupKey key = entry.getKey();
@@ -351,6 +355,12 @@ public class RecoveryOrchestrator {
             replay.upserts.remove(removal.forkTokenId());
             replay.removals.add(removal.forkTokenId());
         }
+        // 同步收集 Token 快照，供重建嵌套 fork 组的外层父 Token ID 与网关节点 key 使用。
+        for (ExecutionToken snapshot : changeSet.getTokenSnapshots()) {
+            if (snapshot != null) {
+                replay.tokenSnapshots.put(snapshot.tokenId(), snapshot);
+            }
+        }
     }
 
     /**
@@ -376,7 +386,17 @@ public class RecoveryOrchestrator {
         merged.keySet().removeAll(replay.removals);
         merged.putAll(replay.upserts);
         for (ForkGroupEntity row : merged.values()) {
-            kernel.seedForkGroup(row.getForkTokenId(), row.getExpectedCount(), row.getDroppedCount());
+            long forkTokenId = row.getForkTokenId();
+            kernel.seedForkGroup(forkTokenId, row.getExpectedCount(), row.getDroppedCount());
+            ExecutionToken anchor = replay.tokenSnapshots.get(forkTokenId);
+            if (anchor == null && executionTokenRepository != null) {
+                anchor = executionTokenRepository.findById(forkTokenId)
+                        .map(com.workflow.runtime.token.StoredExecutionToken::token)
+                        .orElse(null);
+            }
+            if (anchor != null) {
+                kernel.seedForkGroupMeta(forkTokenId, anchor.parentTokenId(), anchor.currentNodeKey());
+            }
         }
         if (!merged.isEmpty()) {
             log.debug("恢复编排重建网关 fork 组 count={} walOverlay={} walRemovals={}",
@@ -416,8 +436,11 @@ public class RecoveryOrchestrator {
         private final Map<Long, ForkGroupEntity> upserts = new LinkedHashMap<>();
         /** 已收敛的 forkTokenId，用于压掉 DB 中尚未刷掉的旧行。 */
         private final Set<Long> removals = new LinkedHashSet<>();
+        /** key = tokenId，value = WAL 最新 Token 快照（用于恢复嵌套 fork 的外层父 ID 与网关节点 key）。 */
+        private final Map<Long, ExecutionToken> tokenSnapshots = new LinkedHashMap<>();
     }
 
+    /** 方法说明：Join 半汇聚分组键：实例 ID 与 Join 节点 key。 */
     private record JoinGroupKey(long instanceId, String joinNodeKey) {
     }
 

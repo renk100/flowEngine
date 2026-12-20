@@ -24,6 +24,7 @@ public record ForkGroupInfo(
         int expectedCount,
         int droppedCount) {
 
+    /** 方法说明：校验期望分支数为正且剔除数为非负，创建 fork 汇聚信息。 */
     public ForkGroupInfo {
         if (expectedCount <= 0) {
             throw new IllegalArgumentException("expectedCount must be positive");

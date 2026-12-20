@@ -16,15 +16,18 @@ public record JoinDependency(
         Map<String, Set<String>> dependencies,
         ForkGroupInfo.JoinMode joinMode) {
 
+    /** 方法说明：创建无依赖集合、默认 WAIT_ALL 模式的 Join 依赖。 */
     public JoinDependency(String targetNodeKey, int requiredCount) {
         this(targetNodeKey, requiredCount, Map.of(), ForkGroupInfo.JoinMode.WAIT_ALL);
     }
 
+    /** 方法说明：创建指定等待模式的空依赖集合 Join 依赖。 */
     public JoinDependency(String targetNodeKey, int requiredCount,
                           ForkGroupInfo.JoinMode joinMode) {
         this(targetNodeKey, requiredCount, Map.of(), joinMode);
     }
 
+    /** 方法说明：仅凭依赖集合创建 Join 依赖，默认目标为空且 WAIT_ALL 模式。 */
     public JoinDependency(Map<String, Set<String>> dependencies) {
         this(null, 0, dependencies, ForkGroupInfo.JoinMode.WAIT_ALL);
     }

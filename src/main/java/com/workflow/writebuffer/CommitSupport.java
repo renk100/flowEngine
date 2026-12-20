@@ -13,6 +13,7 @@ import java.util.function.LongSupplier;
  * 校验/分配代码，任何一处修改不同步都会造成两条持久化链路语义漂移。</p>
  */
 final class CommitSupport {
+    /** 方法说明：工具类私有构造器，禁止实例化。 */
     private CommitSupport() {
     }
 

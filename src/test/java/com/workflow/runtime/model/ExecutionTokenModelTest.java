@@ -33,4 +33,16 @@ class ExecutionTokenModelTest {
         assertEquals("approve", root.currentNodeKey());
         assertEquals("finance", moved.currentNodeKey());
     }
+
+    @Test
+    /** 方法说明：验证 Token 跨节点移动时清零 loopCounter，同节点自环移动时保留 loopCounter。 */
+    void moveToResetsLoopCounterAcrossNodesButPreservesOnSelfLoop() {
+        ExecutionToken looping = ExecutionToken.root(9002L, "approve").withLoopCounter(2);
+
+        ExecutionToken selfMoved = looping.moveTo("approve");
+        ExecutionToken crossMoved = looping.moveTo("finance");
+
+        assertEquals(2, selfMoved.loopCounter());
+        assertEquals(0, crossMoved.loopCounter());
+    }
 }

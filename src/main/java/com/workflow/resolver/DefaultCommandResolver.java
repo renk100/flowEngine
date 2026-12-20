@@ -105,8 +105,13 @@ public class DefaultCommandResolver implements CommandResolver {
      * 路由索引未命中时以 execution_token 的活跃 Token 为兜底事实源，并回填索引，
      * 避免实例级命令（如撤回）在索引缺失时错误失败。 */
     private void resolveByInstanceId(Command command) {
+        if (routeIndex == null) {
+            // 轻量装配无路由索引时，交由提交器直接按 instanceId 解析活动 Token（如测试夹具/实例级撤回）
+            return;
+        }
+        boolean isWholeInstanceWithdraw = command.getAction() == com.workflow.common.enums.ActionType.WITHDRAW;
         List<Long> activeNodes = routeIndex.getActiveNodes(command.getInstanceId());
-        if (activeNodes.size() == 1) {
+        if (activeNodes.size() == 1 || (isWholeInstanceWithdraw && !activeNodes.isEmpty())) {
             command.setNodeId(activeNodes.get(0));
             return;
         }
@@ -116,7 +121,7 @@ public class DefaultCommandResolver implements CommandResolver {
                 log.warn("流程实例没有活动节点 instanceId={}", command.getInstanceId());
                 throw new IllegalStateException("instance has no active node: " + command.getInstanceId());
             }
-            if (rows.size() == 1) {
+            if (rows.size() == 1 || isWholeInstanceWithdraw) {
                 long nodeId = nodeIdFor(rows.getFirst());
                 command.setNodeId(nodeId);
                 routeIndex.putActiveNode(command.getInstanceId(), nodeId);

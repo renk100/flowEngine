@@ -26,7 +26,10 @@ public class InstanceNotLocalException extends RuntimeException {
         this.localNodeId = localNodeId;
     }
 
+    /** 方法说明：返回实例 ID。 */
     public long instanceId() { return instanceId; }
+    /** 方法说明：返回应处理该实例的归属节点编号。 */
     public int ownerNodeId() { return ownerNodeId; }
+    /** 方法说明：返回当前处理请求的本地节点编号。 */
     public int localNodeId() { return localNodeId; }
 }

@@ -2,6 +2,7 @@
 package com.workflow.api.controller;
 
 import com.workflow.api.dto.ApiResponse;
+import com.workflow.instance.ProcessDefinitionDisabledException;
 import com.workflow.instance.WorkflowInstanceNotFoundException;
 import com.workflow.resolver.AmbiguousTargetException;
 import com.workflow.resolver.SystemBusyException;
@@ -18,6 +19,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.NoHandlerFoundException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 import com.workflow.runtime.ownership.InstanceNotLocalException;
 
 
@@ -40,6 +44,13 @@ public class WorkflowExceptionHandler {
             InstanceNotLocalException error) {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.error("WF-3102", error.getMessage(), false));
+    }
+
+    @ExceptionHandler(ProcessDefinitionDisabledException.class)
+    /** 方法说明：将流程定义停用/已删除后的发起请求映射为 409，提示不能创建新实例。 */
+    public ResponseEntity<ApiResponse<Void>> definitionDisabled(ProcessDefinitionDisabledException error) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error("WF-3205", error.getMessage(), false));
     }
 
     @ExceptionHandler(WorkflowInstanceNotFoundException.class)
@@ -121,6 +132,31 @@ public class WorkflowExceptionHandler {
                 .orElse("request validation failed");
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .body(ApiResponse.error("WF-1001", message, false));
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    /** 方法说明：静态资源不存在（如 Chrome DevTools 探测请求、favicon 等）直接返回 404 友好提示，仅记录 debug 日志，不打堆栈。 */
+    public ResponseEntity<ApiResponse<Void>> resourceNotFound(NoResourceFoundException error) {
+        String raw = error.getResourcePath();
+        String path = (raw == null || raw.isBlank()) ? "/" : (raw.startsWith("/") ? raw : "/" + raw);
+        log.debug("静态资源不存在 path={}", path);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(ApiResponse.error("WF-1404", "请求的资源不存在: " + path, false));
+    }
+
+    @ExceptionHandler(NoHandlerFoundException.class)
+    /** 方法说明：接口路由不存在时返回 404 友好提示，仅记录 debug 日志，不打堆栈。 */
+    public ResponseEntity<ApiResponse<Void>> handlerNotFound(NoHandlerFoundException error) {
+        log.debug("请求接口不存在 method={} url={}", error.getHttpMethod(), error.getRequestURL());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(ApiResponse.error("WF-1404", "请求的接口不存在: " + error.getRequestURL(), false));
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    /** 方法说明：请求参数类型不匹配（如任务 ID 传非数字）返回 400 明确提示，避免落入 500 内部错误。 */
+    public ResponseEntity<ApiResponse<Void>> argumentTypeMismatch(MethodArgumentTypeMismatchException error) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.error("WF-1001", "参数格式错误: " + error.getName(), false));
     }
 
     @ExceptionHandler(Exception.class)

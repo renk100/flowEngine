@@ -57,10 +57,16 @@ LEFT JOIN information_schema.innodb_trx t ON t.trx_id = w.requesting_trx_id
 
 
 def connect(args) -> pymysql.Connection:
-    return pymysql.connect(
-        host=args.host, port=args.port, user=args.user, password=args.password,
-        database=args.database, connect_timeout=5, read_timeout=15, autocommit=True,
-    )
+    """建立采样连接；网络/认证失败时输出明确中文提示并退出，不打印无上下文堆栈。"""
+    try:
+        return pymysql.connect(
+            host=args.host, port=args.port, user=args.user, password=args.password,
+            database=args.database, connect_timeout=5, read_timeout=15, autocommit=True,
+        )
+    except pymysql.MySQLError as error:
+        raise SystemExit(
+            f"[sampler] 连接数据库失败 host={args.host} port={args.port} "
+            f"database={args.database} error={error}")
 
 
 def fetch_status(conn) -> dict:

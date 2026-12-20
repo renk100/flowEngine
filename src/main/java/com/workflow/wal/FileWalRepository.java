@@ -353,6 +353,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
             long size = file.size();
             long position = 0L;
             List<RawRecord> records = new ArrayList<>();
+            // 顺序扫描段内完整记录并解析其所属分片，损坏尾记录直接放弃压缩
             while (position < size) {
                 RecordResult result = readRecord(file, position, size);
                 if (result == null) {
@@ -364,6 +365,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
                 records.add(new RawRecord(result.lsn(), shard, result.payload()));
                 position = result.nextPosition();
             }
+            // 仅移除所有相关分片检查点均已覆盖的连续前缀
             int removeCount = 0;
             while (removeCount < records.size()) {
                 RawRecord record = records.get(removeCount);
@@ -377,6 +379,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
                 return removeCount;
             }
 
+            // 用新文件重写未覆盖尾记录并原子替换，保留原始 LSN 与 payload
             Path temporary = path.resolveSibling(path.getFileName() + ".gc-" + System.nanoTime());
             try {
                 try (FileChannel replacement = FileChannel.open(temporary,
@@ -412,6 +415,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
         file.force(true);
     }
 
+    /** 方法说明：获取或打开指定 WAL 段的读写通道，并将写位置定位到文件末尾。 */
     private FileChannel open(int segment) throws IOException {
         FileChannel current = channels.get(segment);
         if (current != null && current.isOpen()) return current;
@@ -496,19 +500,23 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
         return currentBytes;
     }
 
+    /** 方法说明：根据 WAL 段数量返回单段或多段模式下的文件路径。 */
     private Path pathOf(int segment) {
         return segmentCount == 1 ? directory.resolve("wal.log")
                 : directory.resolve("wal-" + segment + ".log");
     }
 
+    /** 方法说明：校验 WAL 段编号在合法范围内。 */
     private void validateSegment(int segment) {
         if (segment < 0 || segment >= segmentCount) throw new IllegalArgumentException("invalid WAL segment=" + segment);
     }
 
+    /** 方法说明：校验分片编号在合法范围内。 */
     private void validateShard(int shard) {
         if (shard < 0 || shard >= shardCount) throw new IllegalArgumentException("invalid WAL shard=" + shard);
     }
 
+    /** 方法说明：构造单条 WAL 记录并完整写入指定通道。 */
     private void writeRecord(FileChannel file, long lsn, byte[] payload) throws IOException {
         ByteBuffer record = recordBuffer(lsn, payload);
         while (record.hasRemaining()) file.write(record);
@@ -527,6 +535,7 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
     }
 
 
+    /** 方法说明：从指定位置读取一条 WAL 记录，校验魔数、版本、长度与 CRC，损坏或不完整时返回 null。 */
     private RecordResult readRecord(FileChannel file, long position, long size) throws IOException {
         if (size - position < HEADER_BYTES) return null;
         ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
@@ -551,12 +560,14 @@ public final class FileWalRepository implements WalRepository, AutoCloseable {
                 ? new RecordResult(lsn, payload, position + total) : null;
     }
 
+    /** 方法说明：从指定文件位置循环读取填满缓冲区，遇到文件末尾提前结束则抛出异常。 */
     private void readFully(FileChannel file, ByteBuffer buffer, long position) throws IOException {
         while (buffer.hasRemaining()) {
             if (file.read(buffer, position + buffer.position()) < 0) throw new IOException("unexpected end of local WAL");
         }
     }
 
+    /** 方法说明：WAL 记录解析结果：LSN、JSON 载荷与下一条记录偏移位置。 */
     private record RecordResult(long lsn, byte[] payload, long nextPosition) { }
 
     /** 方法说明：GC 重写段时保留原始 LSN、分片和已校验 payload。 */

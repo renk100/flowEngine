@@ -30,6 +30,7 @@ public class SnowflakeGenerator {
         if (shardId < 0 || shardId > MAX_SHARD) {
             throw new IllegalArgumentException("shardId must be between 0 and " + MAX_SHARD);
         }
+        // CAS 无锁推进 [timestamp, sequence] 状态，冲突时重试
         while (true) {
             long[] current = state.get();
             long prevTimestamp = current[0];
@@ -38,11 +39,13 @@ public class SnowflakeGenerator {
             long timestamp = System.currentTimeMillis();
             long newSequence;
 
+            // 时钟回拨时复用上次时间戳并燃烧序列号，保证 ID 单调递增
             if (timestamp < prevTimestamp) {
                 log.warn("时钟回拨 detected={} last={}，复用 lastTimestamp 燃烧序列号", timestamp, prevTimestamp);
                 timestamp = prevTimestamp;
             }
 
+            // 同毫秒序列号递增，溢出时等待下一毫秒
             if (timestamp == prevTimestamp) {
                 newSequence = (prevSequence + 1) & MAX_SEQUENCE;
                 if (newSequence == 0) {
@@ -55,6 +58,7 @@ public class SnowflakeGenerator {
 
             long[] newState = new long[]{timestamp, newSequence};
             if (state.compareAndSet(current, newState)) {
+                // 按 [时间戳][分片][序列号] 拼装 64 位 ID
                 return ((timestamp - EPOCH) << (Constants.WORKER_ID_BITS + Constants.SEQUENCE_BITS))
                         | ((long) shardId << Constants.SEQUENCE_BITS)
                         | newSequence;

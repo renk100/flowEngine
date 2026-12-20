@@ -147,3 +147,8 @@ export async function safeGet(path, fallback = null) {
     return fallback;
   }
 }
+
+export const getTaskActionContext = (taskId) => safeGet(`/api/v1/tasks/${taskId}/action-context`, null);
+export const resubmitTask = (taskId, body) => post(`/api/v1/tasks/${taskId}/resubmit`, body);
+export const batchApproveTasks = (body) => post('/api/v1/tasks/batch-approve', body);
+export const batchRejectTasks = (body) => post('/api/v1/tasks/batch-reject', body);

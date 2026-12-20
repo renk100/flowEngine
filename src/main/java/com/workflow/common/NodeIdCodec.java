@@ -17,6 +17,7 @@ package com.workflow.common;
  * 都会导致"任务归属节点错位"这类隐蔽缺陷；统一后修改只在一处发生。</p>
  */
 public final class NodeIdCodec {
+    /** 方法说明：工具类禁止实例化。 */
     private NodeIdCodec() {
     }
 

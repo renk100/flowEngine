@@ -25,6 +25,7 @@ public final class ChangeSetBatch {
     private final List<EventMutation> events = new ArrayList<>();
     private final List<RelationMutation> relations = new ArrayList<>();
 
+    /** 方法说明：按输入顺序把多个 ChangeSet 的业务实体聚合为批次变更列表。 */
     private ChangeSetBatch(List<ChangeSet> changeSets) {
         this.changeSets = List.copyOf(changeSets);
         for (ChangeSet changeSet : changeSets) {

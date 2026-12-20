@@ -23,6 +23,7 @@ import com.workflow.infra.idempotent.RedisIdempotencyStore;
 import com.workflow.infra.idempotent.RedisRequestDeduplicationStore;
 import com.workflow.infra.idempotent.RequestDeduplicationStore;
 import com.workflow.instance.MyBatisWorkflowInstanceRepository;
+import com.workflow.instance.InstanceGraphPreviewService;
 import com.workflow.instance.InstanceQueryService;
 import com.workflow.instance.WorkflowInstanceRepository;
 import com.workflow.instance.WorkflowInstanceService;
@@ -50,9 +51,12 @@ import com.workflow.persistence.mapper.EventOutboxMapper;
 import com.workflow.persistence.mapper.ScheduledJobMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.ActionRecallRecordMapper;
+import com.workflow.persistence.mapper.NodeDesignationMapper;
+import com.workflow.persistence.mapper.ReturnRouteStateMapper;
 import com.workflow.runtime.recall.RecallRecordStore;
 import com.workflow.runtime.recall.RecallService;
 import com.workflow.recovery.RecoveryOrchestrator;
+import com.workflow.resolver.BatchTaskApprovalService;
 import com.workflow.resolver.CommandResolver;
 import com.workflow.resolver.CommandSubmitter;
 import com.workflow.resolver.DefaultCommandResolver;
@@ -73,6 +77,7 @@ import com.workflow.runtime.applier.DefaultPlannedActionApplier;
 import com.workflow.runtime.applier.PlannedActionApplier;
 import com.workflow.runtime.kernel.DefaultWorkflowKernel;
 import com.workflow.runtime.kernel.KernelCommandSubmitter;
+import com.workflow.runtime.kernel.RuntimeOverrideLoader;
 import com.workflow.runtime.kernel.WorkflowKernel;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.runtime.metrics.EngineMetricsReporter;
@@ -203,6 +208,7 @@ public class WorkflowEngineConfiguration {
         registry.setFallbackLoader((processDefId, version) ->
                 definitionRepository.findById(processDefId)
                         .filter(entity -> entity.getVersion() == version)
+                        .filter(entity -> entity.getStatus() != 2)
                         .map(entity -> compiler.compileArtifacts(entity.getDefinitionJson()))
                         .orElse(null));
         return registry;
@@ -279,7 +285,15 @@ public class WorkflowEngineConfiguration {
     }
 
     @Bean
-    /** 方法说明：创建起始节点执行器。 */
+    /** 方法说明：创建起始节点执行器（注入任务 ID 生成器以支持退回至开始节点时生成发起人待办任务）。 */
+    public StartNodeExecutor startNodeExecutor(
+            NodeDefinitionProvider nodeDefinitionProvider,
+            SnowflakeGenerator snowflakeGenerator,
+            @Value("${workflow.node-id:0}") int nodeId) {
+        return new StartNodeExecutor(nodeDefinitionProvider, null, () -> snowflakeGenerator.next(nodeId));
+    }
+
+    /** 兼容旧测试和扩展方调用的单参数工厂方法（不带退回开始节点任务生成器）。 */
     public StartNodeExecutor startNodeExecutor(NodeDefinitionProvider nodeDefinitionProvider) {
         return new StartNodeExecutor(nodeDefinitionProvider);
     }
@@ -315,6 +329,21 @@ public class WorkflowEngineConfiguration {
     @Bean
     /** 方法说明：创建 Workflow Kernel 调度器；若容器中存在自定义 NodeExecutorResolver，
      *  它优先于默认的 NodeType 路由，返回 null 时回退 DefinitionScopedNodeExecutorRouter。 */
+    public WorkflowKernel workflowKernel(
+            DefinitionScopedNodeExecutorRouter nodeExecutor,
+            ExecutionTokenManager executionTokenManager,
+            ObjectProvider<NodeExecutorResolver> customNodeExecutorResolver,
+            ObjectProvider<ExecutionTokenRepository> executionTokenRepositoryProvider) {
+        DefaultWorkflowKernel kernel = new DefaultWorkflowKernel(
+                nodeExecutor, customNodeExecutorResolver.getIfAvailable(), executionTokenManager, null);
+        ExecutionTokenRepository tokenRepository = executionTokenRepositoryProvider.getIfAvailable();
+        if (tokenRepository != null) {
+            kernel.setExecutionTokenRepository(tokenRepository);
+        }
+        return kernel;
+    }
+
+    /** 方法说明：兼容测试与三参数调用路径。 */
     public WorkflowKernel workflowKernel(
             DefinitionScopedNodeExecutorRouter nodeExecutor,
             ExecutionTokenManager executionTokenManager,
@@ -375,6 +404,7 @@ public class WorkflowEngineConfiguration {
             @Value("${workflow.route-index-update-queue-capacity:10000}") int queueCapacity,
             @Value("${workflow.route-index-local-only:false}") boolean localOnly,
             EngineMetrics metrics) {
+        // 单节点/本地模式不创建 Redis 路由索引，热点由本地 LRU 承担
         if (localOnly) {
             return new AsyncRouteIndex(
                     new InMemoryRouteIndex(),
@@ -462,6 +492,7 @@ public class WorkflowEngineConfiguration {
         Duration maxTtl = Duration.ofMillis(Math.max(10_000L, windowMs * 5));
         InMemoryRequestDeduplicationStore local =
                 new InMemoryRequestDeduplicationStore(maxEntries, maxTtl);
+        // 单节点或本地模式使用内存防重；多节点且 Redis 可用时启用跨节点防重
         if (nodeCount <= 1 || localOnly) {
             return local;
         }
@@ -500,6 +531,7 @@ public class WorkflowEngineConfiguration {
             ShardOwnership ownership,
             @Value("${workflow.node-heartbeat-lease-seconds:30}") long leaseSeconds,
             @Value("${workflow.node-heartbeat-interval-seconds:10}") long intervalSeconds) {
+        // 节点标识取主机名与进程号，主机名解析失败时退化为进程号
         String nodeInfo;
         try {
             nodeInfo = InetAddress.getLocalHost().getHostName() + ":" + ProcessHandle.current().pid();
@@ -567,6 +599,8 @@ public class WorkflowEngineConfiguration {
             ActivationIntentMapper activationIntentMapper,
             ForkGroupMapper forkGroupMapper,
             ActionRecallRecordMapper actionRecallRecordMapper,
+            NodeDesignationMapper nodeDesignationMapper,
+            ReturnRouteStateMapper returnRouteStateMapper,
             EngineMetrics metrics) {
         MyBatisStorageSink sink = new MyBatisStorageSink(transactionTemplate, taskMapper, nodeMapper, auditMapper,
                 variableMapper, pendingMapper, offsetMapper, deadLetterMapper, instanceFlagMapper,
@@ -580,6 +614,9 @@ public class WorkflowEngineConfiguration {
         sink.setForkGroupMapper(forkGroupMapper);
         // 动作级撤回台账与业务变更同批异步落库，热路径零同步 SQL
         sink.setActionRecallRecordMapper(actionRecallRecordMapper);
+        // 动态指派与退回路由状态随业务变更同批落库
+        sink.setNodeDesignationMapper(nodeDesignationMapper);
+        sink.setReturnRouteStateMapper(returnRouteStateMapper);
         return sink;
     }
 
@@ -601,6 +638,7 @@ public class WorkflowEngineConfiguration {
             @Value("${workflow.storage-commit-max-channels-per-batch:2}") int maxChannelsPerBatch,
             @Value("${workflow.node-id:0}") int nodeId,
             @Value("${workflow.storage-ack-mode:ASYNC}") String ackMode) {
+        // ASYNC 模式走异步流水线提交器；其余模式走 MySQL 分组提交并校验批量模式配置
         if ("ASYNC".equalsIgnoreCase(ackMode)) {
             return new AsyncPipelineCommitter(walDispatcher, writeBuffer,
                     () -> snowflakeGenerator.next(nodeId), metrics, pendingChangeStore);
@@ -767,6 +805,21 @@ public class WorkflowEngineConfiguration {
     }
 
     @Bean
+    /** 方法说明：创建动态指派与退回路由运行时覆盖加载器（叠加 DB 与 PendingChangeStore）。 */
+    public RuntimeOverrideLoader runtimeOverrideLoader(
+            NodeDesignationMapper nodeDesignationMapper,
+            ReturnRouteStateMapper returnRouteStateMapper,
+            PendingChangeStore pendingChangeStore,
+            TaskInstanceMapper taskInstanceMapper,
+            WorkflowInstanceRepository workflowInstanceRepository,
+            NodeStateContainerManager nodeStateContainerManager,
+            ObjectMapper objectMapper) {
+        return new RuntimeOverrideLoader(
+                nodeDesignationMapper, returnRouteStateMapper, pendingChangeStore,
+                taskInstanceMapper, workflowInstanceRepository, nodeStateContainerManager, objectMapper);
+    }
+
+    @Bean
     /** 方法说明：创建基于 Kernel、WAL 和 WriteBuffer 的完整命令提交器，按实例定义绑定解析编译制品。 */
     public KernelCommandSubmitter commandSubmitter(
             WorkflowKernel kernel,
@@ -791,6 +844,7 @@ public class WorkflowEngineConfiguration {
             ActivationIntentMapper activationIntentMapper,
             InstanceFlagMapper instanceFlagMapper,
             RecallRecordStore recallRecordStore,
+            RuntimeOverrideLoader runtimeOverrideLoader,
             SnowflakeGenerator snowflakeGenerator,
             @Value("${workflow.node-id:0}") int nodeId) {
         KernelCommandSubmitter submitter = new KernelCommandSubmitter(kernel, executionTokenRepository, executionTokenCache,
@@ -811,6 +865,7 @@ public class WorkflowEngineConfiguration {
         submitter.setInstanceFlagMapper(instanceFlagMapper);
         submitter.setRecallRecordStore(recallRecordStore);
         submitter.setRecallRecordIdGenerator(() -> snowflakeGenerator.next(nodeId));
+        submitter.setRuntimeOverrideLoader(runtimeOverrideLoader);
         return submitter;
     }
 
@@ -846,6 +901,15 @@ public class WorkflowEngineConfiguration {
         return new DefaultCommandResolver(routeIndex, taskRouteRepository, submitter);
     }
 
+    @Bean(destroyMethod = "close")
+    /** 方法说明：创建并发安全的批量审批通过/驳回服务（同实例串行 + 跨实例有界并行）。 */
+    public BatchTaskApprovalService batchTaskApprovalService(
+            CommandResolver commandResolver,
+            RouteIndex routeIndex,
+            TaskRouteRepository taskRouteRepository) {
+        return new BatchTaskApprovalService(commandResolver, routeIndex, taskRouteRepository);
+    }
+
     @Bean
     /** 方法说明：创建 JSON 流程定义编译器。 */
     public JsonDefinitionCompiler jsonDefinitionCompiler() {
@@ -865,12 +929,15 @@ public class WorkflowEngineConfiguration {
             ProcessDefinitionRegistry registry,
             JsonDefinitionCompiler compiler,
             SnowflakeGenerator snowflakeGenerator,
+            PendingChangeStore pendingChangeStore,
             @Value("${workflow.node-id:0}") int nodeId) {
-        return new ProcessDefinitionService(
+        ProcessDefinitionService service = new ProcessDefinitionService(
                 repository,
                 registry,
                 compiler,
                 () -> snowflakeGenerator.next(nodeId));
+        service.setPendingChangeStore(pendingChangeStore);
+        return service;
     }
 
     @Bean
@@ -896,6 +963,7 @@ public class WorkflowEngineConfiguration {
             SubProcessRelationMapper subProcessRelationMapper,
             PendingTaskFeed pendingTaskFeed,
             CommandSubmitter commandSubmitter,
+            ProcessDefinitionRepository processDefinitionRepository,
             ObjectProvider<IdempotencyStore> idempotencyStoreProvider,
             @Value("${workflow.node-id:0}") int nodeId,
             @Value("${workflow.node-count:1}") int nodeCount,
@@ -922,6 +990,7 @@ public class WorkflowEngineConfiguration {
         service.setRouteIndex(routeIndex);
         service.setPendingTaskFeed(pendingTaskFeed);
         service.setEngineMetrics(metrics);
+        service.setProcessDefinitionRepository(processDefinitionRepository);
         // 子流程协调器与实例服务互相引用：实例服务持有协调器（启动即终态事件钩子），
         // 协调器持有实例服务（启动子流程实例）与命令解析器（恢复命令投递）。
         service.setSubProcessCoordinator(subProcessCoordinator);
@@ -937,6 +1006,25 @@ public class WorkflowEngineConfiguration {
             service.setIdempotencyStore(idempotencyStoreProvider.getIfAvailable());
         }
         return service;
+    }
+
+    @Bean
+    /** 方法说明：创建实例运行图全景预览服务（状态区分、子流程阻塞等待汇总与路径/审批人预测）。 */
+    public InstanceGraphPreviewService instanceGraphPreviewService(
+            InstanceQueryService instanceQueryService,
+            WorkflowInstanceService workflowInstanceService,
+            ProcessDefinitionRegistry processDefinitionRegistry,
+            ProcessDefinitionRepository processDefinitionRepository,
+            RuntimeOverrideLoader runtimeOverrideLoader,
+            TaskInstanceMapper taskInstanceMapper,
+            PendingChangeStore pendingChangeStore,
+            ExecutionTokenRepository executionTokenRepository) {
+        InstanceGraphPreviewService previewService = new InstanceGraphPreviewService(
+                instanceQueryService, workflowInstanceService, processDefinitionRegistry);
+        previewService.setDependencies(
+                processDefinitionRepository, runtimeOverrideLoader, taskInstanceMapper,
+                pendingChangeStore, executionTokenRepository);
+        return previewService;
     }
 
     @Bean

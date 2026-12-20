@@ -37,9 +37,15 @@ import com.workflow.persistence.mapper.ScheduledJobMapper;
 import com.workflow.persistence.mapper.ExecutionTokenMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.ActionRecallRecordMapper;
+import com.workflow.persistence.mapper.NodeDesignationMapper;
+import com.workflow.persistence.mapper.ReturnRouteStateMapper;
 import com.workflow.persistence.entity.SubProcessRelationEntity;
 import com.workflow.persistence.entity.ActionRecallRecordEntity;
+import com.workflow.persistence.entity.NodeDesignationEntity;
+import com.workflow.persistence.entity.ReturnRouteStateEntity;
 import com.workflow.changeset.ActionRecallRecord;
+import com.workflow.changeset.NodeDesignationChange;
+import com.workflow.changeset.ReturnRouteChange;
 import com.workflow.persistence.entity.ExecutionTokenEntity;
 import com.workflow.persistence.entity.TaskRelationEntity;
 import com.workflow.persistence.entity.EventOutboxEntity;
@@ -112,6 +118,10 @@ public class MyBatisStorageSink implements StorageSink {
     private volatile ForkGroupMapper forkGroupMapper;
     /** 动作级撤回台账 Mapper：可选注入，随同批次持久化可撤回台账及 RECALLED 标记。 */
     private volatile ActionRecallRecordMapper actionRecallRecordMapper;
+    /** 动态指派记录 Mapper：可选注入，随同批次幂等持久化审批人/网关分支指派历史。 */
+    private volatile NodeDesignationMapper nodeDesignationMapper;
+    /** 退回路由状态 Mapper：可选注入，随同批次维护直送栈与退回开始节点状态。 */
+    private volatile ReturnRouteStateMapper returnRouteStateMapper;
     /** 统一运行时指标；保持可选，兼容独立单元测试和扩展方构造器。 */
     private volatile EngineMetrics metrics;
     /** 显式事务管理器：注入后 writeBatches 走显式 BEGIN/COMMIT 路径，
@@ -232,6 +242,16 @@ public class MyBatisStorageSink implements StorageSink {
     /** 方法说明：注入动作级撤回台账 Mapper（随同事务批量持久化/更新撤回状态）。 */
     public void setActionRecallRecordMapper(ActionRecallRecordMapper mapper) {
         this.actionRecallRecordMapper = mapper;
+    }
+
+    /** 方法说明：注入动态指派记录 Mapper（随同事务批量写入指派历史）。 */
+    public void setNodeDesignationMapper(NodeDesignationMapper mapper) {
+        this.nodeDesignationMapper = mapper;
+    }
+
+    /** 方法说明：注入退回路由状态 Mapper（随同事务维护直送栈与退回开始节点状态）。 */
+    public void setReturnRouteStateMapper(ReturnRouteStateMapper mapper) {
+        this.returnRouteStateMapper = mapper;
     }
 
     /**
@@ -385,6 +405,8 @@ public class MyBatisStorageSink implements StorageSink {
         timed("tokenSnapshots", () -> applyTokenSnapshots(flattened));
         timed("subProcessRelations", () -> applySubProcessRelations(flattened));
         timed("actionRecallRecords", () -> applyActionRecallRecords(flattened));
+        timed("nodeDesignations", () -> applyNodeDesignations(flattened));
+        timed("returnRouteStates", () -> applyReturnRouteStates(flattened));
 
         List<ShardFlushOffsetEntity> offsets = batches.entrySet().stream()
                 .map(entry -> new ShardFlushOffsetEntity(entry.getKey(), entry.getValue().stream()
@@ -497,6 +519,7 @@ public class MyBatisStorageSink implements StorageSink {
             }
             return;
         }
+        // 展平批次内启动、当前节点与流转记录，并按实体类型聚合后批量写入
         List<ProcessInstanceEntity> instances = new ArrayList<>();
         Map<String, CurrentNodeEntity> currentNodes = new LinkedHashMap<>();
         List<NodeTransitionLogEntity> transitions = new ArrayList<>();
@@ -794,6 +817,7 @@ public class MyBatisStorageSink implements StorageSink {
         if (workflowInstanceMapper == null) {
             throw new IllegalStateException("WorkflowInstanceMapper is required for instance status changes");
         }
+        // 同批无重复实例时用单条 CASE WHEN 批量 CAS；有重复时逐条按序执行
         boolean hasDuplicates = mutations.stream()
                 .map(InstanceStatusMutation::instanceId).distinct().count() != mutations.size();
         if (!hasDuplicates) {
@@ -843,6 +867,7 @@ public class MyBatisStorageSink implements StorageSink {
         if (batch.newTasks().isEmpty()) {
             return;
         }
+        // 优先从 ChangeSet 内存快照解析 processDefId，缺失时再批量回查实例表
         Map<Long, Long> defIdByInstance = new HashMap<>();
         for (ChangeSet cs : batch.changeSets()) {
             Long instId = cs.getInstanceId();
@@ -871,6 +896,7 @@ public class MyBatisStorageSink implements StorageSink {
                 }
             }
         }
+        // 将 NewTask 映射为初始 PENDING/version=0 实体并一次批量插入
         List<TaskInstanceEntity> entities = batch.newTasks().stream()
                 .map(mutation -> {
                     NewTask newTask = mutation.value();
@@ -955,6 +981,7 @@ public class MyBatisStorageSink implements StorageSink {
         if (mutations.isEmpty()) {
             return;
         }
+        // 同批节点无重复时批量执行三条 SQL；存在重复变更时逐条按序应用
         boolean hasDuplicates = mutations.stream()
                 .map(NodeStatusMutation::nodeId).distinct().count() != mutations.size();
         if (!hasDuplicates) {
@@ -1038,6 +1065,7 @@ public class MyBatisStorageSink implements StorageSink {
         if (!hasInserts && !hasRemovals) {
             return;
         }
+        // 纯新增场景合并为一次批量 INSERT IGNORE
         if (!hasRemovals) {
             List<JoinArrivalEntity> inserts = new ArrayList<>();
             for (ChangeSet changeSet : flattened) {
@@ -1051,6 +1079,7 @@ public class MyBatisStorageSink implements StorageSink {
             }
             return;
         }
+        // 同时存在新增与移除时按 ChangeSet 顺序逐批应用，保证先加后删的时序
         for (ChangeSet changeSet : flattened) {
             if (!changeSet.getJoinArrivals().isEmpty()) {
                 List<JoinArrivalEntity> csInserts = new ArrayList<>(changeSet.getJoinArrivals().size());
@@ -1070,6 +1099,7 @@ public class MyBatisStorageSink implements StorageSink {
         }
     }
 
+    /** 方法说明：将 Join 到达变更转换为持久化实体。 */
     private static JoinArrivalEntity toJoinArrivalEntity(com.workflow.changeset.JoinArrivalChange arrival) {
         JoinArrivalEntity entity = new JoinArrivalEntity();
         entity.setInstanceId(arrival.instanceId());
@@ -1136,6 +1166,7 @@ public class MyBatisStorageSink implements StorageSink {
 
     /** 方法说明：将动作级撤回台账写入、RECALLED 标记与补偿激活状态更新随同事务落库。 */
     private void applyActionRecallRecords(List<ChangeSet> flattened) {
+        // 展平台账插入、撤回 ID 与补偿激活 ID，并补齐缺失 actionLsn/createdAt
         List<ActionRecallRecordEntity> inserts = new ArrayList<>();
         List<Long> recalledIds = new ArrayList<>();
         List<Long> reactivatedIds = new ArrayList<>();
@@ -1173,6 +1204,7 @@ public class MyBatisStorageSink implements StorageSink {
         if (!inserts.isEmpty()) {
             mapper.batchInsertIgnore(inserts);
         }
+        // 同批同一 ID 既撤回又激活时冲突，退化为按 ChangeSet 顺序逐条落库
         boolean hasOverlap = false;
         if (!recalledIds.isEmpty() && !reactivatedIds.isEmpty()) {
             Set<Long> recalledSet = new HashSet<>(recalledIds);
@@ -1203,6 +1235,81 @@ public class MyBatisStorageSink implements StorageSink {
         }
     }
 
+    /** 方法说明：将动态指派历史记录随同事务批量幂等落库（保留全量历史，读侧按 LSN/ID 最新生效）。 */
+    private void applyNodeDesignations(List<ChangeSet> flattened) {
+        List<NodeDesignationEntity> inserts = new ArrayList<>();
+        LocalDateTime now = LocalDateTime.now();
+        // ① 将本批 ChangeSet 中的全部动态指派变更展平为实体，triggerLsn 用于读侧按最新生效折叠
+        for (ChangeSet changeSet : flattened) {
+            long lsn = changeSet.getLsn() == null ? 0L : changeSet.getLsn();
+            for (NodeDesignationChange change : changeSet.getNodeDesignationChanges()) {
+                NodeDesignationEntity entity = new NodeDesignationEntity();
+                entity.setId(change.id());
+                entity.setInstanceId(change.instanceId() != null ? change.instanceId() : changeSet.getInstanceId());
+                entity.setSourceNodeKey(change.sourceNodeKey());
+                entity.setSourceTaskId(change.sourceTaskId());
+                entity.setOperatorId(change.operatorId() == null ? 0L : change.operatorId());
+                entity.setTargetNodeKey(change.targetNodeKey());
+                entity.setDesignationType(change.designationType());
+                entity.setValuesJson(serializeJson(change.values()));
+                entity.setTriggerLsn(lsn);
+                entity.setCreatedAt(now);
+                inserts.add(entity);
+            }
+        }
+        if (inserts.isEmpty()) {
+            return;
+        }
+        NodeDesignationMapper mapper = this.nodeDesignationMapper;
+        if (mapper == null) {
+            throw new IllegalStateException("NodeDesignationMapper is required for node designation changes");
+        }
+        mapper.batchInsert(inserts);
+    }
+
+    /**
+     * 方法说明：按严格因果顺序落库退回路由状态变更。
+     * <p>顺序保证：同一 Token 先取消旧 ACTIVE 路由（cancelExistingOnToken），再插入新的 ACTIVE 记录，
+     * 或对已有记录更新为 CONSUMED / CANCELED，确保嵌套直送与退回开始节点重提在同一事务内状态准确。</p>
+     */
+    private void applyReturnRouteStates(List<ChangeSet> flattened) {
+        boolean hasAny = flattened.stream().anyMatch(cs -> !cs.getReturnRouteChanges().isEmpty());
+        if (!hasAny) {
+            return;
+        }
+        ReturnRouteStateMapper mapper = this.returnRouteStateMapper;
+        if (mapper == null) {
+            throw new IllegalStateException("ReturnRouteStateMapper is required for return route state changes");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        for (ChangeSet changeSet : flattened) {
+            long lsn = changeSet.getLsn() == null ? 0L : changeSet.getLsn();
+            for (ReturnRouteChange change : changeSet.getReturnRouteChanges()) {
+                Long instanceId = change.instanceId() != null ? change.instanceId() : changeSet.getInstanceId();
+                if (change.cancelExistingOnToken() && instanceId != null && change.tokenId() != null) {
+                    mapper.cancelActiveByToken(instanceId, change.tokenId(), now);
+                }
+                if ("ACTIVE".equalsIgnoreCase(change.status()) && change.id() > 0L) {
+                    ReturnRouteStateEntity entity = new ReturnRouteStateEntity();
+                    entity.setId(change.id());
+                    entity.setInstanceId(instanceId);
+                    entity.setTokenId(change.tokenId());
+                    entity.setReturnFromNodeKey(change.returnFromNodeKey());
+                    entity.setReturnToNodeKey(change.returnToNodeKey());
+                    entity.setReturnMode(change.returnMode());
+                    entity.setAssigneeMode(change.assigneeMode() == null ? "CONFIGURED_ASSIGNEES" : change.assigneeMode());
+                    entity.setStatus("ACTIVE");
+                    entity.setTriggerLsn(lsn);
+                    entity.setCreatedAt(now);
+                    mapper.batchInsert(List.of(entity));
+                } else if (change.id() > 0L && ("CONSUMED".equalsIgnoreCase(change.status())
+                        || "CANCELED".equalsIgnoreCase(change.status()))) {
+                    mapper.updateStatus(change.id(), change.status().toUpperCase(java.util.Locale.ROOT), now);
+                }
+            }
+        }
+    }
+
     /**
      * 方法说明：批量 upsert 流程变量；newValue 为空（撤回清除新增变量）时删除行；
      * 同一实例同一变量的重复版本按顺序单条应用。
@@ -1212,6 +1319,7 @@ public class MyBatisStorageSink implements StorageSink {
             return;
         }
         List<ChangeSetBatch.VariableMutation> mutations = batch.variables();
+        // 统计同实例同变量出现次数，区分可批量与需按序执行的变更
         Map<VariableIdentity, Integer> occurrences = new HashMap<>();
         for (ChangeSetBatch.VariableMutation mutation : mutations) {
             VariableIdentity identity = new VariableIdentity(
@@ -1219,6 +1327,7 @@ public class MyBatisStorageSink implements StorageSink {
             occurrences.merge(identity, 1, Integer::sum);
         }
 
+        // 无重复变量走批量 upsert/删除；重复变量按原顺序逐条执行以保证版本与最终值正确
         List<FormVariableEntity> batchEntities = new ArrayList<>(mutations.size());
         List<ChangeSetBatch.VariableMutation> sequentialDeletes = new ArrayList<>();
         List<ChangeSetBatch.VariableMutation> orderedConflicts = new ArrayList<>();
@@ -1290,6 +1399,7 @@ public class MyBatisStorageSink implements StorageSink {
         private final Long ownerInstanceId;
         private final Long rejectedInstanceId;
 
+        /** 方法说明：创建携带冲突 businessKey、胜出实例与失败实例信息的唯一键冲突异常。 */
         public BusinessKeyConflictException(String businessKey,
                                             Long ownerInstanceId,
                                             Long rejectedInstanceId,
@@ -1300,14 +1410,17 @@ public class MyBatisStorageSink implements StorageSink {
             this.rejectedInstanceId = rejectedInstanceId;
         }
 
+        /** 方法说明：返回发生唯一键冲突的 businessKey。 */
         public String businessKey() {
             return businessKey;
         }
 
+        /** 方法说明：返回实际持有该 businessKey 的胜出实例 ID。 */
         public Long ownerInstanceId() {
             return ownerInstanceId;
         }
 
+        /** 方法说明：返回因冲突被拒绝的幻影实例 ID。 */
         public Long rejectedInstanceId() {
             return rejectedInstanceId;
         }

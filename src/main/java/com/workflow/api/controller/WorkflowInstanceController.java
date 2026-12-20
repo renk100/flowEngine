@@ -5,6 +5,8 @@ import com.workflow.api.dto.ApiResponse;
 import com.workflow.api.dto.StartWorkflowHttpRequest;
 import com.workflow.instance.CurrentNodeView;
 import com.workflow.instance.DefinitionTrajectoryView;
+import com.workflow.instance.InstanceGraphPreviewService;
+import com.workflow.instance.InstanceGraphPreviewView;
 import com.workflow.instance.InstanceQueryService;
 import com.workflow.instance.WorkflowInstanceNotFoundException;
 import com.workflow.instance.WorkflowInstanceService;
@@ -12,6 +14,7 @@ import com.workflow.instance.WorkflowInstanceView;
 import com.workflow.instance.WorkflowRecordView;
 import com.workflow.instance.WorkflowStatusView;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -39,11 +42,18 @@ import com.workflow.instance.SubProcessLinkView;
 public class WorkflowInstanceController {
     private final WorkflowInstanceService service;
     private final InstanceQueryService instanceQueryService;
+    private InstanceGraphPreviewService graphPreviewService;
 
     /** 方法说明：注入流程实例服务和强一致查询服务，创建控制器。 */
     public WorkflowInstanceController(WorkflowInstanceService service, InstanceQueryService instanceQueryService) {
         this.service = service;
         this.instanceQueryService = instanceQueryService;
+    }
+
+    /** 方法说明：可选注入运行图全景预览服务（保持旧 2 参构造函数兼容既有单测）。 */
+    @Autowired(required = false)
+    public void setGraphPreviewService(InstanceGraphPreviewService graphPreviewService) {
+        this.graphPreviewService = graphPreviewService;
     }
 
     /** 方法说明：发起流程实例，返回创建成功的流程实例视图。 */
@@ -88,6 +98,18 @@ public class WorkflowInstanceController {
     @GetMapping("/instances/{instanceId}/variables")
     public ApiResponse<Map<String, Object>> variables(@PathVariable Long instanceId) {
         return execute(() -> instanceQueryService.queryVariables(instanceId));
+    }
+
+    /**
+     * 强一致查询：运行图全景预览（节点状态、子流程阻塞等待汇总、下游分支与审批人尽力预测）。
+     */
+    @GetMapping("/instances/{instanceId}/graph-preview")
+    public ApiResponse<InstanceGraphPreviewView> graphPreview(@PathVariable Long instanceId) {
+        if (graphPreviewService == null) {
+            throw new IllegalArgumentException("graph preview service is not configured");
+        }
+        // 实例不存在时交由 WorkflowExceptionHandler 统一映射 404 / WF-1404，避免返回成功壳
+        return ApiResponse.ok(graphPreviewService.preview(instanceId));
     }
 
     /**

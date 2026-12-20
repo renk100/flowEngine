@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** 验证 MySQL Group Commit 的批量边界、LSN 分配和 Future 完成时序。 */
 class MySqlGroupCommitterTest {
     @Test
+    /** 方法说明：同分片变更集聚合为单个批次，Sink 返回后才完成 Future 并保证已冻结。 */
     void commitsSameShardInOneBatchAndCompletesAfterSinkReturns() throws Exception {
         RecordingSink sink = new RecordingSink();
         MySqlGroupCommitter committer = new MySqlGroupCommitter(
@@ -121,6 +122,7 @@ class MySqlGroupCommitterTest {
         }
     }
 
+    /** 方法说明：构造仅设置实例 ID 的最小变更集。 */
     private static ChangeSet changeSet(long instanceId) {
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(instanceId);
@@ -132,6 +134,7 @@ class MySqlGroupCommitterTest {
         private final List<Boolean> frozen = new CopyOnWriteArrayList<>();
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             batches.add(new ArrayList<>(batch));
             batch.forEach(changeSet -> {
@@ -144,7 +147,9 @@ class MySqlGroupCommitterTest {
             });
         }
 
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 
@@ -153,22 +158,27 @@ class MySqlGroupCommitterTest {
         private Map<Integer, List<ChangeSet>> batches = Map.of();
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             throw new AssertionError("cross-shard production path must call writeBatches");
         }
 
         @Override
+        /** 方法说明：批量写入多个分片的变更集（测试替身记录提交顺序）。 */
         public void writeBatches(Map<Integer, List<ChangeSet>> batches) {
             calls++;
             this.batches = batches;
         }
 
         @Override
+        /** 方法说明：返回是否支持跨分片批量写入（测试替身）。 */
         public boolean supportsCrossShardBatching() {
             return true;
         }
 
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 
@@ -176,18 +186,23 @@ class MySqlGroupCommitterTest {
         private final List<Long> committedLsns = new CopyOnWriteArrayList<>();
 
         @Override
+        /** 方法说明：批量写入多个分片的变更集（测试替身记录提交顺序）。 */
         public synchronized void writeBatches(Map<Integer, List<ChangeSet>> batches) {
             batches.values().stream().flatMap(List::stream)
                     .forEach(changeSet -> committedLsns.add(changeSet.getLsn()));
         }
 
         @Override
+        /** 方法说明：返回是否支持跨分片批量写入（测试替身）。 */
         public boolean supportsCrossShardBatching() {
             return true;
         }
 
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         @Override public void write(int shardKey, List<ChangeSet> batch) { throw new AssertionError(); }
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 
@@ -195,6 +210,7 @@ class MySqlGroupCommitterTest {
         private final AtomicInteger calls = new AtomicInteger();
 
         @Override
+        /** 方法说明：批量写入多个分片的变更集（测试替身记录提交顺序）。 */
         public void writeBatches(Map<Integer, List<ChangeSet>> batches) {
             if (calls.getAndIncrement() == 0) {
                 throw new IllegalStateException("injected transaction failure");
@@ -202,12 +218,16 @@ class MySqlGroupCommitterTest {
         }
 
         @Override
+        /** 方法说明：返回是否支持跨分片批量写入（测试替身）。 */
         public boolean supportsCrossShardBatching() {
             return true;
         }
 
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         @Override public void write(int shardKey, List<ChangeSet> batch) { throw new AssertionError(); }
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 }

@@ -32,6 +32,7 @@ public class TimeoutJobHandler implements JobHandler {
 /** 方法说明：把超时任务载荷转换为超时运行时命令并提交解析器。 */
     public JobResult execute(ScheduledJobEntity job) {
         try {
+            // 解析载荷，兼容单任务 taskId 与批量 taskIds 两种超时任务格式
             TimeoutPayload payload = objectMapper.readValue(job.getPayloadJson(), TimeoutPayload.class);
             List<Long> taskIds = payload.taskIds == null || payload.taskIds.isEmpty()
                     ? (payload.taskId == null ? List.of() : List.of(payload.taskId)) : payload.taskIds;
@@ -53,9 +54,11 @@ public class TimeoutJobHandler implements JobHandler {
             log.debug("超时任务已转换为批量运行时命令 jobId={} taskCount={}", job.getId(), taskIds.size());
             return JobResult.success();
         } catch (WorkflowNodeTerminalException | WorkflowInstanceTerminalException error) {
+            // 节点/实例已终态或已流转属于重复投递，按幂等成功跳过
             log.debug("超时任务对应节点或实例已终态/流转，幂等跳过 jobId={} message={}", job.getId(), error.getMessage());
             return JobResult.success();
         } catch (RuntimeException error) {
+            // 其余异常返回失败，由调度器按退避策略重试
             log.warn("超时任务处理失败 jobId={} message={}", job.getId(), error.getMessage());
             return JobResult.failure();
         }

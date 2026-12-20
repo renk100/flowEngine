@@ -21,6 +21,7 @@ public class MultiInstanceNodeExecutor implements NodeExecutor {
         this.instanceTargetNodeKeys = List.of();
     }
 
+    /** 方法说明：创建兼容旧调用、持有固定多实例目标列表的执行器。 */
     public MultiInstanceNodeExecutor(List<String> targets) {
         if (targets == null || targets.isEmpty()) throw new IllegalArgumentException("targets must not be empty");
         this.instanceTargetNodeKeys = List.copyOf(targets);
@@ -62,6 +63,8 @@ public class MultiInstanceNodeExecutor implements NodeExecutor {
         return node.multiInstanceTargets();
     }
 
+    /** 方法说明：返回多实例分支使用的 Token 作用域类型。 */
     public ScopeType scopeType() { return ScopeType.MULTI_INSTANCE; }
+    /** 方法说明：返回构造器配置的兼容多实例目标节点 key 列表。 */
     public List<String> instanceTargetNodeKeys() { return instanceTargetNodeKeys; }
 }

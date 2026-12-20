@@ -10,19 +10,21 @@
 链路吞吐低于 1MB/s 时结果不能作为数据库容量结论。
 
 示例：
-  python3 scripts/unified_pressure_test.py --base-url http://127.0.0.1:8090 \
+  python3 scripts/unified_pressure_test.py --base-url http://127.0.0.1:8080 \
       --mode start --requests 500 --concurrency 32
+  python3 scripts/unified_pressure_test.py --mode approve-only --duration-s 60
 """
 
 import argparse
 import http.client
 import json
-import statistics
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
+
+from test_definitions import resolve_base_url
 
 
 _thread_connections = threading.local()
@@ -151,24 +153,33 @@ def get_json(url: str, timeout: float) -> tuple[float, int, str, dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8090")
+    parser.add_argument("--base-url", default=None,
+                        help="服务地址（默认取 WORKFLOW_BASE_URL，否则 http://127.0.0.1:8080）")
     parser.add_argument("--mode", choices=["start", "approve", "strong", "approve-only", "add-sign"], default="start")
     parser.add_argument("--requests", type=int, default=500)
     parser.add_argument("--concurrency", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--process-def-id", type=int, default=0)
     parser.add_argument("--version", type=int, default=1)
-    parser.add_argument("--duration-s", type=int, default=0, help="长时循环压测时长（秒），>0 时忽略 requests 一次性语义")
+    parser.add_argument("--duration-s", type=int, default=0,
+                        help="长时循环压测时长（秒）；approve-only/add-sign 缺省 30s")
     args = parser.parse_args()
 
-    base = args.base_url.rstrip("/")
-    if args.duration_s > 0:
-        run_long(base, args.mode, args.requests, args.concurrency, args.timeout, args.duration_s, args.version)
-        return
+    base = resolve_base_url(args.base_url)
     process_def_id = args.process_def_id
     if process_def_id == 0:
         process_def_id = deploy(base, args.timeout)
         print(f"# deployed unified definition processDefId={process_def_id}", flush=True)
+
+    if args.mode in ("approve-only", "add-sign"):
+        duration_s = args.duration_s if args.duration_s > 0 else 30
+        run_interface_long(base, args.mode, args.concurrency, args.timeout, duration_s, args.version)
+        return
+
+    if args.duration_s > 0:
+        run_long(base, args.mode, args.requests, args.concurrency, args.timeout,
+                 args.duration_s, args.version, process_def_id)
+        return
 
     if args.mode in ("start", "strong"):
         payloads = [{
@@ -180,9 +191,6 @@ def main() -> None:
         run(base + "/api/v1/instances/start", payloads, args.concurrency, args.timeout,
             f"P-{'01' if args.mode == 'start' else '04'} {args.mode}")
 
-    elif args.mode in ("approve-only", "add-sign"):
-        run_interface_long(base, args.mode, args.concurrency, args.timeout, args.duration_s, args.version)
-        return
     elif args.mode == "approve":
         start_payloads = [{
             "processDefId": process_def_id,
@@ -196,7 +204,9 @@ def main() -> None:
         tasks: list[dict] = []
         deadline = time.time() + 60
         while time.time() < deadline:
-            _, status, error, body = get_json(base + "/api/v1/tasks?assigneeId=0&status=0&limit=500", args.timeout)
+            _, status, error, body = get_json(
+                base + f"/api/v1/tasks?processDefId={process_def_id}&assigneeId=0&status=0&limit=500",
+                args.timeout)
             if status == 200 and not error and body.get("data"):
                 tasks = body["data"]
                 if len(tasks) >= args.requests:
@@ -205,21 +215,18 @@ def main() -> None:
         if len(tasks) < args.requests:
             print(f"# insufficient pending tasks: {len(tasks)}", file=__import__("sys").stderr)
             raise SystemExit(2)
-        payloads = [{
-            "commandId": f"pressure-approve-{index}-{uuid.uuid4().hex[:6]}",
-            "opinion": "pressure",
-        } for index in range(args.requests)]
         tasks = tasks[: args.requests]
-        results = []
-        started = time.perf_counter()
 
-        def approve_one(entry: tuple[dict, dict]) -> tuple[float, int, str, dict]:
-            task, payload = entry
+        def approve_one(entry: tuple[dict, int]) -> tuple[float, int, str, dict]:
+            task, index = entry
+            payload = {"commandId": f"pressure-approve-{index}-{uuid.uuid4().hex[:6]}", "opinion": "pressure"}
             return post_json(base + f"/api/v1/tasks/{task['id']}/approve", payload, args.timeout)
 
+        started = time.perf_counter()
+        results = []
         with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-            futures = [executor.submit(approve_one, (task, payload))
-                       for task, payload in zip(tasks, payloads)]
+            futures = [executor.submit(approve_one, (task, index))
+                       for index, task in enumerate(tasks)]
             for future in as_completed(futures):
                 results.append(future.result())
         elapsed = time.perf_counter() - started
@@ -245,15 +252,13 @@ def main() -> None:
             raise SystemExit(1)
 
 
-
 # ---------- 长时循环模式（真实接口压测，时长驱动） ----------
 
 def run_long(base: str, mode: str, requests: int, concurrency: int, timeout: float,
-             duration_s: int, version: int) -> None:
+             duration_s: int, version: int, process_def_id: int) -> None:
     """循环执行 start（与 approve）直到时长耗尽，实时输出窗口吞吐与延迟。"""
     import time as _t
-    process_def_id = deploy(base, timeout)
-    print(f"# long-running deployed processDefId={process_def_id}", flush=True)
+    print(f"# long-running processDefId={process_def_id} mode={mode}", flush=True)
     start_url = base + "/api/v1/instances/start"
     approve_url = base + "/api/v1/tasks/"
     deadline = _t.time() + duration_s
@@ -284,13 +289,6 @@ def run_long(base: str, mode: str, requests: int, concurrency: int, timeout: flo
             errors += 1
         return lat
 
-    def drain(pool, futures, lats):
-        nonlocal window_done, total_done, window_lat
-        for f in futures:
-            window_lat.append(f.result())
-        window_done += len(futures)
-        total_done += len(futures)
-
     while _t.time() < deadline:
         batch = min(requests, 500)
         i0 = next_id
@@ -305,7 +303,9 @@ def run_long(base: str, mode: str, requests: int, concurrency: int, timeout: flo
             task_ids = []
             task_deadline = _t.time() + 20
             while _t.time() < task_deadline and len(task_ids) < batch:
-                _, st, er, body = get_json(base + "/api/v1/tasks?assigneeId=0&status=0&limit=500", timeout)
+                _, st, er, body = get_json(
+                    base + f"/api/v1/tasks?processDefId={process_def_id}&assigneeId=0&status=0&limit=500",
+                    timeout)
                 if st == 200 and not er and body.get("data"):
                     task_ids = [t["id"] for t in body["data"] if t.get("assigneeId") == 0]
                     if len(task_ids) >= batch:
@@ -337,11 +337,6 @@ def run_long(base: str, mode: str, requests: int, concurrency: int, timeout: flo
             errors = 0
     print(json.dumps({"label": "long-running total", "ops": total_done,
                       "durationSeconds": duration_s}, ensure_ascii=False), flush=True)
-
-
-if __name__ == "__main__":
-    main()
-
 
 
 def run_interface_long(base: str, mode: str, concurrency: int, timeout: float,
@@ -405,16 +400,15 @@ def run_interface_long(base: str, mode: str, concurrency: int, timeout: float,
         with ThreadPoolExecutor(max_workers=min(concurrency, 32)) as pool:
             futs = [pool.submit(do_start, round_seq * 1000 + k) for k in range(preload)]
             for f in futs:
-                lat, status, err = f.result()
-                if status == 200 and not err:
-                    # 响应体 data.instanceId
-                    pass
+                f.result()
         round_seq += 1
         # 等待任务落库
         tasks_pairs = []
         task_deadline = _t.time() + 25
         while _t.time() < task_deadline and len(tasks_pairs) < preload:
-            _, st, er, body = get_json(base + "/api/v1/tasks?assigneeId=0&status=0&limit=500", timeout)
+            _, st, er, body = get_json(
+                base + f"/api/v1/tasks?processDefId={process_def_id}&assigneeId=0&status=0&limit=500",
+                timeout)
             if st == 200 and not er and body.get("data"):
                 tasks_pairs = [(t["instanceId"], t["id"]) for t in body["data"]
                                if t.get("assigneeId") == 0]
@@ -441,3 +435,7 @@ def run_interface_long(base: str, mode: str, concurrency: int, timeout: float,
         emit(_t.time())
     print(json.dumps({"label": f"interface-long {mode} total", "ops": total_ops,
                       "durationSeconds": duration_s}, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @EnabledIfEnvironmentVariable(named = "WORKFLOW_RUN_LOCAL_WAL_BENCHMARK", matches = "true")
 class WalBatchLimitProofTest {
 
+    /** 方法说明：证明实验：对比全部在途与 16/64/256 并发调用方下的 WAL 批次大小和吞吐。 */
     @Test
     void provesBatchSizeEqualsInFlightConcurrency() throws Exception {
         ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
@@ -86,6 +87,7 @@ class WalBatchLimitProofTest {
         }
     }
 
+    /** 方法说明：对批次大小列表计算指定分位值。 */
     private static int percentileInt(List<Integer> values, double ratio) {
         if (values.isEmpty()) return 0;
         List<Integer> ordered = new ArrayList<>(values);
@@ -99,16 +101,19 @@ class WalBatchLimitProofTest {
         private final FileWalRepository delegate;
         final List<Integer> batchSizes = new ArrayList<>();
 
+        /** 方法说明：构造记录批次大小的 WAL 仓库替身。 */
         RecordingWalRepository(FileWalRepository delegate) {
             this.delegate = delegate;
         }
 
+        /** 方法说明：记录批次大小后委托给文件 WAL 仓库写入。 */
         @Override
         public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
             batchSizes.add(batch.size());
             return delegate.appendBatch(shardKey, batch);
         }
 
+        /** 方法说明：委托文件 WAL 仓库查询未刷盘记录。 */
         @Override
         public List<com.workflow.wal.WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
             return delegate.selectUnflushedSinceLsn(shardKey, sinceLsn);

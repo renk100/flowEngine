@@ -1,19 +1,18 @@
 /**
  * 只读流程图渲染器：用于实例运行图、流程预览。
- * 支持缩放/平移/适应画布、当前活跃节点高亮、待办任务角标、已流转边高亮。
+ * 支持缩放/平移/适应画布、五态节点高亮（在途/等待/已完成/预计到达/未开始）、
+ * 待办/子流程等待角标、预测路径虚线箭头，以及点击节点弹出防越界悬浮框。
  */
 import { normalizeDefinition, autoLayout, edgeGeometry, edgeLabel, graphBounds, NODE_W, NODE_H, typeMeta } from './graph.js';
 import { esc, shortId } from './store.js';
 import { icon } from './ui.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-
 export function mountDiagram(host, rawDoc, options = {}) {
-  if (!host) return { update() {}, fit() {}, destroy() {} };
+  if (!host) return { update() {}, fit() {}, destroy() {}, closePopover() {} };
   const doc = normalizeDefinition(rawDoc || {});
   if (!doc.nodes.length) {
     host.innerHTML = '<div class="empty-state"><strong>暂无流程图</strong><p>该定义没有可渲染的节点。</p></div>';
-    return { update() {}, fit() {}, destroy() {} };
+    return { update() {}, fit() {}, destroy() {}, closePopover() {} };
   }
   const hasStoredLayout = (rawDoc?.nodes || []).some((n) => Number.isFinite(Number(n?.x)));
   if (!hasStoredLayout) autoLayout(doc.nodes, doc.edges);
@@ -22,6 +21,10 @@ export function mountDiagram(host, rawDoc, options = {}) {
   let taskCounts = new Map();
   let traversed = new Set();
   let passedNodes = new Set();
+  let preview = null;
+  let predictedEdgeMap = new Map();
+  let subProcesses = [];
+  let selectedNodeKey = null;
   let trajectory = null;
   let nodeVisits = new Map();
   let edgeVisits = new Map();
@@ -37,10 +40,13 @@ export function mountDiagram(host, rawDoc, options = {}) {
     <div class="diagram-shell">
       <div class="diagram-toolbar">
         <div class="diagram-legend legend-runtime" aria-label="运行图图例">
-          <span><i class="legend-dot current"></i>当前节点</span>
+          <span><i class="legend-dot current"></i>在途</span>
           <span><i class="legend-dot waiting"></i>等待</span>
           <span><i class="legend-dot done"></i>已完成</span>
-          <span><i class="legend-line"></i>已流转</span>
+          <span><i class="legend-dot predicted"></i>预计到达</span>
+          <span><i class="legend-dot unstarted"></i>未开始</span>
+          <span><i class="legend-line done"></i>已流转</span>
+          <span><i class="legend-line predicted"></i>预测路径</span>
         </div>
         <div class="diagram-legend legend-trajectory" aria-label="轨迹图图例" hidden>
           <span><i class="legend-heat"></i>经过频次（越深越多）</span>
@@ -62,6 +68,12 @@ export function mountDiagram(host, rawDoc, options = {}) {
             <marker id="diagram-arrow-active" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
               <path d="M0,0 L0,7 L9,3.5z" fill="#2563eb"/>
             </marker>
+            <marker id="diagram-arrow-done" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+              <path d="M0,0 L0,7 L9,3.5z" fill="#16a34a"/>
+            </marker>
+            <marker id="diagram-arrow-predicted" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+              <path d="M0,0 L0,7 L9,3.5z" fill="#7c3aed"/>
+            </marker>
             <pattern id="diagram-grid" width="28" height="28" patternUnits="userSpaceOnUse">
               <path d="M28 0H0V28" fill="none" stroke="var(--grid-line)" stroke-width="1"/>
             </pattern>
@@ -75,87 +87,188 @@ export function mountDiagram(host, rawDoc, options = {}) {
             <g class="diagram-nodes"></g>
           </g>
         </svg>
+        <div class="diagram-popover" hidden></div>
         <div class="diagram-empty" hidden></div>
       </div>
       <div class="diagram-node-detail" hidden></div>
     </div>`;
 
+  const canvas = host.querySelector('.diagram-canvas');
   const svg = host.querySelector('.diagram-svg');
   const world = host.querySelector('.diagram-world');
   const edgeLayer = host.querySelector('.diagram-edges');
   const nodeLayer = host.querySelector('.diagram-nodes');
   const zoomLabel = host.querySelector('.zoom-pct');
   const detail = host.querySelector('.diagram-node-detail');
+  const popover = host.querySelector('.diagram-popover');
   const nodeByKey = new Map(doc.nodes.map((n) => [n.key, n]));
 
   function activeInfo(key) {
-    const item = active.get(key);
-    return item || null;
+    return active.get(key) || null;
+  }
+
+  function resolveVisualState(key) {
+    if (trajectory) return '';
+    const pNode = preview?.nodes?.[key];
+    if (pNode?.state) return pNode.state;
+    const st = activeInfo(key);
+    if (st) {
+      const txt = String(st.status || st.tokenState || 'ACTIVE').toUpperCase();
+      return (txt === 'WAITING' || txt === 'JOINING') ? 'WAITING' : 'ACTIVE';
+    }
+    if (passedNodes.has(key)) return 'COMPLETED';
+    return 'UNSTARTED';
+  }
+
+  function shortPredictBadge(pNode) {
+    if (!pNode) return '';
+    if (pNode.nodeType === 'APPROVAL') {
+      if (pNode.assigneeSource === 'DYNAMIC_UNKNOWN' || Number(pNode.predictedAssigneeCount) < 0) {
+        return '待指派审批人';
+      }
+      if (Number(pNode.predictedAssigneeCount) > 0) {
+        const sText = pNode.signStrategy === 'OR_SIGN' ? '或签'
+          : (pNode.signStrategy === 'PERCENTAGE' ? '比例签' : '会签');
+        return `预计 ${pNode.predictedAssigneeCount}人·${sText}`;
+      }
+      return '';
+    }
+    if (pNode.nodeType === 'EXCLUSIVE_GATEWAY' || pNode.nodeType === 'INCLUSIVE_GATEWAY') {
+      return pNode.predictable ? '' : '分支待定';
+    }
+    if (pNode.nodeType === 'SUBPROCESS') {
+      return pNode.predictable ? (pNode.summary || '') : '子流程待定';
+    }
+    return '';
+  }
+
+  function truncateSvgText(text, maxLen = 14) {
+    const str = String(text || '');
+    return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
   }
 
   function renderEdges() {
-    edgeLayer.innerHTML = doc.edges.map((edge) => {
+    const renderedKeys = new Set();
+    const normalEdges = doc.edges.map((edge) => {
       const a = nodeByKey.get(edge.source);
       const b = nodeByKey.get(edge.target);
       if (!a || !b) return '';
       const geo = edgeGeometry(a, b);
       const edgeKey = `${edge.source}->${edge.target}`;
+      renderedKeys.add(edgeKey);
       const isTraversed = traversed.has(edgeKey);
-      const isActiveTarget = active.has(edge.target);
+      const predEdge = !trajectory ? predictedEdgeMap.get(edgeKey) : null;
+      const isActiveTarget = !isTraversed && !predEdge && active.has(edge.target);
       const visit = edgeVisits.get(edgeKey) || 0;
       const heat = maxEdgeVisits > 0 ? visit / maxEdgeVisits : 0;
       const classes = [
         'diagram-edge',
         isTraversed ? 'traversed' : '',
+        predEdge ? 'predicted' : '',
         isActiveTarget ? 'active-target' : '',
         trajectory && visit ? 'has-traffic' : '',
       ].filter(Boolean).join(' ');
       const width = trajectory && visit ? (1.8 + heat * 3.4).toFixed(2) : '';
-      const label = edgeLabel(edge) + (trajectory && visit ? ` · ${visit}次` : '');
+      const baseLabel = edgeLabel(edge);
+      let label = baseLabel;
+      if (trajectory && visit) label = `${baseLabel} · ${visit}次`;
+      else if (predEdge && predEdge.label && predEdge.label !== '预计流转') {
+        label = baseLabel && baseLabel !== '默认' ? `${baseLabel}（${predEdge.label}）` : predEdge.label;
+      }
+      const markerId = isTraversed ? 'diagram-arrow-done'
+        : predEdge ? 'diagram-arrow-predicted'
+          : (isActiveTarget || (trajectory && visit)) ? 'diagram-arrow-active'
+            : 'diagram-arrow';
       return `<g class="${classes}" data-edge="${esc(edgeKey)}">
-        <path class="diagram-edge-path" d="${geo.d}"${width ? ` style="stroke-width:${width}"` : ''} marker-end="url(#${isTraversed || isActiveTarget ? 'diagram-arrow-active' : 'diagram-arrow'})"/>
-        <text class="diagram-edge-label ${trajectory && visit ? 'has-count' : ''}" x="${geo.labelX}" y="${geo.labelY}">${esc(label)}</text>
-        <title>${esc(`${edge.source} → ${edge.target}${trajectory ? ` · 经过 ${visit} 次` : ''}`)}</title>
+        <path class="diagram-edge-path" d="${geo.d}"${width ? ` style="stroke-width:${width}"` : ''} marker-end="url(#${markerId})"/>
+        <text class="diagram-edge-label ${trajectory && visit ? 'has-count' : (predEdge ? 'is-predicted' : '')}" x="${geo.labelX}" y="${geo.labelY}">${esc(label)}</text>
+        <title>${esc(`${edge.source} → ${edge.target}${predEdge?.label ? ` · ${predEdge.label}` : ''}${trajectory ? ` · 经过 ${visit} 次` : ''}`)}</title>
       </g>`;
     }).join('');
+
+    // 退回直送等跨节点预测边（不在静态定义边集合中时动态绘制虚线）
+    const virtualEdges = [];
+    if (!trajectory) {
+      for (const [edgeKey, predEdge] of predictedEdgeMap.entries()) {
+        if (renderedKeys.has(edgeKey)) continue;
+        const a = nodeByKey.get(predEdge.fromNodeKey);
+        const b = nodeByKey.get(predEdge.toNodeKey);
+        if (!a || !b) continue;
+        const geo = edgeGeometry(a, b);
+        virtualEdges.push(`<g class="diagram-edge predicted" data-edge="${esc(edgeKey)}">
+          <path class="diagram-edge-path" d="${geo.d}" marker-end="url(#diagram-arrow-predicted)"/>
+          <text class="diagram-edge-label is-predicted" x="${geo.labelX}" y="${geo.labelY}">${esc(predEdge.label || '预测')}</text>
+        </g>`);
+      }
+    }
+    edgeLayer.innerHTML = normalEdges + virtualEdges.join('');
   }
 
   function renderNodes() {
     nodeLayer.innerHTML = doc.nodes.map((node) => {
       const meta = typeMeta(node.type);
-      const state = activeInfo(node.key);
-      const stateText = state?.status || state?.tokenState || (state ? 'ACTIVE' : '');
+      const stateObj = activeInfo(node.key);
+      const visual = resolveVisualState(node.key);
+      const pNode = preview?.nodes?.[node.key] || null;
       const count = taskCounts.get(node.key) || 0;
       const visit = nodeVisits.get(node.key) || 0;
       const heat = maxNodeVisits > 0 ? visit / maxNodeVisits : 0;
-      const isPassed = !state && !trajectory && passedNodes.has(node.key);
+      const subSummary = pNode?.subProcessSummary || null;
+      const isSelected = selectedNodeKey === node.key;
+
       const cls = [
         'diagram-node',
-        state ? 'is-current' : '',
-        stateText === 'WAITING' || stateText === 'JOINING' ? 'is-waiting' : '',
-        isPassed || stateText === 'COMPLETED' ? 'is-done' : '',
+        visual === 'ACTIVE' ? 'is-current' : '',
+        visual === 'WAITING' ? 'is-waiting' : '',
+        visual === 'COMPLETED' ? 'is-done' : '',
+        visual === 'PREDICTED' ? 'is-predicted' : '',
+        visual === 'UNSTARTED' ? 'is-unstarted' : '',
+        isSelected ? 'is-selected' : '',
         trajectory && visit ? 'has-visits' : '',
         trajectory && !visit ? 'no-visits' : '',
       ].filter(Boolean).join(' ');
+
+      const stateLabel = visual === 'ACTIVE' ? '在途'
+        : visual === 'WAITING' ? '等待'
+          : visual === 'COMPLETED' ? '✓ 已完成'
+            : visual === 'PREDICTED' ? '预计'
+              : '';
+
+      const predictLine = (!trajectory && (visual === 'UNSTARTED' || visual === 'PREDICTED'))
+        ? truncateSvgText(shortPredictBadge(pNode), 15) : '';
+      const predictUnknown = pNode && !pNode.predictable;
+
+      // 子流程节点角标：显示等待进度（如 等1/2 或 2/2）
+      const showSubBadge = !trajectory && subSummary && subSummary.totalCount > 0;
+      const subBadgeText = showSubBadge
+        ? (subSummary.remainingRequired > 0
+          ? `等${subSummary.remainingRequired}/${subSummary.totalCount}`
+          : `${subSummary.completedCount}/${subSummary.totalCount}`)
+        : '';
+
       return `<g class="${cls}" data-node="${esc(node.key)}" transform="translate(${node.x},${node.y})"
         style="--node-color:${meta.color}" tabindex="0" role="button" aria-label="${esc(node.name)}">
         <rect class="diagram-node-card" width="${NODE_W}" height="${NODE_H}" rx="14" filter="url(#node-shadow)"/>
         ${trajectory && visit ? `<rect class="diagram-node-heat" width="${NODE_W}" height="${NODE_H}" rx="14" style="opacity:${(0.05 + heat * 0.22).toFixed(3)}"/>` : ''}
         <rect class="diagram-node-accent" width="5" height="${NODE_H}" rx="2.5"/>
-        <text class="diagram-node-icon" x="22" y="30">${esc(meta.icon)}</text>
-        <text class="diagram-node-name" x="46" y="29">${esc(node.name)}</text>
-        <text class="diagram-node-key" x="46" y="48">${esc(node.key)}</text>
-        <text class="diagram-node-type" x="${NODE_W - 14}" y="29" text-anchor="end">${esc(meta.label)}</text>
-        ${state ? `<g class="diagram-node-state" transform="translate(${NODE_W - 14},${NODE_H - 18})">
-          <circle r="4" cx="-8" cy="-4"/><text text-anchor="end" x="-16" y="0">${esc(stateText)}</text>
+        <text class="diagram-node-icon" x="20" y="29">${esc(meta.icon)}</text>
+        <text class="diagram-node-name" x="44" y="28">${esc(truncateSvgText(node.name, 10))}</text>
+        <text class="diagram-node-key" x="44" y="45">${esc(truncateSvgText(node.key, 16))}</text>
+        <text class="diagram-node-type" x="${NODE_W - 14}" y="28" text-anchor="end">${esc(meta.label)}</text>
+        ${predictLine ? `<text class="diagram-node-predict${predictUnknown ? ' unknown' : ''}" x="44" y="61">${esc(predictLine)}</text>` : ''}
+        ${!trajectory && stateLabel && !count && !showSubBadge ? `<g class="diagram-node-state" transform="translate(${NODE_W - 14},${NODE_H - 16})">
+          <circle r="3.5" cx="-4" cy="-3"/><text text-anchor="end" x="-11" y="0">${esc(stateLabel)}</text>
         </g>` : ''}
-        ${count ? `<g class="diagram-task-badge" transform="translate(${NODE_W - 12},${NODE_H - 12})">
-          <circle r="14"/><text text-anchor="middle" y="5">${count > 99 ? '99+' : count}</text>
+        ${!trajectory && showSubBadge ? `<g class="diagram-sub-badge${subSummary.remainingRequired > 0 ? '' : ' done'}" transform="translate(${NODE_W - 58},${NODE_H - 22})">
+          <rect width="50" height="18" rx="9"/><text x="25" y="12.5" text-anchor="middle">${esc(subBadgeText)}</text>
+        </g>` : ''}
+        ${!trajectory && !showSubBadge && count ? `<g class="diagram-task-badge${visual === 'WAITING' ? ' waiting' : ''}" transform="translate(${NODE_W - 12},${NODE_H - 12})">
+          <circle r="13"/><text text-anchor="middle" y="4.5">${count > 99 ? '99+' : count}</text>
         </g>` : ''}
         ${trajectory && visit ? `<g class="diagram-traffic-badge" transform="translate(${NODE_W - 14},${NODE_H - 12})">
           <circle r="14"/><text text-anchor="middle" y="5">${visit > 99 ? '99+' : visit}</text>
         </g>` : ''}
-        <title>${esc(`${node.name}（${node.key}）· ${meta.label}${isPassed ? ' · 已完成' : ''}${count ? ` · 待办 ${count}` : ''}${trajectory ? ` · 访问 ${visit} 次` : ''}`)}</title>
+        <title>${esc(`${node.name}（${node.key}）· ${meta.label}${stateLabel ? ` · ${stateLabel}` : ''}${count ? ` · 待办 ${count}` : ''}${pNode?.summary ? ` · ${pNode.summary}` : ''}${trajectory ? ` · 访问 ${visit} 次` : ''}`)}</title>
       </g>`;
     }).join('');
   }
@@ -168,12 +281,75 @@ export function mountDiagram(host, rawDoc, options = {}) {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
   }
 
+  function closePopover() {
+    if (popover) {
+      popover.hidden = true;
+      popover.innerHTML = '';
+    }
+    if (selectedNodeKey !== null) {
+      selectedNodeKey = null;
+      renderNodes();
+    }
+  }
+
+  function positionPopover(node) {
+    if (!popover || !canvas || !node) return;
+    const cWidth = canvas.clientWidth || 720;
+    const cHeight = canvas.clientHeight || 460;
+    const pWidth = Math.min(popover.offsetWidth || 356, cWidth - 20);
+    const pHeight = Math.min(popover.offsetHeight || 220, cHeight - 20);
+    const nodeRightX = pan.x + (node.x + NODE_W) * zoom;
+    const nodeLeftX = pan.x + node.x * zoom;
+    const nodeTopY = pan.y + node.y * zoom;
+
+    let left = nodeRightX + 12;
+    if (left + pWidth > cWidth - 10) {
+      left = nodeLeftX - pWidth - 12;
+    }
+    left = Math.max(10, Math.min(left, cWidth - pWidth - 10));
+    const top = Math.max(10, Math.min(nodeTopY - 6, cHeight - pHeight - 10));
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function openNodePopover(key) {
+    const node = nodeByKey.get(key);
+    if (!node) return;
+    selectedNodeKey = key;
+    renderNodes();
+    const ctx = {
+      active: active.get(key),
+      visualState: resolveVisualState(key),
+      taskCount: taskCounts.get(key) || 0,
+      previewNode: preview?.nodes?.[key] || null,
+      subProcesses,
+      visits: nodeVisits.get(key) || 0,
+      trajectory: Boolean(trajectory),
+    };
+    if (trajectory || typeof options.renderNodePopover !== 'function') {
+      showNodeDetail(key);
+      options.onNodeClick?.(node, ctx);
+      return;
+    }
+    if (!popover) return;
+    popover.innerHTML = options.renderNodePopover(node, ctx);
+    popover.hidden = false;
+    positionPopover(node);
+    popover.querySelector('[data-popover-close]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closePopover();
+    });
+    options.onPopoverBound?.(popover, closePopover, node, ctx);
+    options.onNodeClick?.(node, ctx);
+  }
+
   function fit() {
+    closePopover();
     const rect = svg.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const bounds = graphBounds(doc.nodes);
-    const padding = 34;
-    zoom = Math.max(0.62, Math.min(1.2,
+    const padding = 36;
+    zoom = Math.max(0.55, Math.min(1.2,
       (rect.width - padding * 2) / Math.max(1, bounds.width),
       (rect.height - padding * 2) / Math.max(1, bounds.height)));
     pan.x = rect.width / 2 - (bounds.x + bounds.width / 2) * zoom;
@@ -182,6 +358,7 @@ export function mountDiagram(host, rawDoc, options = {}) {
   }
 
   function zoomAt(factor, cx, cy) {
+    closePopover();
     const rect = svg.getBoundingClientRect();
     const next = Math.max(0.2, Math.min(3, zoom * factor));
     const px = cx ?? rect.left + rect.width / 2;
@@ -214,9 +391,7 @@ export function mountDiagram(host, rawDoc, options = {}) {
       traversed = new Set();
       passedNodes = new Set();
       (Array.isArray(data.records) ? data.records : []).forEach((record) => {
-        if (record.fromNodeDefKey) {
-          passedNodes.add(record.fromNodeDefKey);
-        }
+        if (record.fromNodeDefKey) passedNodes.add(record.fromNodeDefKey);
         if (record.fromNodeDefKey && record.toNodeDefKey) {
           String(record.toNodeDefKey).split(',').forEach((raw) => {
             const toKey = raw.trim();
@@ -224,6 +399,23 @@ export function mountDiagram(host, rawDoc, options = {}) {
           });
         }
       });
+    }
+    if ('preview' in data) {
+      preview = data.preview && typeof data.preview === 'object' ? data.preview : null;
+      predictedEdgeMap = new Map();
+      if (preview) {
+        if (Array.isArray(preview.traversedEdges) && preview.traversedEdges.length) {
+          preview.traversedEdges.forEach((e) => traversed.add(e));
+        }
+        (Array.isArray(preview.predictedEdges) ? preview.predictedEdges : []).forEach((edge) => {
+          if (edge?.fromNodeKey && edge?.toNodeKey) {
+            predictedEdgeMap.set(`${edge.fromNodeKey}->${edge.toNodeKey}`, edge);
+          }
+        });
+      }
+    }
+    if ('subProcesses' in data) {
+      subProcesses = Array.isArray(data.subProcesses) ? data.subProcesses : [];
     }
     if ('trajectory' in data) {
       trajectory = data.trajectory && typeof data.trajectory === 'object' ? data.trajectory : null;
@@ -252,6 +444,17 @@ export function mountDiagram(host, rawDoc, options = {}) {
     render();
   }
 
+  function onKeyDown(event) {
+    if (event.key === 'Escape' && popover && !popover.hidden) {
+      closePopover();
+    }
+  }
+  document.addEventListener('keydown', onKeyDown);
+
+  popover?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  popover?.addEventListener('click', (e) => e.stopPropagation());
+  popover?.addEventListener('wheel', (e) => e.stopPropagation());
+
   svg.addEventListener('wheel', (event) => {
     event.preventDefault();
     zoomAt(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX, event.clientY);
@@ -264,7 +467,10 @@ export function mountDiagram(host, rawDoc, options = {}) {
   });
   svg.addEventListener('pointermove', (event) => {
     if (!dragging) return;
-    moved = true;
+    if (Math.hypot(event.clientX - dragging.x, event.clientY - dragging.y) > 4) {
+      moved = true;
+      closePopover();
+    }
     pan.x = dragging.px + event.clientX - dragging.x;
     pan.y = dragging.py + event.clientY - dragging.y;
     render();
@@ -276,30 +482,18 @@ export function mountDiagram(host, rawDoc, options = {}) {
   });
   svg.addEventListener('click', (event) => {
     if (moved) { moved = false; return; }
-    const node = event.target.closest('.diagram-node');
-    if (node) {
-      const key = node.getAttribute('data-node');
-      showNodeDetail(key);
-      options.onNodeClick?.(nodeByKey.get(key), {
-        active: active.get(key),
-        taskCount: taskCounts.get(key) || 0,
-        visits: nodeVisits.get(key) || 0,
-        trajectory: Boolean(trajectory),
-      });
+    const nodeEl = event.target.closest('.diagram-node');
+    if (nodeEl) {
+      openNodePopover(nodeEl.getAttribute('data-node'));
+    } else {
+      closePopover();
     }
   });
   svg.addEventListener('keydown', (event) => {
-    const node = event.target.closest('.diagram-node');
-    if (node && (event.key === 'Enter' || event.key === ' ')) {
+    const nodeEl = event.target.closest('.diagram-node');
+    if (nodeEl && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
-      const key = node.getAttribute('data-node');
-      showNodeDetail(key);
-      options.onNodeClick?.(nodeByKey.get(key), {
-        active: active.get(key),
-        taskCount: taskCounts.get(key) || 0,
-        visits: nodeVisits.get(key) || 0,
-        trajectory: Boolean(trajectory),
-      });
+      openNodePopover(nodeEl.getAttribute('data-node'));
     }
   });
 
@@ -308,8 +502,7 @@ export function mountDiagram(host, rawDoc, options = {}) {
     const node = nodeByKey.get(key);
     if (!node) return;
     const meta = typeMeta(node.type);
-    const state = active.get(key);
-    const isPassed = !state && passedNodes.has(key);
+    const visual = resolveVisualState(key);
     const count = taskCounts.get(key) || 0;
     const visit = nodeVisits.get(key) || 0;
     const outgoing = (Array.isArray(trajectory?.edges) ? trajectory.edges : [])
@@ -328,7 +521,7 @@ export function mountDiagram(host, rawDoc, options = {}) {
           ? `<span>访问次数：<b>${visit}</b></span>
              <span>出向流转：<b>${outgoingTotal}</b></span>
              ${outgoing.length ? `<span>主要去向：${outgoing.slice(0, 4).map((edge) => `${esc(edge.toNodeDefKey)} ${edge.traversalCount}次`).join('、')}</span>` : ''}`
-          : `<span>运行态：${state ? `<b>${esc(state.status || state.tokenState || 'ACTIVE')}</b>` : isPassed ? '<b>已完成</b>' : '未激活'}</span>
+          : `<span>运行态：<b>${esc(visual === 'ACTIVE' ? '在途' : visual === 'WAITING' ? '等待' : visual === 'COMPLETED' ? '已完成' : visual === 'PREDICTED' ? '预计到达' : '未开始')}</b></span>
              <span>待办：<b>${count}</b></span>`}
         ${node.assignees?.length ? `<span>处理人：${node.assignees.map(esc).join('、')}</span>` : ''}
         ${node.strategy ? `<span>策略：${esc(node.strategy)}</span>` : ''}
@@ -347,8 +540,10 @@ export function mountDiagram(host, rawDoc, options = {}) {
   return {
     update,
     fit,
+    closePopover,
     destroy() {
       destroyed = true;
+      document.removeEventListener('keydown', onKeyDown);
       resizeObserver.disconnect();
       host.innerHTML = '';
     },

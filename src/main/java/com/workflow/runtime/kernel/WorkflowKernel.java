@@ -42,4 +42,8 @@ public interface WorkflowKernel {
     default void seedForkGroup(long forkTokenId, int expectedCount, int droppedCount) {
         throw new UnsupportedOperationException("网关 fork 组重建未实现");
     }
+
+    /** 方法说明：恢复编排重建网关 fork 组元数据（外层父 Token 与网关节点 key），支持嵌套 Fork-Join 崩溃恢复。 */
+    default void seedForkGroupMeta(long forkTokenId, Long outerParentTokenId, String forkNodeKey) {
+    }
 }

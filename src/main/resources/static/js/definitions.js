@@ -30,7 +30,7 @@ function renderPage(view, defs) {
     const text = `${def.name || ''} ${def.keyName || ''} ${def.id} ${def.startNodeKey || ''}`.toLowerCase();
     return text.includes(search.toLowerCase());
   });
-  const active = defs.filter((d) => Number(d.status) !== 0);
+  const active = defs.filter((d) => Number(d.status) === 1);
   const keys = new Set(active.map((d) => d.keyName));
   view.innerHTML = `
     <div class="page-stack">
@@ -48,14 +48,14 @@ function renderPage(view, defs) {
 
       ${filtered.length ? `<section class="card table-card">
         <div class="table-wrap"><table class="data-table definitions-table">
-          <thead><tr><th>流程名称</th><th>流程 Key</th><th>版本</th><th>状态</th><th>节点</th><th>创建时间</th><th class="actions-col">操作</th></tr></thead>
+          <thead><tr><th>流程名称</th><th>流程 Key</th><th>版本</th><th>启用状态</th><th>节点</th><th>创建时间</th><th class="actions-col">操作</th></tr></thead>
           <tbody>${filtered.map((def) => `
             <tr data-id="${esc(def.id)}">
               <td><div class="name-cell"><span class="def-dot"></span><div><strong>${esc(def.name || def.keyName)}</strong>
                 <small>ID ${idChip(def.id, { compact: true })} · 起点 ${esc(def.startNodeKey || '—')}</small></div></div></td>
               <td>${idChip(def.keyName, { compact: true })}</td>
               <td><span class="version-badge">v${def.version}</span></td>
-              <td>${Number(def.status) === 0 ? '<span class="pill muted">已停用</span>' : '<span class="pill ok">启用中</span>'}</td>
+              <td><button type="button" class="pill status-toggle ${Number(def.status) === 1 ? 'ok' : 'muted'}" data-action="toggle-status" data-id="${esc(def.id)}" title="${Number(def.status) === 1 ? '点击停用流程' : '点击启用流程'}">${Number(def.status) === 1 ? '启用中' : '已停用'}</button></td>
               <td>${def.nodeCount ?? 0}</td>
               <td>${esc(fmtDate(def.createdAt))}</td>
               <td class="actions-col"><div class="row-actions">
@@ -63,9 +63,9 @@ function renderPage(view, defs) {
                 <button class="btn small ghost" data-action="instances" data-id="${esc(def.id)}">${icon('play')}实例</button>
                 <button class="btn small ghost" data-action="tasks" data-id="${esc(def.id)}">${icon('task')}任务</button>
                 <button class="btn small ghost" data-action="trajectory" data-id="${esc(def.id)}">${icon('flow')}轨迹</button>
-                <button class="btn small ghost" data-action="start" data-id="${esc(def.id)}" ${Number(def.status) === 0 ? 'disabled' : ''}>发起</button>
+                <button class="btn small ghost" data-action="start" data-id="${esc(def.id)}" ${Number(def.status) === 1 ? '' : 'disabled title="流程已停用，不能发起新实例"'}>发起</button>
                 <button class="btn small ghost" data-action="json" data-id="${esc(def.id)}">JSON</button>
-                <button class="btn small danger" data-action="delete" data-id="${esc(def.id)}">${icon('trash')}</button>
+                <button class="btn small danger" data-action="delete" data-id="${esc(def.id)}" title="仅从未创建过流程实例的版本可删除">${icon('trash')}</button>
               </div></td>
             </tr>`).join('')}</tbody>
         </table></div>
@@ -77,7 +77,7 @@ function renderPage(view, defs) {
         <div class="card-head"><div><h2>版本说明</h2><p>同一个 Key 重复发布会自动递增版本，旧版本保留用于运行中实例。</p></div></div>
         <div class="hint-grid">
           <div><strong>发布</strong><span>设计器点击发布，后端编译校验通过后注册为最新版本。</span></div>
-          <div><strong>启停</strong><span>删除为软删除，仅阻止新实例启动，历史实例仍可查询。</span></div>
+          <div><strong>启停与删除</strong><span>启用状态控制能否发起新实例，停用不影响已有实例；“删除”只能移除从未创建过流程实例的版本。</span></div>
           <div><strong>实例</strong><span>按定义查看最近 200 个实例；运行图使用定义 JSON 中的布局坐标。</span></div>
         </div>
       </section>
@@ -130,6 +130,9 @@ async function handleAction(action, id, defs) {
     case 'json':
       if (def) openJsonModal(def);
       break;
+    case 'toggle-status':
+      if (def) toggleDefinitionStatus(def);
+      break;
     case 'delete':
       if (def) deleteDefinition(def);
       break;
@@ -142,6 +145,10 @@ async function handleAction(action, id, defs) {
 }
 
 function openStartModal(def) {
+  if (Number(def.status) !== 1) {
+    toast('该流程定义已停用，不能发起新实例', 'error');
+    return;
+  }
   const variables = '{\n  "amount": 2000,\n  "reason": "示例申请"\n}';
   modal({
     title: `发起「${def.name || def.keyName}」`,
@@ -266,15 +273,27 @@ async function openTrajectoryModal(def) {
   requestAnimationFrame(() => diagram?.fit());
 }
 
+async function toggleDefinitionStatus(def) {
+  const nextStatus = Number(def.status) === 1 ? 0 : 1;
+  try {
+    await post('/api/v1/definitions/' + def.id + '/status', { status: nextStatus });
+    invalidateDefinition(def.id);
+    success(nextStatus === 1
+      ? '流程定义已启用，可以发起新实例'
+      : '流程定义已停用，不能再发起新实例，已有实例不受影响');
+    render({ q: search });
+  } catch (error) { fail(error); }
+}
+
 async function deleteDefinition(def) {
   const ok = await confirmDialog('删除流程定义？',
-    `将软删除「${def.name || def.keyName}」v${def.version}。历史实例保留，但不能再发起新实例。`,
+    `确认删除「${def.name || def.keyName}」v${def.version}？仅从未创建过流程实例的版本可以删除，删除后无法恢复。`,
     { confirmText: '删除定义', danger: true });
   if (!ok) return;
   try {
     await del('/api/v1/definitions/' + def.id);
     invalidateDefinition(def.id);
-    success('定义已停用');
+    success('流程定义已删除');
     render({ q: search });
   } catch (error) { fail(error); }
 }

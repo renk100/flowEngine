@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CompilerPipelineTest {
 
+    /** 方法说明：验证 AST 经 Normalize/SemanticCheck/GraphOptimize 流水线产出不可变制品、能力表与 Join 依赖。 */
     @Test
     void compilesAstThroughNamedStagesIntoImmutableArtifacts() {
         DefinitionAst ast = new DefinitionAst(
@@ -42,6 +43,7 @@ class CompilerPipelineTest {
                 () -> compiled.graph().nodes().put("late", compiled.graph().nodes().get("end")));
     }
 
+    /** 方法说明：验证流水线拒绝无 loopGuard 保护的静态审批环。 */
     @Test
     void rejectsStaticCyclesInPipeline() {
         DefinitionAst ast = new DefinitionAst(
@@ -55,6 +57,7 @@ class CompilerPipelineTest {
                 () -> CompilerPipeline.defaultPipeline().compile(ast));
     }
 
+    /** 方法说明：验证 SUBPROCESS 节点缺少子流程起始节点 key 时编译失败。 */
     @Test
     void rejectsSubProcessWithoutStartNodeKey() {
         DefinitionAst ast = new DefinitionAst(
@@ -70,6 +73,7 @@ class CompilerPipelineTest {
                 () -> CompilerPipeline.defaultPipeline().compile(ast));
     }
 
+    /** 方法说明：验证配置 loopGuard 后允许有限自环并保留循环保护次数。 */
     @Test
     void acceptsFiniteCycleWhenLoopGuardIsConfigured() {
         DefinitionAst ast = new DefinitionAst(1L, 1, "loop",
@@ -84,6 +88,7 @@ class CompilerPipelineTest {
         assertEquals(3, compiled.graph().nodes().get("loop").loopGuard());
     }
 
+    /** 方法说明：验证条件分支指向不存在目标节点时编译失败。 */
     @Test
     void rejectsConditionBranchWithMissingTarget() {
         DefinitionAst ast = new DefinitionAst(1L, 1, "gateway",
@@ -97,6 +102,7 @@ class CompilerPipelineTest {
                 () -> CompilerPipeline.defaultPipeline().compile(ast));
     }
 
+    /** 方法说明：验证条件自环未配置 loopGuard 时编译失败。 */
     @Test
     void rejectsConditionCycleWithoutLoopGuard() {
         DefinitionAst ast = new DefinitionAst(1L, 1, "gateway",
@@ -109,6 +115,7 @@ class CompilerPipelineTest {
                 () -> CompilerPipeline.defaultPipeline().compile(ast));
     }
 
+    /** 方法说明：验证并行网关分叉到 Join 的依赖配额只统计真实分支数，不因转换边膨胀。 */
     @Test
     void parallelGatewayTransitionEdgeDoesNotInflateJoinQuota() {
         DefinitionAst ast = new DefinitionAst(1L, 1, "start",

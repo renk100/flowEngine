@@ -46,10 +46,10 @@ public interface SubProcessRelationMapper {
             + "ON DUPLICATE KEY UPDATE id = id")
     int insert(SubProcessRelationEntity entity);
 
-    /** 方法说明：仅当关系仍非终态时更新子流程终态，防止重复回调覆盖已完成或已撤回状态（幂等）。 */
+    /** 方法说明：仅当关系仍非终态时更新子流程终态，防止重复回调覆盖已完成、已取消或已撤回状态（幂等）。 */
     @Update("UPDATE sub_process_relation "
             + "SET status=#{status}, completed_at=#{completedAt}, updated_at=NOW() "
-            + "WHERE id=#{id} AND status NOT IN ('COMPLETED','TERMINATED','FAILED','RECALLED')")
+            + "WHERE id=#{id} AND status NOT IN ('COMPLETED','TERMINATED','FAILED','RECALLED','CANCELED')")
     int markTerminal(@Param("id") Long id, @Param("status") String status,
                      @Param("completedAt") LocalDateTime completedAt);
 

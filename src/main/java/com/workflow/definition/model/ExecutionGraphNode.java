@@ -1,6 +1,7 @@
 /** 模块说明：定义编译后的执行图节点定义。 */
 package com.workflow.definition.model;
 
+import com.workflow.common.enums.DesignationTriggerMode;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.RecallStrategy;
 import com.workflow.common.enums.SignStrategyType;
@@ -26,7 +27,10 @@ public record ExecutionGraphNode(
          TimeoutPolicy timeoutPolicy,
          SubProcessNodeConfig subProcessConfig,
          String routeStrategy,
-         RecallStrategy recallStrategy) {
+         RecallStrategy recallStrategy,
+         ReturnPolicyConfig returnPolicy,
+         DesignationTriggerMode designationTriggerMode,
+         List<DesignationRuleConfig> designations) {
 
     /** 方法说明：校验并复制所有集合字段，保证编译产物不可变。 */
     public ExecutionGraphNode {
@@ -45,9 +49,37 @@ public record ExecutionGraphNode(
         if (recallStrategy == null) {
             recallStrategy = RecallStrategy.SELF_ONLY;
         }
+        if (returnPolicy == null) {
+            returnPolicy = ReturnPolicyConfig.defaultPolicy();
+        }
+        if (designationTriggerMode == null) {
+            designationTriggerMode = DesignationTriggerMode.LAST_APPROVER_ONLY;
+        }
+        designations = List.copyOf(designations == null ? List.of() : designations);
         if (loopGuard < 0) {
             throw new IllegalArgumentException("loopGuard cannot be negative");
         }
+    }
+
+    /** 兼容 13 参构造器（无退回策略与动态指派配置）。 */
+    public ExecutionGraphNode(
+            String nodeDefKey,
+            NodeType nodeType,
+            SignStrategyType signStrategyType,
+            double percentageThreshold,
+            int defaultChainDepth,
+            String subProcessStartNodeKey,
+            List<String> multiInstanceTargets,
+            List<Long> assigneeIds,
+            int loopGuard,
+            TimeoutPolicy timeoutPolicy,
+            SubProcessNodeConfig subProcessConfig,
+            String routeStrategy,
+            RecallStrategy recallStrategy) {
+        this(nodeDefKey, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                subProcessStartNodeKey, multiInstanceTargets, assigneeIds, loopGuard,
+                timeoutPolicy, subProcessConfig, routeStrategy, recallStrategy,
+                ReturnPolicyConfig.defaultPolicy(), DesignationTriggerMode.LAST_APPROVER_ONLY, List.of());
     }
 
     /** 兼容 12 参构造器（无撤回策略，默认 SELF_ONLY）。 */

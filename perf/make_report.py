@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """从 results/ 目录的 JSON 结果生成 Markdown 压测报告。"""
-import json, os, glob, sys
+import glob
+import json
+import os
+import time
 
 RESULT_DIR = os.path.join(os.path.dirname(__file__), "results")
 
@@ -31,7 +34,7 @@ def main():
              f"> 生成时间: {time.strftime('%Y-%m-%d %H:%M:%S')}", "",
              "## 1. 测试环境", "",
              "| 项 | 值 |", "|---|---|",
-             "| 服务器 | macOS (M系列), Java 21, 32 Worker × 4096 分片 |",
+             "| 服务器 | macOS (Apple Silicon), JDK 27, 32 Worker × 4096 分片 |",
              "| 数据库 | MySQL/MariaDB（地址见运行环境） |",
              "| Redis | 6379（地址见运行环境） |",
              "| WAL | 本地 /tmp/wal-perf (4 通道) |",
@@ -64,7 +67,8 @@ def main():
     lines.append("")
     lines.append("| 场景 | 实例 | 总approve | 成功approve | 完成实例 | 一致性 | approve TPS | 端到端实例/s | 死信 |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
-    for name in ["serial", "long8", "exclusive", "countersign3", "orsign3", "percentage4", "subprocess"]:
+    for name in ["serial", "long8", "parallel3", "exclusive", "inclusive", "countersign3",
+                 "orsign3", "percentage4", "subprocess"]:
         d = scenarios.get(name)
         if d and "error" not in d:
             c = d.get("consistency", {})
@@ -90,6 +94,5 @@ def main():
     print("报告 ->", report_path)
     print("\n".join(lines))
 
-import time
 if __name__ == "__main__":
     main()

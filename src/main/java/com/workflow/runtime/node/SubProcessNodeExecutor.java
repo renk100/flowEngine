@@ -1,9 +1,11 @@
 /** 模块说明：定义子流程节点执行器 (SubProcessNodeExecutor)，支持内联片段与独立实例双模式。 */
 package com.workflow.runtime.node;
 
+import com.workflow.changeset.AuditEntry;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.InstanceStatusChange;
 import com.workflow.changeset.SubProcessLaunchChange;
+import com.workflow.api.dto.Command;
 import com.workflow.common.enums.ActionType;
 import com.workflow.common.enums.NodeType;
 import com.workflow.definition.model.CompiledDefinition;
@@ -28,11 +30,14 @@ public class SubProcessNodeExecutor implements NodeExecutor {
     /** 方法说明：创建不持有任何流程定义配置的共享子流程运行时。 */
     public SubProcessNodeExecutor() { this(null, SubProcessNodeConfig.empty()); }
 
+    /** 方法说明：创建仅指定内联子流程起始节点、无独立实例配置的执行器。 */
     public SubProcessNodeExecutor(String subProcessStartNodeKey) { this(subProcessStartNodeKey, SubProcessNodeConfig.empty()); }
+    /** 方法说明：创建兼容旧调用、同时持有内联子流程起点与独立实例配置的执行器。 */
     public SubProcessNodeExecutor(String subProcessStartNodeKey, SubProcessNodeConfig instanceConfig) {
         this.subProcessStartNodeKey = subProcessStartNodeKey;
         this.instanceConfig = instanceConfig == null ? SubProcessNodeConfig.empty() : instanceConfig;
     }
+    /** 方法说明：返回子流程分支使用的 Token 作用域类型。 */
     public ScopeType scopeType() { return ScopeType.SUB_PROCESS; }
 
     @Override
@@ -95,6 +100,16 @@ public class SubProcessNodeExecutor implements NodeExecutor {
         ChangeSet cs = new ChangeSet();
         cs.setInstanceId(command.nodeState().getInstanceId());
         cs.setNodeId(command.nodeState().getNodeId());
+        boolean withdraw = command.commands().stream().anyMatch(c -> c.getAction() == ActionType.WITHDRAW);
+        if (withdraw) {
+            // 子流程挂起在嵌套孙子流程节点上时收到级联取消/撤回：直接终止实例并记录审计，绝不重新触发启动分支
+            Command wc = command.commands().stream().filter(c -> c.getAction() == ActionType.WITHDRAW).findFirst().orElseThrow();
+            String opinion = wc.getOpinion() == null || wc.getOpinion().isBlank() ? "子流程撤回/取消" : wc.getOpinion();
+            cs.setInstanceStatusChange(new InstanceStatusChange("RUNNING", "CANCELED"));
+            cs.getAuditEntries().add(new AuditEntry(command.nodeState().getNodeId(),
+                    wc.getTaskId(), wc.getOperatorId(), ActionType.WITHDRAW.name(), opinion, true));
+            return new NodeExecutionResult(cs, List.of(KernelSignal.none()));
+        }
         boolean resume = command.commands().stream().anyMatch(c -> c.getAction() == ActionType.SUB_PROCESS_RESUME);
         if (!resume) {
             // ① 首次进入：登记触发分支的 tokenId 与节点 key，避免并行网关下挂起错误分支
@@ -115,6 +130,7 @@ public class SubProcessNodeExecutor implements NodeExecutor {
         return new NodeExecutionResult(cs, List.of(KernelSignal.moveTo(moveTo, defaultChainDepth(command))));
     }
 
+    /** 方法说明：解析当前节点默认自动流转链深度，定义提供者缺失时返回 0。 */
     private int defaultChainDepth(NodeExecutionCommand command) {
         NodeDefinitionProvider p = command.nodeDefinitionProvider();
         return p != null ? p.resolve(command.token().currentNodeKey()).defaultChainDepth() : 0;

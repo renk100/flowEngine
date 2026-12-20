@@ -91,6 +91,7 @@ public class MyBatisExecutionTokenRepository implements ExecutionTokenRepository
         return new StoredExecutionToken(
                 entity.getInstanceId(),
                 entity.getLastAppliedLsn() == null ? 0L : entity.getLastAppliedLsn(),
-                entity.toToken(objectMapper));
+                entity.toToken(objectMapper),
+                entity.getUpdatedAt());
     }
 }

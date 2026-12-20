@@ -16,6 +16,7 @@ public class JoinRouteStrategy implements RouteStrategy, RouteStrategyResolver.N
         return NAME;
     }
 
+    /** 方法说明：为汇聚网关返回 JOIN 决策，声明目标节点与期望汇聚数。 */
     @Override
     public RouteDecision resolve(RouteContext ctx) {
         // 声明汇聚：目标即 join 节点自身；requiredCount 取上下文提示值（真实收敛在 Kernel 侧按 fork 组动态判定）。

@@ -14,6 +14,7 @@ public record StrategyResult(
         NodeStatus terminalStatus,
         List<Long> lateIneffectiveTaskIds) {
 
+    /** 方法说明：复制迟到任务 ID 列表为不可变集合。 */
     public StrategyResult {
         lateIneffectiveTaskIds = List.copyOf(lateIneffectiveTaskIds);
     }

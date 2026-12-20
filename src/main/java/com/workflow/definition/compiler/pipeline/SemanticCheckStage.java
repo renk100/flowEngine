@@ -1,10 +1,13 @@
 /** 模块说明：实现 Workflow Compiler 的语义检查阶段。 */
 package com.workflow.definition.compiler.pipeline;
 
+import com.workflow.common.enums.DesignationType;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.TransitionMode;
 import com.workflow.definition.compiler.DefinitionCompileException;
 import com.workflow.definition.compiler.ast.DefinitionAst;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.ReturnPolicyConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,6 +65,8 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
                 .collect(Collectors.toUnmodifiableMap(DefinitionAst.NodeAst::key, node -> node));
         for (DefinitionAst.NodeAst node : input.nodes()) {
             validateEdges(node, keys, input.allowImplicitPassEnd());
+            validateReturnPolicy(node, nodeByKey);
+            validateDesignations(node, nodeByKey);
         }
         rejectCycles(input.startNodeKey(), nodeByKey, new HashSet<>(), new HashSet<>());
         // 同步模式：任意路径连续自动节点必须被运行时链深预算覆盖，超限拒绝发布。
@@ -90,6 +95,7 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
                         "edge target not found: " + node.key() + " -> " + edge.targetNodeKey());
             }
         }
+        // 多实例目标节点必须存在，自环时要求声明 loopGuard
         if (node.nodeType() == NodeType.MULTI_INSTANCE) {
             for (String target : node.multiInstanceTargets()) {
                 if (target == null || target.isBlank() || !keys.contains(target)) {
@@ -114,6 +120,7 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
                         "self loop requires loopGuard at node: " + node.key());
             }
         }
+        // 排他网关最多只能有一条无条件出线，保证路由目标唯一
         long unconditional = node.edges().stream().filter(DefinitionAst.EdgeAst::isUnconditional).count();
         if (node.nodeType() == NodeType.EXCLUSIVE_GATEWAY && unconditional > 1) {
             throw new DefinitionCompileException(
@@ -139,6 +146,87 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
             throw new DefinitionCompileException(
                     "node has no PASS (normal completion) outgoing edge: " + node.key()
                             + "（可配置 allowImplicitPassEnd=true 放宽为隐式 END）");
+        }
+    }
+
+    /** 方法说明：校验退回策略配置的目标节点存在性、类型合法性与非自指约束。 */
+    private void validateReturnPolicy(DefinitionAst.NodeAst node, Map<String, DefinitionAst.NodeAst> nodeByKey) {
+        ReturnPolicyConfig policy = node.returnPolicy();
+        if (policy == null) {
+            return;
+        }
+        // ① 校验退回目标策略（若配置固定目标或手动白名单，均需存在、非自指且目标为审批/开始节点）
+        if (policy.fixedTargetNodeKey() != null) {
+            validateReturnTarget(node.key(), policy.fixedTargetNodeKey(), nodeByKey, "returnPolicy.fixedTargetNodeKey");
+        }
+        for (String targetKey : policy.allowedTargetNodeKeys()) {
+            validateReturnTarget(node.key(), targetKey, nodeByKey, "returnPolicy.allowedTargetNodeKeys");
+        }
+    }
+
+    /** 方法说明：校验退回目标不能是自身、必须存在且只能为审批节点或开始节点。 */
+    private void validateReturnTarget(String sourceKey, String targetKey,
+                                      Map<String, DefinitionAst.NodeAst> nodeByKey, String field) {
+        if (sourceKey.equals(targetKey)) {
+            throw new DefinitionCompileException(field + " cannot reference self node: " + sourceKey);
+        }
+        DefinitionAst.NodeAst target = nodeByKey.get(targetKey);
+        if (target == null) {
+            throw new DefinitionCompileException(field + " target not found: " + sourceKey + " -> " + targetKey);
+        }
+        if (target.nodeType() != NodeType.APPROVAL && target.nodeType() != NodeType.START) {
+            throw new DefinitionCompileException(field + " target must be APPROVAL or START: "
+                    + sourceKey + " -> " + targetKey + " (" + target.nodeType() + ")");
+        }
+    }
+
+    /** 方法说明：校验动态指派规则的目标节点存在性、类型匹配、重复规则与排他网关单选约束。 */
+    private void validateDesignations(DefinitionAst.NodeAst node, Map<String, DefinitionAst.NodeAst> nodeByKey) {
+        if (node.designations() == null || node.designations().isEmpty()) {
+            return;
+        }
+        if (node.nodeType() != NodeType.APPROVAL) {
+            throw new DefinitionCompileException("designations are only supported on APPROVAL nodes: " + node.key());
+        }
+        Set<String> seenTargets = new HashSet<>();
+        // 逐条校验指派目标：必填、非自指、不可重复且目标节点必须存在
+        for (DesignationRuleConfig rule : node.designations()) {
+            String targetKey = rule.targetNodeKey();
+            if (targetKey == null || targetKey.isBlank()) {
+                throw new DefinitionCompileException("designation targetNodeKey is required at node: " + node.key());
+            }
+            if (targetKey.equals(node.key())) {
+                throw new DefinitionCompileException("designation cannot target self node: " + node.key());
+            }
+            if (!seenTargets.add(targetKey)) {
+                throw new DefinitionCompileException(
+                        "duplicate designation rule for target node: " + node.key() + " -> " + targetKey);
+            }
+            DefinitionAst.NodeAst target = nodeByKey.get(targetKey);
+            if (target == null) {
+                throw new DefinitionCompileException(
+                        "designation target node not found: " + node.key() + " -> " + targetKey);
+            }
+            // 审批人指派只能指向审批节点；网关分支指派只能指向排他/包容网关，且排他网关必须单选
+            if (rule.type() == DesignationType.ASSIGNEE) {
+                if (target.nodeType() != NodeType.APPROVAL) {
+                    throw new DefinitionCompileException(
+                            "ASSIGNEE designation target must be APPROVAL: "
+                                    + node.key() + " -> " + targetKey + " (" + target.nodeType() + ")");
+                }
+            } else if (rule.type() == DesignationType.GATEWAY_BRANCH) {
+                if (target.nodeType() != NodeType.EXCLUSIVE_GATEWAY
+                        && target.nodeType() != NodeType.INCLUSIVE_GATEWAY) {
+                    throw new DefinitionCompileException(
+                            "GATEWAY_BRANCH designation target must be EXCLUSIVE_GATEWAY or INCLUSIVE_GATEWAY: "
+                                    + node.key() + " -> " + targetKey + " (" + target.nodeType() + ")");
+                }
+                if (target.nodeType() == NodeType.EXCLUSIVE_GATEWAY && rule.multiple()) {
+                    throw new DefinitionCompileException(
+                            "EXCLUSIVE_GATEWAY designation cannot allow multiple branches: "
+                                    + node.key() + " -> " + targetKey);
+                }
+            }
         }
     }
 
@@ -201,6 +289,7 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
         if (visited.contains(key)) {
             return;
         }
+        // 发现回环：仅当环节点声明了 loopGuard 循环上限时放行，否则拒绝编译
         if (!visiting.add(key)) {
             DefinitionAst.NodeAst cycleNode = nodeByKey.get(key);
             if (cycleNode == null || cycleNode.loopGuard() <= 0) {
@@ -211,6 +300,7 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
         DefinitionAst.NodeAst node = nodeByKey.get(key);
         if (node != null) {
             node.edges().forEach(edge -> {
+                // 自环单独校验 loopGuard，避免递归回访自身
                 if (edge.targetNodeKey().equals(key)) {
                     requireLoopGuard(key, node);
                     return;

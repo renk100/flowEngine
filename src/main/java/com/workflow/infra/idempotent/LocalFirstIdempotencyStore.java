@@ -149,6 +149,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
                 RedisIdempotencyStore.serializeRecord(payloadHash, IdempotencyStatus.SUCCEEDED, response, objectMapper)));
     }
 
+    /** 方法说明：记录命令失败结果：本地立即可见并入队异步同步到 Redis。 */
     @Override
     public void markFailed(String commandId, String payloadHash, ApiResponse<?> response, Duration ttl) {
         local.put(commandId, new IdempotencyRecord(payloadHash, IdempotencyStatus.FAILED, response));
@@ -159,6 +160,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
                 RedisIdempotencyStore.serializeRecord(payloadHash, IdempotencyStatus.FAILED, response, objectMapper)));
     }
 
+    /** 方法说明：删除本地幂等记录并同步删除 Redis 记录，远端异常时进入冷却降级。 */
     @Override
     public void delete(String commandId) {
         local.invalidate(commandId);
@@ -172,10 +174,12 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
         }
     }
 
+    /** 方法说明：判断 Redis 是否处于不可用冷却期内。 */
     private boolean isRemoteCoolingDown() {
         return System.nanoTime() < skipRemoteUntilNanos;
     }
 
+    /** 方法说明：标记 Redis 不可用并进入 5 秒冷却期，仅在首次进入时输出告警日志。 */
     private void markRemoteUnavailable(String op, RuntimeException error) {
         long now = System.nanoTime();
         long previousUntil = skipRemoteUntilNanos;
@@ -235,6 +239,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
         }
     }
 
+    /** 方法说明：将队列表项同步应用于底层幂等存储，失败时标记 Redis 不可用。 */
     private void apply(EnqueuedWrite write) {
         if (isRemoteCoolingDown()) {
             return;
@@ -250,6 +255,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
         }
     }
 
+    /** 方法说明：停止异步写线程并等待其退出，避免关闭后继续写 Redis。 */
     @Override
     public void close() {
         running.set(false);
@@ -263,6 +269,7 @@ public final class LocalFirstIdempotencyStore implements IdempotencyStore, AutoC
 
     private record EnqueuedWrite(String commandId, String payloadHash, ApiResponse<?> response,
                                  Duration ttl, boolean failed, String serialized) {
+        /** 方法说明：构造待异步写入 Redis 的幂等记录条目。 */
         static EnqueuedWrite of(String commandId, String payloadHash, ApiResponse<?> response,
                                 Duration ttl, boolean failed, String serialized) {
             return new EnqueuedWrite(commandId, payloadHash, response, ttl, failed, serialized);

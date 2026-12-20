@@ -137,6 +137,7 @@ class RecallServiceTest {
     private RecallService recallService;
 
     @BeforeEach
+    /** 方法说明：装配撤回服务端到端测试所需的 Kernel、提交器、WAL、WriteBuffer、内存仓库与回调监听器。 */
     void setUp() {
         registry = new InMemoryProcessDefinitionRegistry();
         definitionRepository = new InMemoryProcessDefinitionRepo();
@@ -229,6 +230,7 @@ class RecallServiceTest {
     }
 
     @AfterEach
+    /** 方法说明：关闭子流程协调器、WriteBuffer、WAL 分发器与分片执行器。 */
     void tearDown() {
         if (coordinator != null) coordinator.close();
         if (writeBuffer != null) writeBuffer.close();
@@ -239,6 +241,7 @@ class RecallServiceTest {
     // ==================== 1. 会签非终态与终态撤回 ====================
 
     @Test
+    /** 方法说明：会签节点非终态审批通过后可撤回恢复待办，需重新会签通过才能推进下游。 */
     void countersignNonFinalApproveRecallAndReApproveCompletes() throws Exception {
         long defId = 100L;
         registerDef(defId, "cs-flow", """
@@ -283,6 +286,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：会签终态审批撤回后重开原节点，保留其他审批人通过记录并作废下游任务。 */
     void countersignFinalApproveRecallReopensSourcePreservingOtherApprovalsAndVoidsDownstream() throws Exception {
         long defId = 101L;
         registerDef(defId, "cs-final-flow", """
@@ -327,6 +331,7 @@ class RecallServiceTest {
     // ==================== 2. 或签兄弟作废任务恢复 ====================
 
     @Test
+    /** 方法说明：或签审批撤回后恢复自动作废的兄弟任务，兄弟审批人可重新审批推进流程。 */
     void orSignApproveRecallRestoresAutoVoidedSiblingTaskSoSiblingCanApprove() throws Exception {
         long defId = 102L;
         registerDef(defId, "or-flow", """
@@ -362,6 +367,7 @@ class RecallServiceTest {
     // ==================== 3. 驳回 REJECT / 转办 TRANSFER / 加签 ADD_SIGN / 退回 REJECT_TO_NODE / 跳审 JUMP_TO_NODE ====================
 
     @Test
+    /** 方法说明：驳回动作在非终态与跨节点流转后均可撤回，恢复原任务并作废下游任务。 */
     void rejectActionRecallWorksBothNonTerminalAndCrossNode() throws Exception {
         long defId = 103L;
         registerDef(defId, "reject-flow", """
@@ -396,6 +402,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：转办撤回可恢复原处理人；若转办对象已加签则拒绝撤回，需先撤回加签。 */
     void transferRecallRestoresOriginalAndRejectsIfTargetActedOrAddSigned() throws Exception {
         long defId = 104L;
         registerDef(defId, "transfer-flow", """
@@ -435,6 +442,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：多次加签按后进先出顺序逐次撤回并移除加签关系，原审批人可正常完成审批。 */
     void addSignRecallLifoRemovesRelationSoOriginalApproverCanComplete() throws Exception {
         long defId = 105L;
         registerDef(defId, "add-sign-flow", """
@@ -469,6 +477,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：退回与跳审动作在下游未动作时可撤回，下游已审批后拒绝撤回。 */
     void rejectToNodeAndJumpToNodeRecallAndRejectAfterDownstreamActed() throws Exception {
         long defId = 106L;
         registerDef(defId, "jump-reject-flow", """
@@ -512,6 +521,7 @@ class RecallServiceTest {
     // ==================== 4. 校验异常：非原操作人 / 重复撤回 / 变量回滚 ====================
 
     @Test
+    /** 方法说明：撤回仅允许原操作人执行，重复撤回被拒绝，并安全回滚审批修改变量。 */
     void rejectsWrongOperatorDuplicateRecallAndRollsBackVariablesSafely() throws Exception {
         long defId = 107L;
         registerDef(defId, "var-flow", """
@@ -549,6 +559,7 @@ class RecallServiceTest {
     // ==================== 5. 主流程已 End 复活开关控制 ====================
 
     @Test
+    /** 方法说明：主流程终态撤回受 allowRecallAfterComplete 开关控制，开启后可复活并重新完结。 */
     void rootCompletedRevivalRespectsAllowRecallAfterCompleteConfig() throws Exception {
         // 5a) 未开启（默认 false）-> 已 End 不可撤回
         long disabledDefId = 108L;
@@ -599,6 +610,7 @@ class RecallServiceTest {
     // ==================== 6. 父流程 A -> 子流程(start -> A1 -> B1 -> C1 -> end) -> B -> C -> End ====================
 
     @Test
+    /** 方法说明：父子流程全生命周期：父撤回级联取消未操作子流程，子流程终态撤回可复活并重新唤醒父流程。 */
     void parentToSubProcessRollbackAndChildToParentRevivalFullLifecycle() throws Exception {
         long parentDefId = 200L;
         long childDefId = 201L;
@@ -714,6 +726,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：子流程完成后、未派发完成事件前抢先撤回复活，过期完成回调被抑制，再次完成后父流程恢复。 */
     void childRecallBeforeSubProcessCompletionEventDispatchedSuppressesStaleResume() throws Exception {
         long parentDefId = 210L;
         long childDefId = 211L;
@@ -766,6 +779,7 @@ class RecallServiceTest {
     // ==================== 7. 并行分叉与序列化 ====================
 
     @Test
+    /** 方法说明：并行分叉均未处理时可撤回并作废全部分支任务，任一分支审批后拒绝撤回。 */
     void parallelForkRecallRevertsAllUntouchedBranchesAndRejectsOnceEitherBranchActed() throws Exception {
         long defId = 300L;
         registerDef(defId, "fork-flow", """
@@ -806,6 +820,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：包含 ActionRecallRecord 与撤回记录 ID 的变更集可经 Jackson 序列化往返保留。 */
     void changeSetWithActionRecallRecordSerializesRoundTripWithJackson() throws Exception {
         ChangeSet cs = new ChangeSet();
         cs.setInstanceId(1001L);
@@ -1268,6 +1283,7 @@ class RecallServiceTest {
     // ==================== 8. 会签/比例签整节点撤回策略 & 未收敛 Join 撤回 ====================
 
     @Test
+    /** 方法说明：会签 ALL_NODE_TASKS 撤回在跨节点时重置全部审批人，同节点未流转时仅撤回本人。 */
     void countersignRecallAllNodeTasksResetsAllApproversOnCrossNodeButOnlySelfOnSameNode() throws Exception {
         long defId = 310L;
         registerDef(defId, "cs-all-recall", """
@@ -1336,6 +1352,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：比例签 ALL_NODE_TASKS 撤回重置所有已通过及自动作废任务，对比默认策略仅撤本人。 */
     void percentageRecallAllNodeTasksResetsEarlierApprovedAndAutoVoidedTasks() throws Exception {
         long defAll = 321L;
         registerDef(defAll, "pct-all-recall", """
@@ -1391,6 +1408,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：会签整节点撤回仅恢复有效待办，不得复活已转办任务或已撤回的加签任务。 */
     void countersignAllNodeTasksDoesNotResurrectTransferredOrRecalledAddSignTasks() throws Exception {
         long defId = 325L;
         registerDef(defId, "cs-no-resurrect", """
@@ -1435,6 +1453,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：未收敛的汇聚分支到达可撤回并移除半汇聚记录，重新审批后汇聚才正确放行。 */
     void unconvergedJoinGatewayArrivalCanBeRecalledAndLaterConvergesCorrectly() throws Exception {
         long defId = 330L;
         registerDef(defId, "join-recall-flow", """
@@ -1477,6 +1496,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：子流程恢复父流程未收敛的汇聚分支后，子流程撤回可使父流程回退到子流程等待态并移除半汇聚记录。 */
     void subProcessResumeIntoUnconvergedJoinCanBeRecalledFromChild() throws Exception {
         long childDefId = 341L;
         long parentDefId = 340L;
@@ -1534,6 +1554,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：流程启动写入 START 审计，流转记录接口在撤回场景下仍保持时间顺序。 */
     void startWritesStartAuditEntryAndRecordsEndpointPreservesChronologicalOrderAcrossRecall() {
         long defId = 350L;
         registerDef(defId, "audit-start-and-order", """
@@ -1565,6 +1586,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：重启后重入曾被作废的节点再退回、撤回，不得出现节点版本冲突。 */
     void reenterVoidedNodeAfterRestartThenRejectToNodeAndRecallSucceedsWithoutVersionConflict() {
         long defId = 360L;
         registerDef(defId, "restart-reenter-reject-recall", """
@@ -1619,6 +1641,7 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：超时任务执行自动通过/自动驳回并忽略上一周期过期定时器，重复触发保持幂等。 */
     void timeoutAutoApproveAndAutoRejectAdvanceWorkflowAndIgnoreStaleCycleTimer() {
         long defId = 370L;
         registerDef(defId, "timeout-e2e-flow", """
@@ -1777,9 +1800,13 @@ class RecallServiceTest {
 
         com.workflow.persistence.mapper.JoinArrivalMapper durableJoinMapper =
                 new com.workflow.persistence.mapper.JoinArrivalMapper() {
+                    /** 方法说明：批量插入并忽略已存在记录（测试替身返回处理条数）。 */
                     @Override public int batchInsertIgnore(List<com.workflow.persistence.entity.JoinArrivalEntity> entities) { return 0; }
+                    /** 方法说明：按实例与汇聚节点批量删除到达记录（测试桩返回 0）。 */
                     @Override public int batchDeleteByInstanceAndJoin(Long instanceId, String joinNodeKey, List<Long> tokenIds) { return 0; }
+                    /** 方法说明：查询全部记录（测试替身）。 */
                     @Override public List<com.workflow.persistence.entity.JoinArrivalEntity> selectAll() { return List.of(); }
+                    /** 方法说明：统计指定 Join 到达记录数量（测试桩按目标 Token 返回）。 */
                     @Override public int countArrival(Long instanceId, String joinNodeKey, Long tokenId) {
                         return Objects.equals(instanceId, unconvergedInst)
                                 && "join".equals(joinNodeKey)
@@ -1803,6 +1830,7 @@ class RecallServiceTest {
         assertEquals("b1", res.restoredNodeKey());
     }
 
+    /** 方法说明：从最近落库变更集中提取实例最新的超时调度任务。 */
     private com.workflow.persistence.entity.ScheduledJobEntity latestTimeoutJob(long instanceId) {
         for (int i = sink.changeSets.size() - 1; i >= 0; i--) {
             ChangeSet cs = sink.changeSets.get(i);
@@ -1823,6 +1851,7 @@ class RecallServiceTest {
 
     // ==================== 测试驱动辅助方法 ====================
 
+    /** 方法说明：注册流程定义并保存定义实体，断言定义 ID 一致。 */
     private void registerDef(long defId, String keyName, String json) {
         CompiledDefinition compiled = registry.registerJson(json);
         ProcessDefinitionEntity entity = new ProcessDefinitionEntity();
@@ -1836,10 +1865,12 @@ class RecallServiceTest {
         assertEquals(defId, compiled.graph().processDefId());
     }
 
+    /** 方法说明：以默认发起人启动流程实例。 */
     private WorkflowInstanceView start(long defId, Map<String, Object> vars) {
         return instanceService.start(new StartWorkflowRequest(defId, 1, OP_0, vars));
     }
 
+    /** 方法说明：构造并解析任务动作命令，断言命令被受理。 */
     private void act(long instanceId, long taskId, long operatorId, ActionType action,
                      Long targetAssigneeId, String targetNodeKey, Map<String, Object> variables) {
         Command cmd = new Command();
@@ -1856,10 +1887,12 @@ class RecallServiceTest {
         assertTrue(commandResolver.resolve(cmd).accepted());
     }
 
+    /** 方法说明：调用撤回服务并生成唯一撤回命令 ID。 */
     private RecallResult recall(long taskId, long operatorId, String reason) {
         return recallService.recall(taskId, "recall-" + idSeq.incrementAndGet(), operatorId, reason);
     }
 
+    /** 方法说明：从待办源收集实例全部待办任务 ID。 */
     private List<Long> pendingTaskIdsForInstance(long instanceId) {
         return pendingTaskFeed.entries().stream()
                 .filter(e -> e.instanceId() == instanceId)
@@ -1867,6 +1900,7 @@ class RecallServiceTest {
                 .toList();
     }
 
+    /** 方法说明：从待办源查找实例下指定处理人的任务 ID。 */
     private long taskForAssignee(long instanceId, long assigneeId) {
         return pendingTaskFeed.entries().stream()
                 .filter(e -> e.instanceId() == instanceId && Objects.equals(e.assigneeId(), assigneeId))
@@ -1876,22 +1910,26 @@ class RecallServiceTest {
                         "未找到待办任务 instanceId=" + instanceId + " assigneeId=" + assigneeId));
     }
 
+    /** 方法说明：判断任务是否仍在待办源中。 */
     private boolean isTaskInFeed(long taskId) {
         return pendingTaskFeed.entries().stream().anyMatch(e -> e.taskId() == taskId);
     }
 
+    /** 方法说明：查询实例当前节点 key 列表。 */
     private List<String> currentNodeKeys(long instanceId) {
         return queryService.queryCurrentNodes(instanceId).stream()
                 .map(CurrentNodeView::nodeDefKey)
                 .toList();
     }
 
+    /** 方法说明：统计内存落库记录中指定实例与类型的事件数。 */
     private int countEvents(long instanceId, String eventType) {
         return (int) sink.dispatchedEventsSnapshot().stream()
                 .filter(e -> e.getInstanceId().equals(instanceId) && eventType.equals(e.getEventType()))
                 .count();
     }
 
+    /** 方法说明：从落库变更集中提取子流程完成事件并驱动回调监听器。 */
     private void dispatchCompletionEventsForChild(long childInstanceId) {
         for (int idx = sink.changeSets.size() - 1; idx >= 0; idx--) {
             ChangeSet cs = sink.changeSets.get(idx);
@@ -1913,6 +1951,7 @@ class RecallServiceTest {
         }
     }
 
+    /** 方法说明：轮询等待 PendingChangeStore 中的变更全部刷盘清空（超时 2 秒）。 */
     private void flushAll() {
         long start = System.currentTimeMillis();
         while (pendingChangeStore.size() > 0 && System.currentTimeMillis() - start < 2_000) {
@@ -1925,25 +1964,32 @@ class RecallServiceTest {
         }
     }
 
+    /** 方法说明：空安全比较两个 Long 值（测试辅助）。 */
     private static boolean Objects_equals(Long a, Long b) {
         return a == null ? b == null : a.equals(b);
     }
 
     private static final class InMemoryProcessDefinitionRepo implements ProcessDefinitionRepository {
         private final Map<Long, ProcessDefinitionEntity> byId = new ConcurrentHashMap<>();
+        /** 方法说明：保存记录到内存仓库（测试替身）。 */
         @Override public void save(ProcessDefinitionEntity entity) { byId.put(entity.getId(), entity); }
+        /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
         @Override public Optional<ProcessDefinitionEntity> findById(Long id) { return Optional.ofNullable(byId.get(id)); }
+        /** 方法说明：按流程 key 与版本查询定义（测试替身）。 */
         @Override public Optional<ProcessDefinitionEntity> findByKeyAndVersion(String keyName, int version) {
             return byId.values().stream()
                     .filter(e -> e.getKeyName().equals(keyName) && e.getVersion() == version)
                     .findFirst();
         }
+        /** 方法说明：按流程 key 查询最新有效定义（测试替身）。 */
         @Override public Optional<ProcessDefinitionEntity> findLatestActiveByKey(String keyName) {
             return byId.values().stream()
                     .filter(e -> e.getKeyName().equals(keyName))
                     .max(Comparator.comparingInt(ProcessDefinitionEntity::getVersion));
         }
+        /** 方法说明：查询全部流程定义（测试替身返回内存副本）。 */
         @Override public List<ProcessDefinitionEntity> findAll() { return List.copyOf(byId.values()); }
+        /** 方法说明：返回流程定义下一个版本号（测试替身固定为 1）。 */
         @Override public int getNextVersion(String keyName) { return 1; }
     }
 
@@ -1953,10 +1999,12 @@ class RecallServiceTest {
         final Set<Long> dispatchedEventIds = ConcurrentHashMap.newKeySet();
         private final Map<Long, LocalDateTime> finishedAtByInstance = new ConcurrentHashMap<>();
 
+        /** 方法说明：查询实例最近一次终态落库的完成时间。 */
         LocalDateTime lastFinishedAt(long instanceId) {
             return finishedAtByInstance.get(instanceId);
         }
 
+        /** 方法说明：汇总所有已落库变更集中的事件快照供断言。 */
         List<EventRecord> dispatchedEventsSnapshot() {
             List<EventRecord> out = new ArrayList<>();
             for (ChangeSet cs : changeSets) {
@@ -1969,10 +2017,12 @@ class RecallServiceTest {
 
         record EventRecord(Long getInstanceId, String getEventType) { }
 
+        /** 方法说明：创建内存 WAL 仓库替身并按顺序分配 LSN。 */
         WalRepository walRepository() {
             return new WalRepository() {
                 private final AtomicLong seq = new AtomicLong();
                 private final List<WalEntry> entries = new CopyOnWriteArrayList<>();
+                /** 方法说明：批量追加变更集并返回分配的 LSN（测试桩）。 */
                 @Override public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
                     List<Long> lsns = new ArrayList<>(batch.size());
                     for (ChangeSet cs : batch) {
@@ -1984,6 +2034,7 @@ class RecallServiceTest {
                     }
                     return lsns;
                 }
+                /** 方法说明：按分片与起始 LSN 查询未刷盘日志（测试替身）。 */
                 @Override public List<WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
                     return List.of();
                 }
@@ -1991,6 +2042,7 @@ class RecallServiceTest {
         }
 
         @Override
+        /** 方法说明：将变更集状态同步到内存实例、任务、节点、变量、Token 与子流程关系表，暴露 CAS 不一致。 */
         public synchronized void write(int shardKey, List<ChangeSet> batch) {
             for (ChangeSet cs : batch) {
                 changeSets.add(cs);
@@ -2128,45 +2180,60 @@ class RecallServiceTest {
             }
         }
 
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String detail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 
     private static final class StatefulTaskMapper implements TaskInstanceMapper {
         private final Map<Long, TaskInstanceEntity> rows = new ConcurrentHashMap<>();
 
+        /** 方法说明：按任务 ID 查询内存任务记录。 */
         TaskInstanceEntity findRoute(Long taskId) {
             return rows.get(taskId);
         }
 
+        /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
         @Override public int insert(TaskInstanceEntity entity) { rows.put(entity.getId(), entity); return 1; }
+        /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
         @Override public int batchInsert(List<TaskInstanceEntity> entities) {
             entities.forEach(e -> rows.putIfAbsent(e.getId(), e));
             return entities.size();
         }
+        /** 方法说明：按任务 ID 查询路由信息（测试替身）。 */
         @Override public TaskInstanceEntity selectRouteInfoById(Long taskId) { return rows.get(taskId); }
+        /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
         @Override public TaskInstanceEntity selectById(Long taskId) { return rows.get(taskId); }
+        /** 方法说明：按主键集合批量查询记录（测试替身）。 */
         @Override public List<TaskInstanceEntity> selectByIds(List<Long> ids) {
             if (ids == null || ids.isEmpty()) {
                 return List.of();
             }
             return ids.stream().map(rows::get).filter(Objects::nonNull).toList();
         }
+        /** 方法说明：按流程定义与过滤条件查询任务（测试替身返回空列表）。 */
         @Override public List<TaskInstanceEntity> selectByProcessDefId(Long processDefId, Long assigneeId,
                                                                       Integer status, Long beforeId, int limit) {
             return List.of();
         }
+        /** 方法说明：查询实例活动节点行（测试替身返回空列表）。 */
         @Override public List<ActiveNodeRow> selectActiveNodeRows(Long instanceId) { return List.of(); }
+        /** 方法说明：按节点 ID 查询任务列表（测试替身）。 */
         @Override public List<TaskInstanceEntity> selectByNodeId(Long nodeId) {
             return rows.values().stream().filter(t -> nodeId.equals(t.getNodeId())).toList();
         }
+        /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
         @Override public List<TaskInstanceEntity> selectByInstanceId(Long instanceId) {
             return rows.values().stream().filter(t -> instanceId.equals(t.getInstanceId())).toList();
         }
+        /** 方法说明：按处理人查询任务（测试替身返回空列表）。 */
         @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) {
             return List.of();
         }
+        /** 方法说明：查询全部记录（测试替身）。 */
         @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+        /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
         @Override public synchronized int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) {
             TaskInstanceEntity e = rows.get(id);
             if (e == null || !expectedVersion.equals(e.getVersion())) {
@@ -2177,6 +2244,7 @@ class RecallServiceTest {
             e.setFinishedAt(status != null && status == 0 ? null : LocalDateTime.now());
             return 1;
         }
+        /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
         @Override public synchronized int updateStatusesIfVersionMatch(List<TaskStatusChange> items) {
             for (TaskStatusChange item : items) {
                 TaskInstanceEntity e = rows.get(item.taskId());
@@ -2192,6 +2260,7 @@ class RecallServiceTest {
             }
             return items.size();
         }
+        /** 方法说明：作废实例下全部待办任务（测试替身）。 */
         @Override public synchronized int voidPendingByInstance(Long instanceId) {
             int count = 0;
             for (TaskInstanceEntity e : rows.values()) {
@@ -2204,7 +2273,9 @@ class RecallServiceTest {
             }
             return count;
         }
+        /** 方法说明：作废节点下全部待办任务（测试替身）。 */
         @Override public int voidPendingByNode(Long nodeId) { return voidPendingByNodeExcluding(nodeId, List.of()); }
+        /** 方法说明：作废节点下待办任务并排除指定任务（测试替身）。 */
         @Override public synchronized int voidPendingByNodeExcluding(Long nodeId, List<Long> excludeIds) {
             int count = 0;
             for (TaskInstanceEntity e : rows.values()) {
@@ -2218,13 +2289,16 @@ class RecallServiceTest {
             }
             return count;
         }
+        /** 方法说明：按节点批量作废待办任务并排除指定任务（测试桩返回处理条数）。 */
         @Override public int batchVoidPendingByNodesExcluding(List<?> items) { return 0; }
+        /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
         @Override public int batchVoidPendingByInstances(List<Long> instanceIds) { return 0; }
     }
 
     private static final class StatefulNodeAggregateMapper implements NodeAggregateMapper {
         private final Map<Long, NodeAggregateEntity> byId = new ConcurrentHashMap<>();
 
+        /** 方法说明：按乐观锁版本插入或更新节点聚合（内存节点表替身）。 */
         synchronized void insertOrUpdate(long nodeId, long instanceId, String key, int status,
                                          long lsn, LocalDateTime terminatedAt, long expectedVersion) {
             NodeAggregateEntity existing = byId.get(nodeId);
@@ -2250,26 +2324,35 @@ class RecallServiceTest {
             existing.setTerminatedAt(terminatedAt);
         }
 
+        /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
         @Override public NodeAggregateEntity selectById(Long nodeId) { return byId.get(nodeId); }
+        /** 方法说明：按实例与节点 key 查询最新节点聚合（测试替身）。 */
         @Override public NodeAggregateEntity selectLatestByKey(Long instanceId, String nodeDefKey) { return null; }
+        /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
         @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long lsn,
                                                         LocalDateTime terminatedAt, Long expectedVersion) { return 0; }
+        /** 方法说明：插入节点聚合状态（测试桩返回成功）。 */
         @Override public int insertStatus(Long id, Long instanceId, String nodeDefKey, Integer status,
                                         Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 0; }
+        /** 方法说明：批量插入节点状态并忽略主键冲突（测试桩返回处理条数）。 */
         @Override public int batchInsertStatusIgnore(List<?> items) { return 0; }
+        /** 方法说明：按版本批量 CAS 更新节点状态（测试桩模拟处理）。 */
         @Override public int batchUpdateStatusesIfVersionMatch(List<?> items) { return 0; }
     }
 
     private static final class StatefulRelationMapper implements SubProcessRelationMapper {
         private final Map<Long, SubProcessRelationEntity> byChild = new ConcurrentHashMap<>();
+        /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
         @Override public int batchInsert(List<SubProcessRelationEntity> entities) {
             entities.forEach(e -> byChild.putIfAbsent(e.getChildInstanceId(), e));
             return entities.size();
         }
+        /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
         @Override public int insert(SubProcessRelationEntity entity) {
             byChild.putIfAbsent(entity.getChildInstanceId(), entity);
             return 1;
         }
+        /** 方法说明：将子流程关系标记为终态（测试替身按当前状态判断是否更新）。 */
         @Override public int markTerminal(Long id, String status, LocalDateTime completedAt) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && !List.of("COMPLETED", "TERMINATED", "FAILED", "RECALLED").contains(e.getStatus())) {
@@ -2279,6 +2362,7 @@ class RecallServiceTest {
             }
             return 0;
         }
+        /** 方法说明：将终态子流程关系重置为 CREATED（测试替身）。 */
         @Override public int resetToCreated(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && List.of("COMPLETED", "TERMINATED", "FAILED").contains(e.getStatus())) {
@@ -2288,6 +2372,7 @@ class RecallServiceTest {
             }
             return 0;
         }
+        /** 方法说明：将 RECALLED 子流程关系恢复为 CREATED（测试替身）。 */
         @Override public int restoreFromRecalled(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && "RECALLED".equals(e.getStatus())) {
@@ -2297,18 +2382,22 @@ class RecallServiceTest {
             }
             return 0;
         }
+        /** 方法说明：按父实例与父节点 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentNode(Long parentInstanceId, Long parentNodeId) {
             return byChild.values().stream()
                     .filter(e -> parentInstanceId.equals(e.getParentInstanceId())
                             && parentNodeId.equals(e.getParentNodeId()))
                     .toList();
         }
+        /** 方法说明：按父实例 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentInstance(Long parentInstanceId) {
             return byChild.values().stream()
                     .filter(e -> parentInstanceId.equals(e.getParentInstanceId()))
                     .toList();
         }
+        /** 方法说明：键集分页查询状态为 CREATED 的孤儿关系（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findOrphanCreatedAfterId(Long afterId, int limit) { return List.of(); }
+        /** 方法说明：键集分页查询子实例已终态但关系仍为 CREATED 的记录（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findCreatedWithTerminalChildAfterId(Long afterId, int limit) {
             long minId = afterId == null ? 0L : afterId;
             return byChild.values().stream()
@@ -2317,6 +2406,7 @@ class RecallServiceTest {
                     .limit(limit)
                     .toList();
         }
+        /** 方法说明：按子实例 ID 查询父子关系（测试替身）。 */
         @Override public SubProcessRelationEntity findByChildInstance(Long childInstanceId) {
             return byChild.get(childInstanceId);
         }
@@ -2324,19 +2414,23 @@ class RecallServiceTest {
 
     private static final class StatefulFormVariableMapper implements FormVariableMapper {
         private final Map<Long, Map<String, String>> store = new ConcurrentHashMap<>();
+        /** 方法说明：按实例与变量 key 删除表单变量（测试替身）。 */
         @Override public int deleteByInstanceAndKey(Long instanceId, String varKey) {
             Map<String, String> map = store.get(instanceId);
             return map != null && map.remove(varKey) != null ? 1 : 0;
         }
+        /** 方法说明：新增或更新记录（测试替身返回影响行数）。 */
         @Override public int upsert(FormVariableEntity entity) {
             store.computeIfAbsent(entity.getInstanceId(), k -> new ConcurrentHashMap<>())
                     .put(entity.getVarKey(), entity.getVarValue());
             return 1;
         }
+        /** 方法说明：批量新增或更新记录（测试替身返回处理条数）。 */
         @Override public int batchUpsert(List<FormVariableEntity> entities) {
             entities.forEach(this::upsert);
             return entities.size();
         }
+        /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
         @Override public List<FormVariableEntity> selectByInstanceId(Long instanceId) {
             List<FormVariableEntity> list = new ArrayList<>();
             store.getOrDefault(instanceId, Map.of()).forEach((k, v) -> {

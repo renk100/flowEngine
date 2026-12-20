@@ -9,6 +9,7 @@ import java.util.stream.Collectors;
 
 public final class UnifiedFlowDefinitions {
 
+    /** 方法说明：工具类私有构造器，禁止实例化流程定义 JSON 工厂。 */
     private UnifiedFlowDefinitions() {
     }
 
@@ -24,6 +25,7 @@ public final class UnifiedFlowDefinitions {
         return approval(key, strategy, threshold, assignees, passTarget, rejectTarget, List.of(), 0);
     }
 
+    /** 方法说明：构造可附加条件线与 loopGuard 的审批节点 JSON。 */
     private static String approval(String key, String strategy, double threshold,
                                    List<Long> assignees, String passTarget, String rejectTarget,
                                    List<String> conditionalEdges, int loopGuard) {
@@ -39,11 +41,13 @@ public final class UnifiedFlowDefinitions {
                 edges, null, List.of(), loopGuard);
     }
 
+    /** 方法说明：构造带无条件出线的 START 节点 JSON。 */
     private static String start(String key, String target) {
         return nodeJson(key, "START", null, 1.0, List.of(),
                 List.of(edge(target)), null, List.of(), 0);
     }
 
+    /** 方法说明：构造无出线的 END 节点 JSON。 */
     private static String end(String key) {
         return nodeJson(key, "END", null, 1.0, List.of(),
                 List.of(), null, List.of(), 0);
@@ -54,11 +58,13 @@ public final class UnifiedFlowDefinitions {
         return nodeJson(key, type, null, 1.0, List.of(), edges, null, List.of(), 0);
     }
 
+    /** 方法说明：构造指向指定子流程起始节点的 SUBPROCESS 节点 JSON。 */
     private static String subProcess(String key, String subStartKey) {
         return nodeJson(key, "SUBPROCESS", null, 1.0, List.of(),
                 List.of(), subStartKey, List.of(), 0);
     }
 
+    /** 方法说明：构造带多实例目标列表的 MULTI_INSTANCE 节点 JSON。 */
     private static String multiInstance(String key, List<String> targets) {
         return nodeJson(key, "MULTI_INSTANCE", null, 1.0, List.of(),
                 List.of(), null, targets, 0);
@@ -79,6 +85,7 @@ public final class UnifiedFlowDefinitions {
         return "{\"target\":\"" + target + "\",\"trigger\":\"REJECT\"}";
     }
 
+    /** 方法说明：按统一 schema 拼装单个节点 JSON，按需输出策略、阈值、处理人、出线与子流程属性。 */
     private static String nodeJson(String key, String type, String strategy, double threshold,
                                    List<Long> assignees, List<String> edges,
                                    String subStartKey, List<String> miTargets, int loopGuard) {

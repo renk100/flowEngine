@@ -41,6 +41,7 @@ final class ApplicationBenchmarkWorkload {
     static final int DEFAULT_CROSS_SHARD_CONCURRENCY = 4;
     static final long PROCESS_DEFINITION_ID = 1L;
 
+    /** 方法说明：工具类私有构造器，禁止实例化基准数据工厂。 */
     private ApplicationBenchmarkWorkload() {
     }
 

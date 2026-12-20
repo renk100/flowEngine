@@ -12,6 +12,7 @@ public enum TaskStatus {
 
     public final int code;
 
+    /** 方法说明：绑定持久化状态编码。 */
     TaskStatus(int code) {
         this.code = code;
     }

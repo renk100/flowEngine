@@ -44,8 +44,10 @@ public class MyBatisNodeStateRepository implements NodeStateRepository {
             return Optional.empty();
         }
         boolean hasPendingTasks = tasks.stream().anyMatch(task -> task.getStatus() != null && task.getStatus() == 0);
+        // 已终态聚合行下重新出现待办任务，视为节点进入新一轮激活周期
         boolean reenteredActiveCycle = hasPendingTasks && aggregate != null
                 && aggregate.getStatus() != null && aggregate.getStatus() != 0;
+        // 重入周期仅保留新周期任务（待办或晚于上次终态时间创建/完成的任务），避免混入旧轮次
         var effectiveTasks = reenteredActiveCycle
                 ? tasks.stream()
                         .filter(task -> (task.getStatus() != null && task.getStatus() == 0)
@@ -63,6 +65,7 @@ public class MyBatisNodeStateRepository implements NodeStateRepository {
         if (!reenteredActiveCycle && aggregate != null && aggregate.getExpectedCount() != null) {
             expectedCount = Math.max(expectedCount, aggregate.getExpectedCount());
         }
+        // 以数据库行重建 NodeState 基线，版本/LSN/终态按聚合行恢复
         NodeState state = NodeState.freshInit(instanceId, nodeId, resolvedNodeDefKey,
                 Math.max(1, expectedCount));
         effectiveTasks.forEach(task -> {

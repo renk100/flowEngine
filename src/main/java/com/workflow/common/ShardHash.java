@@ -10,6 +10,7 @@ package com.workflow.common;
  * 使用同一函数，否则恢复/检查点按分片对齐会错位。
  */
 public final class ShardHash {
+    /** 方法说明：工具类禁止实例化。 */
     private ShardHash() {
     }
 

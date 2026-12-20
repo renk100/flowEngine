@@ -218,6 +218,7 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         private int deadLetterCount;
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             if (fail) {
                 fail = false;
@@ -227,11 +228,13 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             deadLetterCount++;
         }
 
         @Override
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         public long lastCheckpoint(int shardKey) {
             return 0;
         }
@@ -243,11 +246,13 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         private final List<Long> acknowledgedLsns = new ArrayList<>();
         private int deadLetterCount;
 
+        /** 方法说明：初始化冲突注入 Sink，保存需要触发乐观锁冲突的 LSN。 */
         private ConflictSink(Long conflictLsn) {
             this.conflictLsn = conflictLsn;
         }
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             if (batch.stream().anyMatch(changeSet -> conflictLsn.equals(changeSet.getLsn()))) {
                 throw new MyBatisStorageSink.OptimisticConflictException("task version conflict");
@@ -256,16 +261,19 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：确认预期乐观锁冲突并记录被收敛的变更集（测试桩）。 */
         public void acknowledgeExpectedConflict(int shardKey, ChangeSet changeSet, String detail) {
             acknowledgedLsns.add(changeSet.getLsn());
         }
 
         @Override
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             deadLetterCount++;
         }
 
         @Override
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         public long lastCheckpoint(int shardKey) {
             return 0;
         }
@@ -277,16 +285,19 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         private final List<Integer> batchSizes = new ArrayList<>();
 
         @Override
+        /** 方法说明：返回是否支持跨分片批量写入（测试替身）。 */
         public boolean supportsCrossShardBatching() {
             return true;
         }
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             throw new AssertionError("cross-shard test must use writeBatches");
         }
 
         @Override
+        /** 方法说明：批量写入多个分片的变更集（测试替身记录提交顺序）。 */
         public synchronized void writeBatches(Map<Integer, List<ChangeSet>> batches) {
             writeBatchesCalls++;
             lastBatches = batches;
@@ -294,10 +305,12 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         public long lastCheckpoint(int shardKey) {
             return 0;
         }
@@ -310,16 +323,19 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         private int writes;
 
         @Override
+        /** 方法说明：返回是否支持跨分片批量写入（测试替身）。 */
         public boolean supportsCrossShardBatching() {
             return true;
         }
 
         @Override
+        /** 方法说明：批量写入变更集（测试替身记录或模拟故障）。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             writeBatches(Map.of(shardKey, batch));
         }
 
         @Override
+        /** 方法说明：批量写入多个分片的变更集（测试替身记录提交顺序）。 */
         public void writeBatches(Map<Integer, List<ChangeSet>> batches) {
             writes++;
             if (writes == 1) {
@@ -336,10 +352,12 @@ public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
         }
 
         @Override
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         public long lastCheckpoint(int shardKey) {
             return 0;
         }

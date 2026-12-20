@@ -101,6 +101,7 @@ public class EventDispatcher implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         };
+        // 单线程定时领取事件，固定线程池异步派发；均使用守护线程避免阻塞 JVM 退出
         this.pollExecutor = Executors.newSingleThreadScheduledExecutor(pollFactory);
         this.dispatchExecutor = Executors.newFixedThreadPool(dispatchThreads, dispatchFactory);
     }
@@ -258,6 +259,7 @@ public class EventDispatcher implements AutoCloseable {
                 entity.getEventType(), subjectIds, payload, entity.getTriggerLsn());
     }
 
+    /** 方法说明：解析订阅主体 ID 列表 JSON，空值或解析失败时返回空列表。 */
     private List<Long> parseArray(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -271,6 +273,7 @@ public class EventDispatcher implements AutoCloseable {
         }
     }
 
+    /** 方法说明：解析事件负载 JSON，空值或解析失败时返回空映射。 */
     private Map<String, Object> parseObject(String json) {
         if (json == null || json.isBlank()) {
             return Map.of();

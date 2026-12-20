@@ -78,8 +78,8 @@ public interface ActivationIntentMapper {
             + "last_error, next_retry_at, created_at, updated_at "
             + "FROM activation_intent "
             + "<where>"
-            + "<if test='instanceId != null'>AND instance_id=#{instanceId}</if>"
-            + "<if test='status != null'>AND status=#{status}</if>"
+            + "<if test='instanceId != null'> AND instance_id=#{instanceId} </if>"
+            + "<if test='status != null'> AND status=#{status} </if>"
             + "</where>"
             + " ORDER BY id DESC LIMIT #{limit}</script>")
     List<ActivationIntentEntity> selectByFilter(@Param("instanceId") Long instanceId,

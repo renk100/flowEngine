@@ -1,11 +1,14 @@
 /** 模块说明：定义 Workflow Compiler 的输入 AST。 */
 package com.workflow.definition.compiler.ast;
 
+import com.workflow.common.enums.DesignationTriggerMode;
 import com.workflow.common.enums.EdgeTrigger;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.RecallStrategy;
 import com.workflow.common.enums.SignStrategyType;
 import com.workflow.common.enums.TransitionMode;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.model.TimeoutPolicy;
 
 import java.util.List;
@@ -73,10 +76,14 @@ public record DefinitionAst(
             SubProcessNodeConfig subProcessConfig,
             ForkGroupInfo.JoinMode joinMode,
             String routeStrategy,
-            RecallStrategy recallStrategy) {
+            RecallStrategy recallStrategy,
+            ReturnPolicyConfig returnPolicy,
+            DesignationTriggerMode designationTriggerMode,
+            List<DesignationRuleConfig> designations) {
 
         /** 方法说明：复制连线与集合字段，确保 AST 节点不可变。 */
         public NodeAst {
+            // 校验节点标识与循环上限，复制集合字段并为缺省配置补默认值
             if (key == null || key.isBlank()) {
                 throw new IllegalArgumentException("node key is required");
             }
@@ -94,9 +101,39 @@ public record DefinitionAst(
             if (recallStrategy == null) {
                 recallStrategy = RecallStrategy.SELF_ONLY;
             }
+            if (returnPolicy == null) {
+                returnPolicy = ReturnPolicyConfig.defaultPolicy();
+            }
+            if (designationTriggerMode == null) {
+                designationTriggerMode = DesignationTriggerMode.LAST_APPROVER_ONLY;
+            }
+            designations = List.copyOf(designations == null ? List.of() : designations);
             if (loopGuard < 0) {
                 throw new IllegalArgumentException("loopGuard cannot be negative");
             }
+        }
+
+        /** 兼容 15 参构造器（无退回策略与动态指派配置）。 */
+        public NodeAst(
+                String key,
+                NodeType nodeType,
+                SignStrategyType signStrategyType,
+                double percentageThreshold,
+                int defaultChainDepth,
+                List<EdgeAst> edges,
+                String subProcessStartNodeKey,
+                List<String> multiInstanceTargets,
+                List<Long> assigneeIds,
+                int loopGuard,
+                TimeoutPolicy timeoutPolicy,
+                SubProcessNodeConfig subProcessConfig,
+                ForkGroupInfo.JoinMode joinMode,
+                String routeStrategy,
+                RecallStrategy recallStrategy) {
+            this(key, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                    edges, subProcessStartNodeKey, multiInstanceTargets, assigneeIds,
+                    loopGuard, timeoutPolicy, subProcessConfig, joinMode, routeStrategy, recallStrategy,
+                    ReturnPolicyConfig.defaultPolicy(), DesignationTriggerMode.LAST_APPROVER_ONLY, List.of());
         }
 
         /** 兼容 14 参构造器（无 recallStrategy，默认 SELF_ONLY）。 */

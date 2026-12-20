@@ -23,10 +23,26 @@ public class InclusiveRouteStrategy implements RouteStrategy, RouteStrategyResol
         return NAME;
     }
 
+    /** 方法说明：为包容网关计算全部命中分支，按分支数量返回并行 fork、单路移动或回退默认出线。 */
     @Override
     public RouteDecision resolve(RouteContext ctx) {
         List<Edge> edges = ctx.routeTable() == null ? List.of() : ctx.routeTable().outgoing(ctx.nodeKey());
         int depth = ctx.defaultChainDepth();
+
+        // ⓪ 最高优先级：前置节点动态指派的网关分支（优先于所有条件表达式求值）。
+        List<String> designated = ctx.gatewayDesignations().get(ctx.nodeKey());
+        if (designated != null && !designated.isEmpty()) {
+            List<String> validTargets = designated.stream()
+                    .filter(target -> edges.stream().anyMatch(edge -> edge.targetNodeKey().equals(target)))
+                    .distinct()
+                    .toList();
+            if (validTargets.size() > 1) {
+                return RouteDecision.forkGateway(validTargets, depth);
+            }
+            if (validTargets.size() == 1) {
+                return RouteDecision.move(validTargets.getFirst(), depth);
+            }
+        }
 
         // ① 全部条件命中的分支目标（按变量帧求值）。
         List<String> matched = edges.stream()

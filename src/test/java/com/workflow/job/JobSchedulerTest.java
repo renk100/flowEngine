@@ -79,6 +79,7 @@ class JobSchedulerTest {
                 "非归属超时任务不得被本节点执行或标记终态");
     }
 
+    /** 方法说明：构造调度任务测试实体（指定主键、类型、已尝试次数与上限）。 */
     private static ScheduledJobEntity job(Long id, String type, int attempts, int maxAttempts) {
         ScheduledJobEntity job = new ScheduledJobEntity();
         job.setId(id);

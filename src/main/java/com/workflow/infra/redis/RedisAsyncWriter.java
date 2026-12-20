@@ -55,6 +55,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
 
     /** 方法说明：获取（必要时建立）命令通道；连接失败进入退避窗口并返回 null（调用方丢弃写入）。 */
     private Commands commands() {
+        // 快路径无锁读取已建连接；连接失败退避窗口内直接丢弃写入
         Commands current = commands;
         if (current != null) {
             return current;
@@ -62,6 +63,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
         if (System.currentTimeMillis() < nextAttemptAtMs) {
             return null;
         }
+        // 双重检查加锁建立连接，成功时一次性发布客户端与命令通道
         synchronized (connectLock) {
             if (commands != null) {
                 return commands;
@@ -76,6 +78,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
                 log.info("Redis 异步写客户端已连接（派生缓存写入恢复）");
                 return connection.commands();
             } catch (RuntimeException error) {
+                // 连接失败进入退避窗口并返回 null，由调用方丢弃本次派生数据写入
                 nextAttemptAtMs = System.currentTimeMillis() + RECONNECT_BACKOFF_MS;
                 log.warn("Redis 异步写客户端连接失败，派生缓存写入暂不可用（{}ms 后重试）: {}",
                         RECONNECT_BACKOFF_MS, error.getMessage());
@@ -187,6 +190,7 @@ public final class RedisAsyncWriter implements AutoCloseable {
         log.warn("Redis 异步写失败，连接已降级（{}ms 后重试）: {}", RECONNECT_BACKOFF_MS, error.getMessage());
     }
 
+    /** 方法说明：关闭 Redis 异步写客户端并清空连接状态。 */
     @Override
     public void close() {
         closeQuietly(client);

@@ -7,6 +7,7 @@ import com.workflow.changeset.NodeStatusChange;
 import com.workflow.changeset.TaskStatusChange;
 import com.workflow.changeset.InstanceStartChange;
 import com.workflow.changeset.CurrentNodeChange;
+import com.workflow.changeset.TransitionLogChange;
 import com.workflow.common.enums.NodeStatus;
 import com.workflow.common.enums.TaskStatus;
 import com.workflow.runtime.cache.ExecutionTokenCache;
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -245,6 +247,96 @@ class InstanceQueryServiceTest {
     }
 
     @Test
+    /** 方法说明：当前节点查询按节点 key 去重、过滤终态 Token、nodeId 由 Token+节点 key 计算，
+     *  activatedAt 取持久化更新时间而非每次查询的当前时间。 */
+    void queryCurrentNodesDeduplicatesNodeKeyUsesComputedNodeIdAndPersistedTime() {
+        ExecutionTokenCache execCache = new L1ExecutionTokenCache(100);
+        PendingChangeStore stateCache = new PendingChangeStore();
+        WorkflowInstanceRepository instanceRepo = TestDoubles.workflowInstanceRepository();
+        Long instanceId = 1001L;
+        LocalDateTime startedAt = LocalDateTime.of(2026, 1, 2, 3, 4, 5);
+        LocalDateTime joinArrivedAt = LocalDateTime.of(2026, 1, 2, 3, 10, 0);
+        LocalDateTime approvalActivatedAt = LocalDateTime.of(2026, 1, 2, 3, 20, 0);
+        LocalDateTime oldCompletedAt = LocalDateTime.of(2026, 1, 2, 3, 5, 0);
+        instanceRepo.saveInstance(new WorkflowInstanceView(
+                instanceId, 100L, 1, 9001L, "RUNNING", 0L, Map.of(), startedAt, null));
+
+        ExecutionToken waitingA = new ExecutionToken(9001L, null, List.of(), "join_gateway0",
+                TokenState.WAITING, ScopeType.ROOT, 0, 0);
+        ExecutionToken waitingB = new ExecutionToken(9002L, null, List.of(), "join_gateway0",
+                TokenState.WAITING, ScopeType.ROOT, 0, 0);
+        ExecutionToken terminalOld = new ExecutionToken(9003L, null, List.of(), "completedNode",
+                TokenState.COMPLETED, ScopeType.ROOT, 0, 0);
+        ExecutionToken active = new ExecutionToken(9004L, null, List.of(), "approval_5",
+                TokenState.ACTIVE, ScopeType.ROOT, 0, 0);
+        ExecutionTokenRepository execRepo = new ExecutionTokenRepository() {
+            private final List<StoredExecutionToken> stored = List.of(
+                    new StoredExecutionToken(instanceId, 5L, waitingA, joinArrivedAt),
+                    new StoredExecutionToken(instanceId, 6L, waitingB, joinArrivedAt.plusSeconds(1)),
+                    new StoredExecutionToken(instanceId, 4L, terminalOld, oldCompletedAt),
+                    new StoredExecutionToken(instanceId, 7L, active, approvalActivatedAt));
+            /** 方法说明：保存指定 LSN 的 Token 快照，测试桩空实现。 */
+            @Override public void save(Long id, long lsn, ExecutionToken token) { }
+            /** 方法说明：按版本比较保存 Token 的桩实现，固定返回 true。 */
+            @Override public boolean saveIfNewer(Long id, long lsn, ExecutionToken token) { return true; }
+            /** 方法说明：按 tokenId 查询内存中的存储 Token。 */
+            @Override public Optional<StoredExecutionToken> findById(Long tokenId) {
+                return stored.stream().filter(s -> s.token().tokenId() == tokenId).findFirst();
+            }
+            /** 方法说明：按实例 ID 返回内存中的全部 Token 快照。 */
+            @Override public List<StoredExecutionToken> findByInstanceId(Long id) { return stored; }
+        };
+        InstanceQueryService service = new InstanceQueryService(execRepo, execCache, stateCache, instanceRepo);
+
+        List<CurrentNodeView> nodes = service.queryCurrentNodes(instanceId);
+
+        assertEquals(2, nodes.size(), "同节点多 Token 应合并、终态 Token 应过滤，实际=" + nodes);
+        CurrentNodeView join = nodes.stream().filter(n -> "join_gateway0".equals(n.nodeDefKey()))
+                .findFirst().orElseThrow();
+        assertEquals("WAITING", join.status());
+        assertEquals(com.workflow.common.NodeIdCodec.nodeIdFor(9001L, "join_gateway0"), join.nodeId());
+        assertEquals(joinArrivedAt, join.activatedAt(), "应使用持久化 Token 更新时间而非 now()");
+        CurrentNodeView approval = nodes.stream().filter(n -> "approval_5".equals(n.nodeDefKey()))
+                .findFirst().orElseThrow();
+        assertEquals("ACTIVE", approval.status());
+        assertEquals(com.workflow.common.NodeIdCodec.nodeIdFor(9004L, "approval_5"), approval.nodeId());
+        assertEquals(approvalActivatedAt, approval.activatedAt());
+        assertFalse(nodes.stream().anyMatch(n -> "completedNode".equals(n.nodeDefKey())));
+        assertTrue(nodes.stream().allMatch(n -> n.activatedAt() != null && n.activatedAt().isBefore(startedAt.plusDays(1))));
+    }
+
+    @Test
+    /** 方法说明：Token 尚未落库时，当前节点 activatedAt 使用未落库流转日志的进入时间，保持多次查询稳定。 */
+    void queryCurrentNodesUsesPendingTransitionTimeWhenTokenNotFlushed() {
+        ExecutionTokenRepository execRepo = TestDoubles.executionTokenRepository();
+        ExecutionTokenCache execCache = new L1ExecutionTokenCache(100);
+        PendingChangeStore stateCache = new PendingChangeStore();
+        WorkflowInstanceRepository instanceRepo = TestDoubles.workflowInstanceRepository();
+        Long instanceId = 2002L;
+        LocalDateTime activatedAt = LocalDateTime.of(2026, 2, 3, 4, 5, 6);
+        instanceRepo.saveInstance(new WorkflowInstanceView(
+                instanceId, 100L, 1, 9101L, "RUNNING", 0L, Map.of(), activatedAt.minusMinutes(1), null));
+        ExecutionToken token = ExecutionToken.root(9101L, "approvalX");
+        ChangeSet pending = new ChangeSet();
+        pending.setInstanceId(instanceId);
+        pending.setLsn(9L);
+        pending.addTokenSnapshot(token);
+        pending.addTransitionLogChange(new TransitionLogChange(
+                1L, instanceId, "start", "approvalX", "NODE_TRANSITION", activatedAt));
+        stateCache.update(instanceId, pending);
+        InstanceQueryService service = new InstanceQueryService(execRepo, execCache, stateCache, instanceRepo);
+
+        List<CurrentNodeView> first = service.queryCurrentNodes(instanceId);
+        List<CurrentNodeView> second = service.queryCurrentNodes(instanceId);
+
+        assertEquals(1, first.size());
+        assertEquals(com.workflow.common.NodeIdCodec.nodeIdFor(9101L, "approvalX"), first.getFirst().nodeId());
+        assertEquals(activatedAt, first.getFirst().activatedAt());
+        assertEquals(first.getFirst().activatedAt(), second.getFirst().activatedAt(),
+                "activatedAt 不得随每次查询漂移");
+    }
+
+    @Test
     /** 方法说明：变量帧合并启动基线与持久化表单变量，表单变量覆盖基线。 */
     void queryVariablesMergesBaselineAndPersistedFormVariables() {
         ExecutionTokenRepository execRepo = TestDoubles.executionTokenRepository();
@@ -256,9 +348,13 @@ class InstanceQueryServiceTest {
                 instanceId, 100L, 1, 9001L, "RUNNING", 0L,
                 Map.of("amount", 100), LocalDateTime.now(), null));
         var formVariableMapper = new com.workflow.persistence.mapper.FormVariableMapper() {
+            /** 方法说明：删除表单变量的桩实现，固定返回 0。 */
             @Override public int deleteByInstanceAndKey(Long id, String key) { return 0; }
+            /** 方法说明：写入表单变量的桩实现，固定返回 1。 */
             @Override public int upsert(com.workflow.persistence.entity.FormVariableEntity e) { return 1; }
+            /** 方法说明：批量写入表单变量的桩实现，返回输入数量。 */
             @Override public int batchUpsert(java.util.List<com.workflow.persistence.entity.FormVariableEntity> l) { return l.size(); }
+            /** 方法说明：查询实例表单变量并返回 amount=10 的替身数据。 */
             @Override public java.util.List<com.workflow.persistence.entity.FormVariableEntity> selectByInstanceId(Long id) {
                 var e = new com.workflow.persistence.entity.FormVariableEntity();
                 e.setInstanceId(id);
@@ -284,13 +380,18 @@ class InstanceQueryServiceTest {
         ExecutionTokenCache execCache = new L1ExecutionTokenCache(100);
         PendingChangeStore stateCache = new PendingChangeStore();
         WorkflowInstanceRepository instanceRepo = new WorkflowInstanceRepository() {
+            /** 方法说明：保存实例视图的空实现，验证不依赖数据库写入。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { }
+            /** 方法说明：保存当前节点的空实现。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
             @Override public void appendRecord(WorkflowRecordView record) { }
+            /** 方法说明：查询实例视图桩实现，调用即断言失败以确保不查数据库。 */
             @Override public java.util.Optional<WorkflowInstanceView> findById(Long instanceId) {
                 throw new AssertionError("database must not be queried");
             }
+            /** 方法说明：返回当前节点空列表的桩实现。 */
             @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            /** 方法说明：返回流转记录空列表的桩实现。 */
             @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
         };
         NodeStateContainerManager holders = new NodeStateContainerManager(10);
@@ -317,14 +418,19 @@ class InstanceQueryServiceTest {
                 new java.util.concurrent.atomic.AtomicReference<>(staleRunning);
 
         WorkflowInstanceRepository instanceRepo = new WorkflowInstanceRepository() {
+            /** 方法说明：将实例视图写入可变数据库行引用，模拟落库结果。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { dbRow.set(instance); }
+            /** 方法说明：保存当前节点的空实现。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
             @Override public void appendRecord(WorkflowRecordView record) { }
+            /** 方法说明：查询前触发 pendingStore 驱逐模拟刷盘，并从数据库行引用返回实例。 */
             @Override public java.util.Optional<WorkflowInstanceView> findById(Long instanceId) {
                 pendingStore.evict(instanceId, 100L);
                 return java.util.Optional.ofNullable(dbRow.get());
             }
+            /** 方法说明：返回当前节点空列表的桩实现。 */
             @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            /** 方法说明：返回流转记录空列表的桩实现。 */
             @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
         };
 

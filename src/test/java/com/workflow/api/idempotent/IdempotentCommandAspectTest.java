@@ -76,6 +76,7 @@ class IdempotentCommandAspectTest {
                 () -> proxy.approve(10L, new ApproveRequest(" ", null, null), 88L));
     }
 
+    /** 方法说明：为目标控制器创建挂载幂等切面的 AspectJ 代理。 */
     private DummyController proxy(DummyController target, IdempotencyGuard guard) {
         AspectJProxyFactory factory = new AspectJProxyFactory(target);
         factory.addAspect(new IdempotentCommandAspect(guard));
@@ -86,6 +87,7 @@ class IdempotentCommandAspectTest {
     static class DummyController {
         private final AtomicInteger calls = new AtomicInteger();
 
+        /** 方法说明：测试用审批端点：记录调用次数并返回成功响应，供幂等切面拦截验证。 */
         @IdempotentCommand("approve")
         public ApiResponse<String> approve(
                 @PathVariable Long taskId,

@@ -31,6 +31,7 @@ class RealChainActivationTest {
 
     private static final InMemoryProcessDefinitionRegistry REGISTRY = new InMemoryProcessDefinitionRegistry();
 
+    /** 方法说明：编译注册流程定义并装配真实组件调度起始节点。 */
     private static KernelResult schedule(String json, long instanceId, Map<String, Object> variables) {
         CompiledDefinition definition = new JsonDefinitionCompiler().compileArtifacts(json);
         REGISTRY.registerJson(json);

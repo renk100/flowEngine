@@ -55,10 +55,32 @@ export function normalizeDefinition(doc = {}) {
       assignees: Array.isArray(n.assignees) ? n.assignees.map(Number).filter(Number.isFinite) : [],
       strategy: n.strategy || 'OR_SIGN',
       recallStrategy: n.recallStrategy || 'SELF_ONLY',
+      returnPolicy: n.returnPolicy ? {
+        mode: n.returnPolicy.mode || 'SEQUENTIAL',
+        fixedTargetNodeKey: n.returnPolicy.fixedTargetNodeKey || '',
+        allowedTargetNodeKeys: Array.isArray(n.returnPolicy.allowedTargetNodeKeys)
+          ? [...n.returnPolicy.allowedTargetNodeKeys] : [],
+        assigneeMode: n.returnPolicy.assigneeMode || 'CONFIGURED_ASSIGNEES',
+      } : {
+        mode: 'SEQUENTIAL',
+        fixedTargetNodeKey: '',
+        allowedTargetNodeKeys: [],
+        assigneeMode: 'CONFIGURED_ASSIGNEES',
+      },
+      designationTriggerMode: n.designationTriggerMode || 'LAST_APPROVER_ONLY',
+      designations: Array.isArray(n.designations) ? n.designations.map((d) => ({
+        targetNodeKey: d.targetNodeKey || '',
+        type: d.type || 'ASSIGNEE',
+        required: Boolean(d.required),
+        multiple: Boolean(d.multiple),
+        candidateAssigneeIds: Array.isArray(d.candidateAssigneeIds)
+          ? d.candidateAssigneeIds.map(Number).filter((v) => Number.isFinite(v) && v > 0) : [],
+      })) : [],
       percentageThreshold: Number.isFinite(Number(n.percentageThreshold)) ? Number(n.percentageThreshold) : 1,
       loopGuard: Number.isFinite(Number(n.loopGuard)) ? Number(n.loopGuard) : 0,
       defaultChainDepth: Number.isFinite(Number(n.defaultChainDepth)) ? Number(n.defaultChainDepth) : 8,
       subProcessKeys: Array.isArray(n.subProcessKeys) ? [...n.subProcessKeys] : [],
+      cancelRemainingOnComplete: n.cancelRemainingOnComplete !== false,
       writebackVariables: Array.isArray(n.writebackVariables) ? [...n.writebackVariables] : [],
       multiInstanceTargets: Array.isArray(n.multiInstanceTargets) ? [...n.multiInstanceTargets] : [],
       edges: [],

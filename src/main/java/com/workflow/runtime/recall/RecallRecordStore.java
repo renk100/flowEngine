@@ -194,11 +194,13 @@ public class RecallRecordStore implements AutoCloseable {
         return false;
     }
 
+    /** 方法说明：遍历未刷盘变更，判断给定触发 LSN 是否早于实例复活屏障或已被撤回/重激活记录覆盖。 */
     private boolean isTriggerSuppressedByPendingChanges(long instanceId, long triggerLsn) {
         List<ChangeSet> pendingList = pendingChangeStore.getAll(instanceId);
         if (pendingList.isEmpty()) {
             return false;
         }
+        // 按 ChangeSet 正序扫描：维护记录动作 LSN、当前撤回态与实例复活屏障
         Map<Long, Long> knownActionLsnById = new HashMap<>();
         Map<Long, Long> pendingRecalledAtLsn = new HashMap<>();
         long pendingReviveLsn = 0L;
@@ -233,9 +235,11 @@ public class RecallRecordStore implements AutoCloseable {
                 }
             }
         }
+        // 早于实例终态复活屏障的旧完成回调一律抑制
         if (pendingReviveLsn > 0 && triggerLsn < pendingReviveLsn) {
             return true;
         }
+        // 记录曾被撤回且尚未重激活时，不晚于动作 LSN 或早于撤回 LSN 的触发事件均视为陈旧回调
         for (Map.Entry<Long, Long> entry : pendingRecalledAtLsn.entrySet()) {
             long actionLsn = knownActionLsnById.getOrDefault(entry.getKey(), 0L);
             if (actionLsn > 0 && triggerLsn <= actionLsn) {
@@ -249,6 +253,7 @@ public class RecallRecordStore implements AutoCloseable {
         return false;
     }
 
+    /** 方法说明：判断实例状态字符串是否代表终态。 */
     private static boolean isTerminalInstanceStatus(String status) {
         return "COMPLETED".equalsIgnoreCase(status)
                 || "REJECTED".equalsIgnoreCase(status)
@@ -287,6 +292,7 @@ public class RecallRecordStore implements AutoCloseable {
         if (mapper == null || batchSize <= 0 || maxBatches <= 0) {
             return 0;
         }
+        // 保留期/时间预算缺省值兜底，并计算本轮截止时间
         Duration effectiveRecalled = (recalledRetention == null || recalledRetention.isNegative())
                 ? Duration.ofDays(7) : recalledRetention;
         Duration effectiveActive = (activeRetention == null || activeRetention.isNegative())
@@ -303,6 +309,7 @@ public class RecallRecordStore implements AutoCloseable {
 
         int batchesUsed = 0;
         int recalledDeleted = 0;
+        // 第一阶段：按状态索引分批清理过期的 RECALLED 记录
         while (batchesUsed < maxBatches && System.nanoTime() < deadlineNanos) {
             int deleted = mapper.deleteExpiredRecalledBatch(recalledCutoff, batchSize);
             batchesUsed++;
@@ -313,6 +320,7 @@ public class RecallRecordStore implements AutoCloseable {
         }
 
         int terminalActiveDeleted = 0;
+        // 第二阶段：仅清理已终态实例的超期 ACTIVE 记录，保护运行中长流程
         while (batchesUsed < maxBatches && System.nanoTime() < deadlineNanos) {
             int deleted = mapper.deleteExpiredTerminalActiveBatch(activeCutoff, batchSize);
             batchesUsed++;
@@ -374,6 +382,7 @@ public class RecallRecordStore implements AutoCloseable {
         this.retentionScheduler = scheduler;
     }
 
+    /** 方法说明：关闭后台保留期清理调度器并释放线程资源。 */
     @Override
     public synchronized void close() {
         ScheduledExecutorService scheduler = this.retentionScheduler;
@@ -437,6 +446,7 @@ public class RecallRecordStore implements AutoCloseable {
 
     /** 方法说明：按流程实例查询当前仍处于 ACTIVE 的全部动作台账（按 id 升序）。 */
     public List<ActionRecallRecord> findActiveByInstanceId(long instanceId) {
+        // 以 DB 为基线，再依次叠加 L1 缓存与未刷盘 ChangeSet，后写覆盖先写
         Map<Long, ActionRecallRecord> byId = new LinkedHashMap<>();
         if (mapper != null) {
             List<ActionRecallRecordEntity> rows = mapper.selectActiveByInstanceId(instanceId);
@@ -453,6 +463,7 @@ public class RecallRecordStore implements AutoCloseable {
                 byId.putIfAbsent(rec.id(), rec);
             }
         }
+        // 按 LSN 顺序叠加未刷盘台账、撤回标记与补偿激活
         if (pendingChangeStore != null) {
             for (ChangeSet pending : pendingChangeStore.getAll(instanceId)) {
                 long pendingLsn = pending.getLsn() == null ? 0L : pending.getLsn();
@@ -473,6 +484,7 @@ public class RecallRecordStore implements AutoCloseable {
                 }
             }
         }
+        // 剔除已撤回或非 ACTIVE 的记录并按 id 升序返回不可变快照
         byId.entrySet().removeIf(entry ->
                 isRecalled(instanceId, entry.getKey())
                         || !"ACTIVE".equalsIgnoreCase(entry.getValue().status()));
@@ -527,6 +539,7 @@ public class RecallRecordStore implements AutoCloseable {
         return entity;
     }
 
+    /** 方法说明：将数据库实体反序列化为动作撤回记录，并用列状态与 LSN 修正 JSON 快照。 */
     private ActionRecallRecord toRecord(ActionRecallRecordEntity entity) {
         try {
             ActionRecallRecord parsed = objectMapper.readValue(entity.getPayloadJson(), ActionRecallRecord.class);
@@ -544,6 +557,7 @@ public class RecallRecordStore implements AutoCloseable {
         }
     }
 
+    /** 方法说明：结合未刷盘撤回/重激活变更与内存标记判断记录是否已被撤回。 */
     private boolean isRecalled(long instanceId, long recordId) {
         Boolean pendingDecision = null;
         if (pendingChangeStore != null) {
@@ -562,6 +576,7 @@ public class RecallRecordStore implements AutoCloseable {
         return recalledIds.getIfPresent(recordId) != null;
     }
 
+    /** 方法说明：按记录 ID 去重合并并升序返回新的不可变记录列表。 */
     private static List<ActionRecallRecord> appendDistinctSorted(
             List<ActionRecallRecord> existing, ActionRecallRecord item) {
         Map<Long, ActionRecallRecord> map = new LinkedHashMap<>();
@@ -574,6 +589,7 @@ public class RecallRecordStore implements AutoCloseable {
         return List.copyOf(result);
     }
 
+    /** 方法说明：从列表中移除指定 ID 的记录，空列表返回 null 以便缓存移除条目。 */
     private static List<ActionRecallRecord> removeByIds(
             List<ActionRecallRecord> existing, Collection<Long> ids) {
         if (existing == null || existing.isEmpty()) {

@@ -102,13 +102,18 @@ class SubProcessInstanceFlowTest {
             + "\"edges\":[{\"target\":\"end\"},{\"target\":\"end\",\"trigger\":\"REJECT\"}]},"
             + "{\"key\":\"end\",\"type\":\"END\"}]}";
 
+    /** 方法说明：初始化子流程集成测试所需的注册表、协调器、WAL、WriteBuffer、提交器与服务。 */
     private void init(String parentJson) throws Exception {
         registry.registerJson(parentJson);
         registry.registerJson(CHILD_DEFINITION);
         ProcessDefinitionRepository defRepo = new ProcessDefinitionRepository() {
+            /** 方法说明：保存记录到内存仓库（测试替身）。 */
             @Override public void save(ProcessDefinitionEntity entity) { }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public Optional<ProcessDefinitionEntity> findById(Long id) { return Optional.empty(); }
+            /** 方法说明：按流程 key 与版本查询定义（测试替身）。 */
             @Override public Optional<ProcessDefinitionEntity> findByKeyAndVersion(String keyName, int version) { return Optional.empty(); }
+            /** 方法说明：按流程 key 查询最新有效定义（测试替身）。 */
             @Override public Optional<ProcessDefinitionEntity> findLatestActiveByKey(String keyName) {
                 if (CHILD_KEY.equals(keyName)) {
                     ProcessDefinitionEntity e = new ProcessDefinitionEntity();
@@ -119,7 +124,9 @@ class SubProcessInstanceFlowTest {
                 }
                 return Optional.empty();
             }
+            /** 方法说明：查询全部流程定义（测试替身返回内存副本）。 */
             @Override public List<ProcessDefinitionEntity> findAll() { return List.of(); }
+            /** 方法说明：返回流程定义下一个版本号（测试替身固定为 1）。 */
             @Override public int getNextVersion(String keyName) { return 1; }
         };
         var instanceRepo = com.workflow.TestDoubles.workflowInstanceRepository();
@@ -180,11 +187,13 @@ class SubProcessInstanceFlowTest {
     private SubProcessCompletionListener listener;
 
     @AfterEach
+    /** 方法说明：关闭 WriteBuffer 与 WAL 分发器，释放测试资源。 */
     void tearDown() {
         if (buffer != null) buffer.close();
         if (wal != null) wal.shutdown();
     }
 
+    /** 方法说明：启动父流程实例并传入测试变量。 */
     private WorkflowInstanceView startParent() {
         return service.start(new com.workflow.instance.StartWorkflowRequest(
                 PARENT_DEF_ID, 1, 88L, Map.of("amount", 12)));
@@ -268,6 +277,7 @@ class SubProcessInstanceFlowTest {
         throw new AssertionError("实例 " + instanceId + " 未找到待办任务");
     }
 
+    /** 方法说明：提交指定实例任务审批命令，可选携带变量更新。 */
     private void approveTask(long instanceId, long taskId, Map<String, Object> variables) {
         Command command = new Command();
         command.setCommandId("approve-" + taskId);
@@ -346,7 +356,7 @@ class SubProcessInstanceFlowTest {
     }
 
     @Test
-    /** 方法说明：ANY 条件——任一子流程完成父流程立即恢复，其余子流程状态仍单独记录。 */
+    /** 方法说明：ANY 条件（默认开启 cancelRemainingOnComplete=true）——任一子流程完成后父流程恢复，其余兄弟关系与子实例自动取消。 */
     void anyConditionResumesOnFirstCompletedChild() throws Exception {
         init(parentDefinition("[\"childFlow\",\"childFlow\",\"childFlow\"]", "\"completionCondition\":\"ANY\","));
         WorkflowInstanceView parent = startParent();
@@ -357,8 +367,55 @@ class SubProcessInstanceFlowTest {
         dispatchCompletionEvents();
         awaitParentAt(parent.instanceId(), "afterSub");
         assertEquals("COMPLETED", relationMapper.findByChildInstance(5001L).getStatus());
-        // 未完成的兄弟子流程仍保持 CREATED，状态独立记录
+        awaitRelationStatus(5002L, "CANCELED");
+        awaitRelationStatus(5003L, "CANCELED");
+        awaitInstanceStatus(5002L, "CANCELED");
+        awaitInstanceStatus(5003L, "CANCELED");
+    }
+
+    @Test
+    /** 方法说明：ANY 条件显式关闭 cancelRemainingOnComplete=false 时，父流程放行但剩余兄弟子流程仍保持运行态。 */
+    void anyConditionKeepsRemainingChildrenWhenCancelDisabled() throws Exception {
+        init(parentDefinition("[\"childFlow\",\"childFlow\",\"childFlow\"]",
+                "\"completionCondition\":\"ANY\",\"cancelRemainingOnComplete\":false,"));
+        WorkflowInstanceView parent = startParent();
+        awaitSink(4);
+
+        approveTask(5001L, pendingTaskId(5001L), Map.of());
+        awaitSink(5);
+        dispatchCompletionEvents();
+        awaitParentAt(parent.instanceId(), "afterSub");
+        assertEquals("COMPLETED", relationMapper.findByChildInstance(5001L).getStatus());
         assertEquals("CREATED", relationMapper.findByChildInstance(5002L).getStatus());
+        assertEquals("CREATED", relationMapper.findByChildInstance(5003L).getStatus());
+        assertEquals("RUNNING", service.detail(5002L).status());
+        assertEquals("RUNNING", service.detail(5003L).status());
+    }
+
+    /** 方法说明：轮询等待子流程关系达到期望状态（超时 5 秒）。 */
+    private void awaitRelationStatus(long childId, String expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            var rel = relationMapper.findByChildInstance(childId);
+            if (rel != null && expected.equals(rel.getStatus())) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        assertEquals(expected, relationMapper.findByChildInstance(childId).getStatus());
+    }
+
+    /** 方法说明：轮询等待流程实例达到期望状态（超时 5 秒）。 */
+    private void awaitInstanceStatus(long instanceId, String expected) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            var detail = service.detail(instanceId);
+            if (detail != null && expected.equals(detail.status())) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        assertEquals(expected, service.detail(instanceId).status());
     }
 
     @Test
@@ -489,6 +546,109 @@ class SubProcessInstanceFlowTest {
         assertTrue(resumeChangeSet.getNewTasks().size() >= 1, "父流程目标节点 jumpTarget 必须创建新任务");
     }
 
+    /** 方法说明：等待指定实例的未落库变更全部刷盘清空（用于模拟重启/过期回调前 DB 为唯一事实源）。 */
+    private void awaitPendingEvicted(long instanceId) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 2_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (pendingChangeStore.getAll(instanceId).isEmpty()) {
+                return;
+            }
+            Thread.sleep(5);
+        }
+        assertTrue(pendingChangeStore.getAll(instanceId).isEmpty(), "pending changes 未及时清空");
+    }
+
+    /** 方法说明：统计指定实例在累计 ChangeSet 中新建的全部任务数。 */
+    private int countTasks(long instanceId) {
+        int count = 0;
+        for (ChangeSet changeSet : sink.changeSets()) {
+            if (changeSet.getInstanceId().equals(instanceId)) {
+                count += changeSet.getNewTasks().size();
+            }
+        }
+        return count;
+    }
+
+    @Test
+    /** 方法说明：父 Token 已离开子流程节点后，过期/重复的 SUB_PROCESS_RESUME 只能收敛关系终态，
+     *  绝不可按当前 Token 所在节点再次调度（避免并行网关重复扇出）。 */
+    void staleResumeAfterParentLeftSubNodeOnlyConvergesRelationWithoutRescheduling() throws Exception {
+        init(parentDefinition("[\"" + CHILD_KEY + "\"]", "\"completionCondition\":\"ALL\","));
+        WorkflowInstanceView parent = startParent();
+        awaitSink(2);
+
+        approveTask(5001L, pendingTaskId(5001L), Map.of("result", "done"));
+        awaitSink(3);
+        dispatchCompletionEvents();
+        awaitParentAt(parent.instanceId(), "afterSub");
+        awaitPendingEvicted(parent.instanceId());
+
+        // 模拟旧回调重放：关系表暂时仍为 CREATED，但父 Token 已推进到 afterSub 并创建任务
+        SubProcessRelationEntity relation = relationMapper.findByChildInstance(5001L);
+        relation.setStatus("CREATED");
+        relation.setCompletedAt(null);
+        long parentTokenId = relation.getParentTokenId();
+        long parentNodeId = relation.getParentNodeId();
+        int changeSetsBefore = sink.changeSets().size();
+        int tasksBefore = countTasks(parent.instanceId());
+
+        assertTrue(submitter.submit(resumeCommand(parent.instanceId(), parentNodeId, 5001L,
+                parentTokenId, parentNodeId)));
+        awaitSink(changeSetsBefore + 1);
+        awaitRelationStatus(5001L, "COMPLETED");
+
+        assertEquals("afterSub", sink.lastTokenOf(parent.instanceId()).currentNodeKey(),
+                "过期恢复命令不得移动父 Token");
+        assertEquals(TokenState.ACTIVE, sink.lastTokenOf(parent.instanceId()).tokenState());
+        assertEquals(tasksBefore, countTasks(parent.instanceId()), "过期恢复命令不得创建任何新任务");
+        ChangeSet relationOnly = sink.changeSets().stream()
+                .filter(cs -> cs.getInstanceId().equals(parent.instanceId()))
+                .filter(cs -> !cs.getSubProcessRelationChanges().isEmpty())
+                .reduce((a, b) -> b).orElseThrow();
+        assertTrue(relationOnly.getNewTasks().isEmpty());
+        assertTrue(relationOnly.getTokenSnapshots().isEmpty());
+    }
+
+    /** 方法说明：构造恢复命令（与 submitResume 相同但便于延迟断言命令 ID）。 */
+    private Command resumeCommand(long parentInstanceId, long parentNodeId, long childInstanceId,
+                                  Long commandTokenId, long commandNodeId) {
+        Command resume = new Command();
+        resume.setCommandId("stale-resume-" + parentInstanceId + "-" + childInstanceId);
+        resume.setAction(ActionType.SUB_PROCESS_RESUME);
+        resume.setInstanceId(parentInstanceId);
+        resume.setNodeId(commandNodeId);
+        if (commandTokenId != null) {
+            resume.setTokenId(commandTokenId);
+        }
+        resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID, childInstanceId);
+        resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_STATUS, "COMPLETED");
+        return resume;
+    }
+
+    @Test
+    /** 方法说明：恢复命令携带错误 tokenId/nodeId 时，必须以关系绑定的父 Token 为唯一事实源完成恢复，
+     *  不得回退实例首个 Token 或按当前节点误调度，且不得重复创建下游任务。 */
+    void resumeWithMismatchedCommandTokenUsesRelationParentTokenStrictly() throws Exception {
+        init(parentDefinition("[\"" + CHILD_KEY + "\"]", "\"completionCondition\":\"ALL\","));
+        WorkflowInstanceView parent = startParent();
+        awaitSink(2);
+        SubProcessRelationEntity relation = relationMapper.findByChildInstance(5001L);
+        int tasksBefore = countTasks(parent.instanceId());
+
+        approveTask(5001L, pendingTaskId(5001L), Map.of("result", "from-child"));
+        awaitSink(3);
+
+        Command corrupted = resumeCommand(parent.instanceId(), relation.getParentNodeId(), 5001L,
+                parent.instanceId() + 99999L, 123L);
+        assertTrue(submitter.submit(corrupted));
+        awaitParentAt(parent.instanceId(), "afterSub");
+
+        assertEquals("COMPLETED", relationMapper.findByChildInstance(5001L).getStatus());
+        assertEquals(tasksBefore + 1, countTasks(parent.instanceId()),
+                "恢复到 afterSub 只应创建 1 个新任务，不得重复扇出");
+        assertEquals(TokenState.ACTIVE, sink.lastTokenOf(parent.instanceId()).tokenState());
+    }
+
     /** 记录型 StorageSink：把 ChangeSet 应用到内存仓库并保存全部变更集供断言。 */
     private class RecordingSink implements StorageSink {
         private final List<ChangeSet> changeSets = new CopyOnWriteArrayList<>();
@@ -496,15 +656,18 @@ class SubProcessInstanceFlowTest {
         private com.workflow.instance.WorkflowInstanceRepository instanceRepository;
         private com.workflow.runtime.token.ExecutionTokenRepository executionRepository;
 
+        /** 方法说明：绑定内存实例仓库与 ExecutionToken 仓库。 */
         void bind(com.workflow.instance.WorkflowInstanceRepository instanceRepository,
                   com.workflow.runtime.token.ExecutionTokenRepository executionRepository) {
             this.instanceRepository = instanceRepository;
             this.executionRepository = executionRepository;
         }
 
+        /** 方法说明：创建内存 WAL 仓库替身并按顺序分配 LSN。 */
         WalRepository walRepository() {
             return new WalRepository() {
                 private final AtomicLong lsn = new AtomicLong();
+                /** 方法说明：批量追加变更集并返回分配的 LSN（测试桩）。 */
                 @Override public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
                     List<Long> ids = new ArrayList<>();
                     for (ChangeSet changeSet : batch) {
@@ -512,19 +675,23 @@ class SubProcessInstanceFlowTest {
                     }
                     return ids;
                 }
+                /** 方法说明：按分片与起始 LSN 查询未刷盘日志（测试替身）。 */
                 @Override public List<com.workflow.wal.WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
                     return List.of();
                 }
             };
         }
 
+        /** 方法说明：返回已记录的全部变更集。 */
         List<ChangeSet> changeSets() { return changeSets; }
 
+        /** 方法说明：查询实例最近一次落库的 Token 快照。 */
         ExecutionToken lastTokenOf(long instanceId) {
             return lastToken.get(instanceId);
         }
 
         @Override
+        /** 方法说明：将变更集应用到内存实例、Token、关系与变量仓库并记录下来。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             for (ChangeSet changeSet : batch) {
                 changeSets.add(changeSet);
@@ -575,6 +742,7 @@ class SubProcessInstanceFlowTest {
             }
         }
 
+        /** 方法说明：将子流程关系变更对象转换为关系实体。 */
         private SubProcessRelationEntity toEntity(com.workflow.changeset.SubProcessRelationChange change) {
             SubProcessRelationEntity entity = new SubProcessRelationEntity();
             entity.setId(change.id());
@@ -598,7 +766,9 @@ class SubProcessInstanceFlowTest {
             return entity;
         }
 
+        /** 方法说明：将变更集写入死信记录（测试替身）。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String detail) { }
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 
@@ -606,19 +776,24 @@ class SubProcessInstanceFlowTest {
     static class InMemoryRelationMapper implements SubProcessRelationMapper {
         private final Map<Long, SubProcessRelationEntity> byChild = new ConcurrentHashMap<>();
 
+        /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
         @Override public int batchInsert(List<SubProcessRelationEntity> entities) {
             entities.forEach(e -> byChild.put(e.getChildInstanceId(), e));
             return entities.size();
         }
+        /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
         @Override public int insert(SubProcessRelationEntity entity) { byChild.put(entity.getChildInstanceId(), entity); return 1; }
+        /** 方法说明：将子流程关系标记为终态（测试替身按当前状态判断是否更新）。 */
         @Override public int markTerminal(Long id, String status, LocalDateTime completedAt) {
             SubProcessRelationEntity e = byChild.get(id);
-            if (e != null && !List.of("COMPLETED", "TERMINATED", "FAILED", "RECALLED").contains(e.getStatus())) {
+            if (e != null && !List.of("COMPLETED", "TERMINATED", "FAILED", "RECALLED", "CANCELED")
+                    .contains(e.getStatus())) {
                 e.setStatus(status);
                 e.setCompletedAt(completedAt);
             }
             return 1;
         }
+        /** 方法说明：将终态子流程关系重置为 CREATED（测试替身）。 */
         @Override public int resetToCreated(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && List.of("COMPLETED", "TERMINATED", "FAILED").contains(e.getStatus())) {
@@ -628,6 +803,7 @@ class SubProcessInstanceFlowTest {
             }
             return 0;
         }
+        /** 方法说明：将 RECALLED 子流程关系恢复为 CREATED（测试替身）。 */
         @Override public int restoreFromRecalled(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && "RECALLED".equals(e.getStatus())) {
@@ -637,19 +813,24 @@ class SubProcessInstanceFlowTest {
             }
             return 0;
         }
+        /** 方法说明：按父实例与父节点 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentNode(Long parentInstanceId, Long parentNodeId) {
             return byChild.values().stream()
                     .filter(e -> e.getParentInstanceId().equals(parentInstanceId)
                             && e.getParentNodeId().equals(parentNodeId))
                     .toList();
         }
+        /** 方法说明：按父实例 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentInstance(Long parentInstanceId) {
             return byChild.values().stream()
                     .filter(e -> e.getParentInstanceId().equals(parentInstanceId))
                     .toList();
         }
+        /** 方法说明：键集分页查询状态为 CREATED 的孤儿关系（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findOrphanCreatedAfterId(Long afterId, int limit) { return List.of(); }
+        /** 方法说明：键集分页查询子实例已终态但关系仍为 CREATED 的记录（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findCreatedWithTerminalChildAfterId(Long afterId, int limit) { return List.of(); }
+        /** 方法说明：按子实例 ID 查询父子关系（测试替身）。 */
         @Override public SubProcessRelationEntity findByChildInstance(Long childInstanceId) {
             return byChild.get(childInstanceId);
         }
@@ -659,19 +840,23 @@ class SubProcessInstanceFlowTest {
     static class InMemoryFormVariableMapper implements FormVariableMapper {
         private final Map<Long, Map<String, String>> variables = new ConcurrentHashMap<>();
 
+        /** 方法说明：新增或更新记录（测试替身返回影响行数）。 */
         @Override public int upsert(FormVariableEntity entity) {
             variables.computeIfAbsent(entity.getInstanceId(), k -> new ConcurrentHashMap<>())
                     .put(entity.getVarKey(), entity.getVarValue());
             return 1;
         }
+        /** 方法说明：按实例与变量 key 删除表单变量（测试替身）。 */
         @Override public int deleteByInstanceAndKey(Long instanceId, String varKey) {
             Map<String, String> map = variables.get(instanceId);
             return map != null && map.remove(varKey) != null ? 1 : 0;
         }
+        /** 方法说明：批量新增或更新记录（测试替身返回处理条数）。 */
         @Override public int batchUpsert(List<FormVariableEntity> entities) {
             entities.forEach(this::upsert);
             return entities.size();
         }
+        /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
         @Override public List<FormVariableEntity> selectByInstanceId(Long instanceId) {
             List<FormVariableEntity> result = new ArrayList<>();
             variables.getOrDefault(instanceId, Map.of()).forEach((key, value) -> {

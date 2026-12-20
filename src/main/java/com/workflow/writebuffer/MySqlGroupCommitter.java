@@ -184,6 +184,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
         }
     }
 
+    /** 方法说明：在聚合监控锁内按序领取非空且未被占用的通道，直到达到单批通道上限。 */
     private void claimAvailableChannels(List<Channel> claimed) {
         for (Channel channel : channels) {
             if (claimed.size() >= maxChannelsPerBatch) return;
@@ -194,6 +195,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
         }
     }
 
+    /** 方法说明：判断是否存在非空且未被其他批次领取的通道。 */
     private boolean hasClaimableChannel() {
         for (Channel channel : channels) {
             if (!channel.claimed && !channel.queue.isEmpty()) return true;
@@ -201,6 +203,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
         return false;
     }
 
+    /** 方法说明：判断是否仍有通道队列包含待提交条目。 */
     private boolean hasQueuedEntries() {
         for (Channel channel : channels) {
             if (!channel.queue.isEmpty()) return true;
@@ -264,6 +267,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
         private final Thread thread;
         private volatile boolean claimed;
 
+        /** 方法说明：创建固定容量通道；每通道模式下启动后台提交线程，跨通道模式仅使用队列。 */
         private Channel(int id, int capacity, EngineMetrics metrics) {
             this.id = id;
             this.queue = new ArrayBlockingQueue<>(capacity);
@@ -277,6 +281,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
             }
         }
 
+        /** 方法说明：将 ChangeSet 入队并返回完成 Future，队满时拒绝并标记失败。 */
         private CompletableFuture<Long> submit(ChangeSet changeSet) {
             CompletableFuture<Long> future = new CompletableFuture<>();
             if (!queue.offer(new Pending(changeSet, future, System.nanoTime()))) {
@@ -287,10 +292,12 @@ public final class MySqlGroupCommitter implements DurableCommitter {
             return future;
         }
 
+        /** 方法说明：判断通道队列使用率是否达到九成背压阈值。 */
         private boolean isBackpressured() {
             return queue.size() >= Math.max(1, (int) ((queue.size() + queue.remainingCapacity()) * 0.9));
         }
 
+        /** 方法说明：单通道提交线程循环，按 linger 窗口聚合有界批次后提交事务。 */
         private void loop() {
             while (MySqlGroupCommitter.this.running || !queue.isEmpty()) {
                 try {
@@ -312,6 +319,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
             }
         }
 
+        /** 方法说明：中断并等待通道提交线程结束，未启动线程时直接返回。 */
         private void stop() {
             if (thread == null) return;
             thread.interrupt();
@@ -322,6 +330,7 @@ public final class MySqlGroupCommitter implements DurableCommitter {
             }
         }
 
+        /** 方法说明：关闭通道并停止其提交线程。 */
         @Override
         public void close() {
             stop();
@@ -380,5 +389,6 @@ public final class MySqlGroupCommitter implements DurableCommitter {
         }
     }
 
+    /** 方法说明：待提交批次条目：ChangeSet、提交结果 future 与入队纳秒时间戳。 */
     private record Pending(ChangeSet changeSet, CompletableFuture<Long> future, long enqueuedNanos) { }
 }

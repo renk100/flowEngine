@@ -2,7 +2,8 @@
 """全接口压测脚本：覆盖 flowEngine 全部 HTTP 端点（单节点环境）。
 
 用法：
-  python3 scripts/full_api_stress_test.py --base http://127.0.0.1:8081 --def-id 376733327916269568
+  python3 scripts/full_api_stress_test.py
+  python3 scripts/full_api_stress_test.py --base http://127.0.0.1:8080 --def-id <processDefId> --def-version 1
 
 设计：
   Phase 1 写接口：每个迭代独立"造数"（启动新实例 + 取任务），只对目标写接口计时，
@@ -27,8 +28,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-DEFAULT_DEF_ID = 376733327916269568
-DEFAULT_DEF_VERSION = 2
+from test_definitions import deploy_functional_scenario, resolve_base_url
+
 STARTER = 88
 APPROVER = 77
 
@@ -94,6 +95,8 @@ class Runner:
         self.pool_instances = []
         self.pool_tasks = []
         self.session = threading.local()
+        self.pool_lock = threading.Lock()
+        self.stats_lock = threading.Lock()
 
     # ---------- HTTP ----------
     def http(self):
@@ -130,9 +133,10 @@ class Runner:
             return elapsed, False, {}, f"{type(error).__name__}: {error}"
 
     def stat(self, name):
-        if name not in self.stats:
-            self.stats[name] = EndpointStat(name)
-        return self.stats[name]
+        with self.stats_lock:
+            if name not in self.stats:
+                self.stats[name] = EndpointStat(name)
+            return self.stats[name]
 
     def check(self, name, ok, detail=""):
         self.checks.append({"name": name, "ok": bool(ok), "detail": "" if ok else str(detail)[:200]})
@@ -145,6 +149,8 @@ class Runner:
             "definitionVersion": def_version or self.def_version,
             "startedBy": STARTER,
             "variables": {},
+            # 唯一 businessKey：每个压测请求代表独立实例，不能被接入层防抖当成重复请求
+            "businessKey": "stress-" + uuid.uuid4().hex,
         }
         _, ok, payload, detail = self.call("POST", "/api/v1/instances/start", body)
         if not ok:
@@ -223,10 +229,11 @@ class Runner:
             ms, ok, payload, detail = self.call(
                 "POST", "/api/v1/instances/start",
                 {"processDefId": self.def_id, "definitionVersion": self.def_version,
-                 "startedBy": STARTER, "variables": {}})
+                 "startedBy": STARTER, "variables": {},
+                 "businessKey": "stress-load-" + uuid.uuid4().hex})
             self.stat("POST /instances/start").record(ms, ok, detail)
             if ok:
-                with threading.Lock():
+                with self.pool_lock:
                     self.pool_instances.append(payload["data"]["instanceId"])
         results.append(self.run_load("POST /instances/start", worker_start, calls, concurrency))
 
@@ -347,10 +354,12 @@ class Runner:
         results.append(self.run_load("POST /definitions/deploy", deploy_worker, 20, 4))
         results.append(self.stat("DELETE /definitions/{id}").summary())
 
-        # pending-feed 清空（2 次，管理语义，不参与高频压测）
-        for _ in range(2):
+        # pending-feed 清空（2 次，管理语义，不参与高频压测；间隔超过 2s 防抖窗口）
+        for attempt in range(2):
             ms, ok, _, detail = self.call("DELETE", "/api/v1/tasks/pending-feed")
             self.stat("DELETE /tasks/pending-feed").record(ms, ok, detail)
+            if attempt == 0:
+                time.sleep(2.1)
         results.append(self.stat("DELETE /tasks/pending-feed").summary())
 
         # 激活意图重试：无 FAILED 则跳过（返回 200 success=false 属预期）
@@ -474,9 +483,11 @@ class Runner:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", default="http://127.0.0.1:8081")
-    parser.add_argument("--def-id", type=int, default=DEFAULT_DEF_ID)
-    parser.add_argument("--def-version", type=int, default=DEFAULT_DEF_VERSION)
+    parser.add_argument("--base", default=None,
+                        help="服务地址（默认取 WORKFLOW_BASE_URL，否则 http://127.0.0.1:8080）")
+    parser.add_argument("--def-id", type=int, default=0,
+                        help="复用的父定义 ID；缺省 0 表示运行时动态部署等价测试定义")
+    parser.add_argument("--def-version", type=int, default=1)
     parser.add_argument("--write-calls", type=int, default=60)
     parser.add_argument("--read-calls", type=int, default=600)
     parser.add_argument("--write-concurrency", type=int, default=10)
@@ -487,21 +498,36 @@ def main():
     parser.add_argument("--out", default="perf/results")
     args = parser.parse_args()
 
-    runner = Runner(args.base, args.def_id, args.def_version)
+    base = resolve_base_url(args.base)
+    def_id, def_version = args.def_id, args.def_version
+    try:
+        probe = requests.get(base + "/api/v1/cluster/identity", timeout=10)
+    except requests.RequestException as error:
+        print(f"应用不可达：{base}（{error}）")
+        sys.exit(2)
+    if probe.status_code != 200:
+        print(f"应用不可达：{base}（status={probe.status_code}）")
+        sys.exit(2)
+    if def_id == 0:
+        scenario = deploy_functional_scenario(base)
+        def_id = scenario["parentDefId"]
+        def_version = scenario["parentVersion"]
+        print(f"# 已部署测试定义 processDefId={def_id} version={def_version} childKey={scenario['childKey']}")
+    runner = Runner(base, def_id, def_version)
 
     # 预检
     ms, ok, payload, detail = runner.call("GET", "/api/v1/cluster/identity")
     if not ok:
-        print(f"应用不可达：{args.base}（{detail}）")
+        print(f"应用不可达：{base}（{detail}）")
         sys.exit(2)
     identity = payload["data"]
-    print(f"目标：{args.base} nodeId={identity['nodeId']} nodeCount={identity['nodeCount']}")
+    print(f"目标：{base} nodeId={identity['nodeId']} nodeCount={identity['nodeCount']}")
     if identity["nodeCount"] != 1:
         print("警告：非单节点配置，压测期间可能有跨节点容器干扰")
 
     started = time.strftime("%Y%m%d-%H%M%S")
-    report = {"startedAt": started, "base": args.base, "identity": identity,
-              "defId": args.def_id, "defVersion": args.def_version}
+    report = {"startedAt": started, "base": base, "identity": identity,
+              "defId": def_id, "defVersion": def_version}
 
     runner.seed_pool(args.seed)
     report["writes"] = runner.phase_writes(args.write_calls, args.write_concurrency)

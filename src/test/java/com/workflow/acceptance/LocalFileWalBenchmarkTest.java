@@ -351,28 +351,34 @@ class LocalFileWalBenchmarkTest {
         return envInt("WORKFLOW_BENCHMARK_TOTAL", ApplicationBenchmarkWorkload.DEFAULT_TOTAL);
     }
 
+    /** 方法说明：读取 WAL 通道数环境变量或默认值。 */
     private static int walChannels() {
         return envInt("WORKFLOW_WAL_CHANNEL_COUNT", ApplicationBenchmarkWorkload.DEFAULT_WAL_CHANNELS);
     }
 
+    /** 方法说明：读取 WAL 批量大小环境变量或默认值。 */
     private static int walBatchSize() {
         return envInt("WORKFLOW_WAL_BATCH_SIZE", ApplicationBenchmarkWorkload.DEFAULT_WAL_BATCH_SIZE);
     }
 
+    /** 方法说明：读取 WAL 组提交等待毫秒数环境变量或默认值。 */
     private static int walLingerMs() {
         return envInt("WORKFLOW_WAL_LINGER_MS", ApplicationBenchmarkWorkload.DEFAULT_WAL_LINGER_MS);
     }
 
+    /** 方法说明：读取调用方并发数环境变量或默认值。 */
     private static int callerConcurrency() {
         return envInt("WORKFLOW_BENCHMARK_CALLER_CONCURRENCY",
                 ApplicationBenchmarkWorkload.DEFAULT_CALLER_CONCURRENCY);
     }
 
+    /** 方法说明：读取正整数环境变量，缺失或空白时返回默认值。 */
     private static int envInt(String name, int defaultValue) {
         String value = System.getenv(name);
         return value == null || value.isBlank() ? defaultValue : Math.max(1, Integer.parseInt(value));
     }
 
+    /** 方法说明：对整数列表计算指定分位值。 */
     private static int percentileInt(List<Integer> values, double ratio) {
         if (values.isEmpty()) return 0;
         List<Integer> sorted = new ArrayList<>(values);
@@ -388,36 +394,43 @@ class LocalFileWalBenchmarkTest {
         private final com.workflow.wal.WalRepository delegate;
         private final List<Integer> batchSizes = new CopyOnWriteArrayList<>();
 
+        /** 方法说明：装饰指定 WAL 仓库并记录每次底层写入的批次大小。 */
         private RecordingWalRepository(com.workflow.wal.WalRepository delegate) {
             this.delegate = delegate;
         }
 
+        /** 方法说明：记录批次大小后委托给底层 WAL 仓库批量追加。 */
         @Override
         public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
             batchSizes.add(batch.size());
             return delegate.appendBatch(shardKey, batch);
         }
 
+        /** 方法说明：委托底层 WAL 仓库查询未刷盘记录。 */
         @Override
         public List<com.workflow.wal.WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
             return delegate.selectUnflushedSinceLsn(shardKey, sinceLsn);
         }
 
+        /** 方法说明：委托底层 WAL 仓库判断是否支持垃圾回收。 */
         @Override
         public boolean supportsGarbageCollection() {
             return delegate.supportsGarbageCollection();
         }
 
+        /** 方法说明：委托底层 WAL 仓库查询存在未刷盘数据的分片。 */
         @Override
         public List<Integer> selectUnflushedShardKeys() {
             return delegate.selectUnflushedShardKeys();
         }
 
+        /** 方法说明：委托底层 WAL 仓库执行垃圾回收并返回回收数量。 */
         @Override
         public long garbageCollect(java.util.Map<Integer, Long> flushedCheckpoints) {
             return delegate.garbageCollect(flushedCheckpoints);
         }
 
+        /** 方法说明：关闭底层 WAL 仓库（若其支持 AutoCloseable）。 */
         @Override
         public void close() {
             if (delegate instanceof AutoCloseable closeable) {

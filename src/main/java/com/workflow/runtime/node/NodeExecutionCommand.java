@@ -35,7 +35,20 @@ public record NodeExecutionCommand(
         List<Command> commands,
         Map<String, Object> variables,
         CompiledDefinition compiledDefinition,
-        NodeDefinitionProvider nodeDefinitionProvider) {
+        NodeDefinitionProvider nodeDefinitionProvider,
+        RuntimeExecutionOverrides overrides) {
+
+    /** 兼容 6 参构造函数：无动态覆盖上下文（默认空覆盖）。 */
+    public NodeExecutionCommand(
+            ExecutionToken token,
+            NodeState nodeState,
+            List<Command> commands,
+            Map<String, Object> variables,
+            CompiledDefinition compiledDefinition,
+            NodeDefinitionProvider nodeDefinitionProvider) {
+        this(token, nodeState, commands, variables, compiledDefinition, nodeDefinitionProvider,
+                RuntimeExecutionOverrides.empty());
+    }
 
     /** 兼容构造函数：无编译制品和节点定义提供者（测试和旧调用使用）。 */
     public NodeExecutionCommand(
@@ -43,7 +56,7 @@ public record NodeExecutionCommand(
             NodeState nodeState,
             List<Command> commands,
             Map<String, Object> variables) {
-        this(token, nodeState, commands, variables, null, null);
+        this(token, nodeState, commands, variables, null, null, RuntimeExecutionOverrides.empty());
     }
 
     /** 方法说明：校验输入并复制批次和变量帧，避免节点执行期间外部修改。 */
@@ -56,5 +69,6 @@ public record NodeExecutionCommand(
         }
         commands = List.copyOf(commands == null ? List.of() : commands);
         variables = Map.copyOf(variables == null ? Map.of() : variables);
+        overrides = overrides == null ? RuntimeExecutionOverrides.empty() : overrides;
     }
 }

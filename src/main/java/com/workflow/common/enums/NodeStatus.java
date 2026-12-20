@@ -11,6 +11,7 @@ public enum NodeStatus {
 
     public final int code;
 
+    /** 方法说明：绑定持久化状态编码。 */
     NodeStatus(int code) {
         this.code = code;
     }

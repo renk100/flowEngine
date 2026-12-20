@@ -13,6 +13,7 @@ import java.util.Optional;
 public class MyBatisProcessDefinitionRepository implements ProcessDefinitionRepository {
     private final ProcessDefinitionMapper mapper;
 
+    /** 方法说明：注入流程定义 Mapper，校验非空后保存依赖。 */
     public MyBatisProcessDefinitionRepository(ProcessDefinitionMapper mapper) {
         if (mapper == null) {
             throw new IllegalArgumentException("mapper is required");
@@ -45,9 +46,21 @@ public class MyBatisProcessDefinitionRepository implements ProcessDefinitionRepo
     }
 
     @Override
-    /** 方法说明：委托 Mapper 将流程定义状态置为不可发布。 */
-    public boolean disable(Long id) {
-        return mapper.disable(id) > 0;
+    /** 方法说明：委托 Mapper 切换流程定义启用状态。 */
+    public boolean updateStatus(Long id, int status) {
+        return mapper.updateStatus(id, status) > 0;
+    }
+
+    @Override
+    /** 方法说明：委托 Mapper 归档删除流程定义版本。 */
+    public boolean archive(Long id) {
+        return mapper.archive(id) > 0;
+    }
+
+    @Override
+    /** 方法说明：查询该流程定义版本创建过的实例数量。 */
+    public long countInstances(Long processDefinitionId) {
+        return mapper.countInstances(processDefinitionId);
     }
 
     @Override

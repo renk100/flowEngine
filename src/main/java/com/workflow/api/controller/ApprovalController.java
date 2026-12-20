@@ -3,6 +3,8 @@ package com.workflow.api.controller;
 
 import com.workflow.api.dto.ApiResponse;
 import com.workflow.api.dto.ApproveRequest;
+import com.workflow.api.dto.BatchApproveRequest;
+import com.workflow.api.dto.BatchConfirmResult;
 import com.workflow.api.dto.Command;
 import com.workflow.api.dto.ConfirmResult;
 import com.workflow.api.dto.RecallRequest;
@@ -12,6 +14,7 @@ import com.workflow.api.dto.WithdrawRequest;
 import com.workflow.api.idempotent.IdempotentCommand;
 import com.workflow.api.security.OperatorId;
 import com.workflow.common.enums.ActionType;
+import com.workflow.resolver.BatchTaskApprovalService;
 import com.workflow.resolver.CommandResolver;
 import com.workflow.resolver.ResolveResult;
 import com.workflow.runtime.recall.RecallResult;
@@ -33,6 +36,23 @@ import org.springframework.web.bind.annotation.RestController;
 public class ApprovalController {
     private final CommandResolver resolver;
     private final RecallService recallService;
+    private volatile BatchTaskApprovalService batchTaskApprovalService;
+
+    /** 方法说明：注入批量审批服务（可选，兼容旧构造器与单测）。 */
+    @Autowired(required = false)
+    public void setBatchTaskApprovalService(BatchTaskApprovalService batchTaskApprovalService) {
+        this.batchTaskApprovalService = batchTaskApprovalService;
+    }
+
+    /** 方法说明：获取批量审批服务；未注入时使用当前命令解析器延迟创建兜底实例。 */
+    private BatchTaskApprovalService requireBatchService() {
+        BatchTaskApprovalService service = this.batchTaskApprovalService;
+        if (service == null) {
+            service = new BatchTaskApprovalService(resolver, null, null);
+            this.batchTaskApprovalService = service;
+        }
+        return service;
+    }
 
     /**
      * 方法说明：兼容无撤回服务的单测/旧装配。
@@ -60,6 +80,7 @@ public class ApprovalController {
         return approve(taskId, request, null);
     }
 
+    /** 方法说明：审批通过指定任务，支持附带流程变量与动态指派并返回受理结果。 */
     @PostMapping("/tasks/{taskId}/approve")
     @IdempotentCommand("approve")
     public ApiResponse<ConfirmResult> approve(
@@ -71,7 +92,78 @@ public class ApprovalController {
         if (request.variables() != null && !request.variables().isEmpty()) {
             command.getExtra().put("variables", request.variables());
         }
+        if (request.designations() != null && !request.designations().isEmpty()) {
+            command.getExtra().put("designations", request.designations());
+        }
         return confirm(resolver.resolve(command));
+    }
+
+    /**
+     * 方法说明：退回至开始节点后，发起人重新提交（可更新流程变量与意见）。
+     */
+    public ApiResponse<ConfirmResult> resubmit(Long taskId, ApproveRequest request) {
+        return resubmit(taskId, request, null);
+    }
+
+    /** 方法说明：开始节点退回后的任务重新提交，支持更新流程变量并返回受理结果。 */
+    @PostMapping("/tasks/{taskId}/resubmit")
+    @IdempotentCommand("resubmit")
+    public ApiResponse<ConfirmResult> resubmit(
+            @PathVariable Long taskId,
+            @Valid @RequestBody ApproveRequest request,
+            @OperatorId Long operatorId) {
+        Command command = taskCommand(taskId, request.commandId(), ActionType.RESUBMIT, operatorId);
+        command.setOpinion(request.opinion());
+        if (request.variables() != null && !request.variables().isEmpty()) {
+            command.getExtra().put("variables", request.variables());
+        }
+        return confirm(resolver.resolve(command));
+    }
+
+    /**
+     * 方法说明：批量审批通过（同实例串行、跨实例有界并行，逐条返回结果与错误码）。
+     */
+    public ApiResponse<BatchConfirmResult> batchApprove(BatchApproveRequest request) {
+        return batchApprove(request, null);
+    }
+
+    /** 方法说明：批量审批通过指定任务列表，按单条返回处理结果。 */
+    @PostMapping("/tasks/batch-approve")
+    @IdempotentCommand("batch-approve")
+    public ApiResponse<BatchConfirmResult> batchApprove(
+            @Valid @RequestBody BatchApproveRequest request,
+            @OperatorId Long operatorId) {
+        BatchConfirmResult result = requireBatchService().execute(
+                ActionType.APPROVE,
+                request.commandId(),
+                request.taskIds(),
+                operatorId,
+                request.opinion(),
+                request.variables());
+        return ApiResponse.ok(result);
+    }
+
+    /**
+     * 方法说明：批量审批驳回（同实例串行、跨实例有界并行，逐条返回结果与错误码）。
+     */
+    public ApiResponse<BatchConfirmResult> batchReject(BatchApproveRequest request) {
+        return batchReject(request, null);
+    }
+
+    /** 方法说明：批量审批驳回指定任务列表，按单条返回处理结果。 */
+    @PostMapping("/tasks/batch-reject")
+    @IdempotentCommand("batch-reject")
+    public ApiResponse<BatchConfirmResult> batchReject(
+            @Valid @RequestBody BatchApproveRequest request,
+            @OperatorId Long operatorId) {
+        BatchConfirmResult result = requireBatchService().execute(
+                ActionType.REJECT,
+                request.commandId(),
+                request.taskIds(),
+                operatorId,
+                request.opinion(),
+                null);
+        return ApiResponse.ok(result);
     }
 
     /**
@@ -81,6 +173,7 @@ public class ApprovalController {
         return reject(taskId, request, null);
     }
 
+    /** 方法说明：驳回指定任务并返回受理结果。 */
     @PostMapping("/tasks/{taskId}/reject")
     @IdempotentCommand("reject")
     public ApiResponse<ConfirmResult> reject(
@@ -99,6 +192,7 @@ public class ApprovalController {
         return transfer(taskId, request, null);
     }
 
+    /** 方法说明：将指定任务转办给目标处理人并返回受理结果。 */
     @PostMapping("/tasks/{taskId}/transfer")
     @IdempotentCommand("transfer")
     public ApiResponse<ConfirmResult> transfer(
@@ -117,6 +211,7 @@ public class ApprovalController {
         return addSign(instanceId, request, null);
     }
 
+    /** 方法说明：为流程实例中的源任务加签目标处理人并返回受理结果。 */
     @PostMapping("/instances/{instanceId}/add-sign")
     @IdempotentCommand("add-sign")
     public ApiResponse<ConfirmResult> addSign(
@@ -140,6 +235,7 @@ public class ApprovalController {
         return rejectToNode(taskId, request, null);
     }
 
+    /** 方法说明：将指定任务退回至目标节点，可指定退回模式并返回受理结果。 */
     @PostMapping("/tasks/{taskId}/reject-to-node")
     @IdempotentCommand("reject-to-node")
     public ApiResponse<ConfirmResult> rejectToNode(
@@ -149,6 +245,9 @@ public class ApprovalController {
         Command command = taskCommand(taskId, request.commandId(), ActionType.REJECT_TO_NODE, operatorId);
         command.setTargetNodeDefKey(request.targetNodeDefKey());
         command.setOpinion(request.opinion());
+        if (request.returnMode() != null && !request.returnMode().isBlank()) {
+            command.getExtra().put("returnMode", request.returnMode().trim());
+        }
         return confirm(resolver.resolve(command));
     }
 
@@ -159,6 +258,7 @@ public class ApprovalController {
         return jumpToNode(taskId, request, null);
     }
 
+    /** 方法说明：将指定任务人工跳转至目标节点并返回受理结果。 */
     @PostMapping("/tasks/{taskId}/jump-to-node")
     @IdempotentCommand("jump-to-node")
     public ApiResponse<ConfirmResult> jumpToNode(
@@ -178,6 +278,7 @@ public class ApprovalController {
         return withdraw(instanceId, request, null);
     }
 
+    /** 方法说明：撤回流程实例中尚未完成的命令并返回受理结果。 */
     @PostMapping("/instances/{instanceId}/withdraw")
     @IdempotentCommand("withdraw")
     public ApiResponse<ConfirmResult> withdraw(
@@ -197,6 +298,7 @@ public class ApprovalController {
         return recall(taskId, request, null);
     }
 
+    /** 方法说明：执行任务/动作级可逆撤回，校验撤回服务已配置后返回撤回结果。 */
     @PostMapping("/tasks/{taskId}/recall")
     @IdempotentCommand("recall")
     public ApiResponse<ConfirmResult> recall(

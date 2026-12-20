@@ -29,6 +29,7 @@ public class DefinitionScopedNodeExecutorRouter implements NodeExecutor {
     private final NodeExecutor fallbackExecutor;
     private final Map<NodeType, NodeExecutor> executorsByType;
 
+    /** 方法说明：构造不含自动节点执行器的定义级路由器，自动节点类型默认走 fail-closed 桩。 */
     public DefinitionScopedNodeExecutorRouter(
             NodeExecutor approvalExecutor, NodeExecutor startExecutor,
             NodeExecutor endExecutor, NodeExecutor fallbackExecutor) {
@@ -40,6 +41,7 @@ public class DefinitionScopedNodeExecutorRouter implements NodeExecutor {
         this.executorsByType = buildExecutorMap();
     }
 
+    /** 方法说明：构造包含自动节点执行器的定义级路由器，按节点类型共享执行器实例。 */
     public DefinitionScopedNodeExecutorRouter(
             NodeExecutor approvalExecutor, NodeExecutor startExecutor,
             NodeExecutor endExecutor, NodeExecutor fallbackExecutor,

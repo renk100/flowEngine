@@ -16,6 +16,7 @@ import tools.jackson.core.JacksonException;
 public final class VariableCodec {
     private static final ObjectMapper MAPPER = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
 
+    /** 方法说明：工具类禁止实例化。 */
     private VariableCodec() {
     }
 

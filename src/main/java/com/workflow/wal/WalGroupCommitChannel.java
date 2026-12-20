@@ -37,10 +37,12 @@ public class WalGroupCommitChannel implements AutoCloseable {
     private final Thread loopThread;
     private volatile boolean running = true;
 
+    /** 方法说明：创建不带指标采集的 WAL 组提交通道。 */
     public WalGroupCommitChannel(int shardKey, WalRepository repository, int queueCapacity, int maxBatchSize, Duration linger) {
         this(shardKey, repository, queueCapacity, maxBatchSize, linger, null);
     }
 
+    /** 方法说明：创建 WAL 组提交通道并启动后台聚合提交线程。 */
     public WalGroupCommitChannel(int shardKey, WalRepository repository, int queueCapacity, int maxBatchSize,
                                  Duration linger, EngineMetrics metrics) {
         this.shardKey = shardKey;
@@ -54,6 +56,7 @@ public class WalGroupCommitChannel implements AutoCloseable {
         this.loopThread.start();
     }
 
+    /** 方法说明：将 ChangeSet 放入有界队列并返回提交 LSN 的 Future，队满时快速失败。 */
     public CompletableFuture<Long> submit(ChangeSet changeSet) {
         CompletableFuture<Long> future = new CompletableFuture<>();
         boolean accepted = queue.offer(new PendingWalEntry(changeSet, future, System.nanoTime()));
@@ -66,10 +69,12 @@ public class WalGroupCommitChannel implements AutoCloseable {
         return future;
     }
 
+    /** 方法说明：判断通道队列使用率是否达到九成背压阈值。 */
     public boolean isBackpressured() {
         return queue.size() >= Math.max(1, (int) (queue.remainingCapacity() + queue.size()) * 0.9);
     }
 
+    /** 方法说明：后台提交线程循环，自适应等待窗口聚合批次并调用 WAL 追加与 force。 */
     private void loop() {
         long pollWaitNs = 0L;
         long drainNs = 0L;
@@ -129,6 +134,7 @@ public class WalGroupCommitChannel implements AutoCloseable {
         }
     }
 
+    /** 方法说明：批量追加并提交一批 ChangeSet，按顺序完成各 Future 并记录指标与异常。 */
     private void commit(List<PendingWalEntry> entries) {
         long started = System.nanoTime();
         if (metrics != null && !entries.isEmpty()) {
@@ -165,6 +171,7 @@ public class WalGroupCommitChannel implements AutoCloseable {
         }
     }
 
+    /** 方法说明：停止提交线程并等待其结束，尽量处理完已入队条目。 */
     public void shutdown() {
         running = false;
         loopThread.interrupt();
@@ -175,11 +182,13 @@ public class WalGroupCommitChannel implements AutoCloseable {
         }
     }
 
+    /** 方法说明：关闭通道，委托执行优雅停机。 */
     @Override
     public void close() {
         shutdown();
     }
 
+    /** 方法说明：WAL 组提交队列条目：待落盘 ChangeSet、完成 future 与入队纳秒时间戳。 */
     private record PendingWalEntry(ChangeSet changeSet, CompletableFuture<Long> future, long enqueuedNanos) {
     }
 }

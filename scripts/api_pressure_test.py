@@ -9,10 +9,25 @@ import argparse
 import http.client
 import json
 import statistics
+import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
+
+from test_definitions import deploy_definition, resolve_base_url
+
+# 默认压测定义：单人审批单节点，未指定 --process-def-id 时运行时临时部署，避免依赖库中固定业务定义。
+TEMP_DEF = {
+    "processDefId": 0, "version": 1, "startNodeKey": "start", "transitionMode": "SYNC",
+    "nodes": [
+        {"key": "start", "type": "START", "edges": [{"target": "a1"}]},
+        {"key": "a1", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [0],
+         "edges": [{"target": "end"}]},
+        {"key": "end", "type": "END", "edges": []},
+    ],
+}
 
 
 _thread_connections = threading.local()
@@ -67,22 +82,34 @@ def percentile(values: list[float], ratio: float) -> float:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", default="http://127.0.0.1:8090")
-    parser.add_argument("--process-def-id", type=int, required=True)
-    parser.add_argument("--version", type=int, default=1)
+    parser = argparse.ArgumentParser(description="实例启动接口 HTTP 压测（未指定定义时自动部署临时定义）")
+    parser.add_argument("--base-url", default=None,
+                        help="服务地址（默认取 WORKFLOW_BASE_URL，否则 http://127.0.0.1:8080）")
+    parser.add_argument("--process-def-id", type=int, default=None,
+                        help="复用已有流程定义 ID；不指定时运行时部署临时定义")
+    parser.add_argument("--version", type=int, default=None, help="定义版本（缺省取部署结果或 1）")
     parser.add_argument("--requests", type=int, default=200)
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--timeout", type=float, default=15.0)
     args = parser.parse_args()
 
-    url = args.base_url.rstrip("/") + "/api/v1/instances/start"
+    base = resolve_base_url(args.base_url)
+    if args.process_def_id is None:
+        def_id, deployed_version = deploy_definition(
+            base, "api-pressure-" + uuid.uuid4().hex[:8], "临时启动压测定义", TEMP_DEF)
+        version = args.version if args.version is not None else deployed_version
+        print(f"[deploy] 临时压测定义 processDefId={def_id} version={version}", file=sys.stderr)
+    else:
+        def_id = args.process_def_id
+        version = args.version if args.version is not None else 1
+
+    url = base.rstrip("/") + "/api/v1/instances/start"
     started = time.perf_counter()
     results = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
         futures = [executor.submit(post_json, url, {
-            "processDefId": args.process_def_id,
-            "definitionVersion": args.version,
+            "processDefId": def_id,
+            "definitionVersion": version,
             "startedBy": 0,
             "variables": {"pressureTest": True, "sequence": index},
         }, args.timeout) for index in range(args.requests)]

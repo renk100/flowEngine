@@ -23,7 +23,8 @@ public record SubProcessNodeConfig(
         SubProcessCompletionCondition completionCondition,
         int requiredCount,
         List<String> writebackVariables,
-        SubProcessErrorPolicy onErrorPolicy) {
+        SubProcessErrorPolicy onErrorPolicy,
+        boolean cancelRemainingOnComplete) {
 
     /** 方法说明：规范化默认值并复制集合字段，保证配置不可变。 */
     public SubProcessNodeConfig {
@@ -35,6 +36,17 @@ public record SubProcessNodeConfig(
         if (requiredCount < 1) {
             requiredCount = 1;
         }
+    }
+
+    /** 兼容 6 参构造器：默认达标放行后自动取消剩余未完成子流程。 */
+    public SubProcessNodeConfig(
+            List<String> keys,
+            String resolverName,
+            SubProcessCompletionCondition completionCondition,
+            int requiredCount,
+            List<String> writebackVariables,
+            SubProcessErrorPolicy onErrorPolicy) {
+        this(keys, resolverName, completionCondition, requiredCount, writebackVariables, onErrorPolicy, true);
     }
 
     /** 方法说明：判断节点是否启用独立实例模式（静态 key 或动态解析器任一非空）。 */
@@ -50,6 +62,6 @@ public record SubProcessNodeConfig(
     /** 方法说明：创建全部默认值的空配置（非实例模式）。 */
     public static SubProcessNodeConfig empty() {
         return new SubProcessNodeConfig(List.of(), null,
-                SubProcessCompletionCondition.ALL, 1, List.of(), SubProcessErrorPolicy.WAIT);
+                SubProcessCompletionCondition.ALL, 1, List.of(), SubProcessErrorPolicy.WAIT, true);
     }
 }

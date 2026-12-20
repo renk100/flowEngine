@@ -92,7 +92,8 @@ public class GatewayNodeExecutor implements NodeExecutor {
                 configuration.routeTable(),
                 null,                       // fork 组由 Kernel 在 fork 时集中登记，此处未知
                 joinMode,
-                requiredJoinCount(nodeKey, configuration));
+                requiredJoinCount(nodeKey, configuration),
+                command.overrides().gatewayDesignations());
         RouteDecision decision = strategy.resolve(ctx);
         log.debug("GatewayNode 策略决策 nodeKey={} nodeType={} decision={} targets={}",
                 nodeKey, nodeType, decision.kind(), decision.targets());

@@ -68,17 +68,24 @@ public class EngineMetrics {
     private final Map<Integer, LatencyWindow> shardLatency = new ConcurrentHashMap<>();
     private final Map<Long, LatencyWindow> instanceLatency = new ConcurrentHashMap<>();
 
+    /** 方法说明：记录已接受进入引擎的命令数。 */
     public void commandAccepted() { acceptedCommands.incrementAndGet(); }
+    /** 方法说明：记录被拒绝的命令数。 */
     public void commandRejected() { rejectedCommands.incrementAndGet(); }
+    /** 方法说明：更新 Worker 命令队列深度指标。 */
     public void queueDepth(long value) { queueDepth.set(Math.max(0, value)); }
+    /** 方法说明：更新 WriteBuffer 队列深度指标。 */
     public void writeBufferQueueDepth(long value) { writeBufferQueueDepth.set(Math.max(0, value)); }
+    /** 方法说明：记录一次 WAL 批次提交及其包含的条目数，同时更新最大批次。 */
     public void walCommitted(long entries) {
         walCommits.incrementAndGet();
         long normalizedEntries = Math.max(0, entries);
         walEntries.addAndGet(normalizedEntries);
         walMaxBatchSize.accumulateAndGet(normalizedEntries, Math::max);
     }
+    /** 方法说明：记录 WAL 提交失败次数。 */
     public void walFailed() { walFailures.incrementAndGet(); }
+    /** 方法说明：记录一次 WriteBuffer 刷盘成功。 */
     public void bufferFlushed() { bufferFlushes.incrementAndGet(); }
     /** 方法说明：记录成功刷盘的真实批次条目数，供判断批次是否实际形成。 */
     public void bufferFlushed(long batchSize) {
@@ -87,9 +94,13 @@ public class EngineMetrics {
         bufferBatchEntries.addAndGet(normalizedSize);
         bufferMaxBatchSize.accumulateAndGet(normalizedSize, Math::max);
     }
+    /** 方法说明：记录 WriteBuffer 刷盘失败次数。 */
     public void bufferFlushFailed() { bufferFlushFailures.incrementAndGet(); }
+    /** 方法说明：记录恢复流程重放的日志条目数。 */
     public void recoveryReplayed() { recoveredEntries.incrementAndGet(); }
+    /** 方法说明：记录进入死信队列的条目数。 */
     public void deadLettered() { deadLetters.incrementAndGet(); }
+    /** 方法说明：记录 Token 持久化 CAS 更新冲突次数。 */
     public void casConflict() { casConflicts.incrementAndGet(); }
     /** 方法说明：记录因 WAL/WriteBuffer 高水位而快速拒绝的可重试请求。 */
     public void backpressureRejected() { backpressureRejections.incrementAndGet(); }
@@ -118,6 +129,7 @@ public class EngineMetrics {
     public void requestPostWal(long nanos) { requestPostWal.record(nanos); }
     /** 方法说明：记录 Worker、WAL 和 WriteBuffer 的阶段延迟。 */
     public void workerLatency(long nanos) { workerLatency.record(nanos); }
+    /** 方法说明：记录 WAL 提交阶段延迟。 */
     public void walLatency(long nanos) { walLatency.record(nanos); }
     /** 方法说明：记录 WAL 请求从入队到提交线程开始处理的等待时间。 */
     public void walQueueWait(long nanos) { walQueueWait.record(nanos); }
@@ -154,6 +166,7 @@ public class EngineMetrics {
     public void storageSqlExecution(long nanos) { storageSqlExecution.record(nanos); }
     /** 方法说明：记录事务 COMMIT 调用自身的耗时（redo fsync、提交锁、commit 网络往返）。 */
     public void storageCommit(long nanos) { storageCommitLatency.record(nanos); }
+    /** 方法说明：记录 WriteBuffer 刷盘阶段延迟。 */
     public void writeBufferLatency(long nanos) { writeBufferLatency.record(nanos); }
 
     /** 方法说明：记录路由本地缓存命中，区分是否需要访问 Redis。 */
@@ -234,6 +247,7 @@ public class EngineMetrics {
 
     /** 延迟分位数，单位为纳秒；count 是当前有界窗口中的样本数。 */
     public record Percentiles(long p50Nanos, long p95Nanos, long p99Nanos, int count) {
+        /** 方法说明：返回无样本时的全零延迟分位数。 */
         public static Percentiles empty() { return new Percentiles(0, 0, 0, 0); }
     }
 }

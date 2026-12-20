@@ -111,6 +111,7 @@ public class JobScheduler implements AutoCloseable {
         List<Long> done = new ArrayList<>();
         Map<Integer, List<Long>> retryByAttempt = new TreeMap<>();
         List<Long> abandoned = new ArrayList<>();
+        // 逐任务执行处理器并归类成功/重试/放弃，随后按类别批量更新状态
         for (ScheduledJobEntity job : dueJobs) {
             JobHandler handler = handlers.get(job.getJobType());
             if (handler == null) {

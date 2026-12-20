@@ -261,10 +261,12 @@ class ChangeSetBatchTest {
         return changeSet;
     }
 
+    /** 方法说明：构造仅含启动、当前节点与流转日志的控制面变更集。 */
     private static ChangeSet controlPlaneChangeSet(long instanceId) {
         return controlPlaneChangeSetWithBusinessKey(instanceId, null);
     }
 
+    /** 方法说明：构造携带指定业务键的控制面变更集。 */
     private static ChangeSet controlPlaneChangeSetWithBusinessKey(long instanceId, String businessKey) {
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(instanceId);
@@ -283,6 +285,7 @@ class ChangeSetBatchTest {
     /** 方法说明：让 Sink 在测试中同步执行事务回调，不依赖 Spring 容器或字节码代理。 */
     private static final class ImmediateTransactionTemplate extends TransactionTemplate {
         @Override
+        /** 方法说明：在同步测试事务中直接执行回调，不依赖 Spring 事务代理。 */
         public void executeWithoutResult(Consumer<TransactionStatus> action) {
             action.accept(new SimpleTransactionStatus());
         }
@@ -685,6 +688,7 @@ class ChangeSetBatchTest {
         List<Long> listenerRejectedIds = new ArrayList<>();
         StorageSink recordingSink = new StorageSink() {
             @Override
+            /** 方法说明：记录写入的 LSN，并对指定 LSN 注入业务键冲突异常。 */
             public void write(int shardKey, List<ChangeSet> batch) {
                 for (ChangeSet cs : batch) {
                     if (cs.getLsn() != null && cs.getLsn() == 100L) {
@@ -696,11 +700,13 @@ class ChangeSetBatchTest {
             }
 
             @Override
+            /** 方法说明：将变更集写入死信记录（测试替身）。 */
             public void moveToDeadLetter(ChangeSet changeSet, String detail) {
                 deadLetterLsns.add(changeSet.getLsn());
             }
 
             @Override
+            /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
             public long lastCheckpoint(int shardKey) {
                 return 0;
             }

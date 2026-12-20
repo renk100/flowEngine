@@ -5,6 +5,8 @@ import com.workflow.TestDoubles;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.definition.registry.InMemoryProcessDefinitionRegistry;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.definition.repository.ProcessDefinitionRepository;
+import com.workflow.persistence.entity.ProcessDefinitionEntity;
 import com.workflow.runtime.cache.PendingChangeStore;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.runtime.ownership.ModuloShardOwnership;
@@ -28,6 +30,37 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkflowInstanceServiceTest {
+
+    @Test
+    /** 方法说明：停用状态的流程定义禁止发起新实例，重新启用后恢复发起（已有实例不受影响）。 */
+    void disabledDefinitionCannotStartNewInstanceUntilReEnabled() {
+        ProcessDefinitionRegistry registry = new InMemoryProcessDefinitionRegistry();
+        registry.registerJson("""
+                {"processDefId":400,"version":1,"startNodeKey":"start",
+                 "nodes":[{"key":"start","type":"START","edges":[{"target":"end"}]},
+                  {"key":"end","type":"END","edges":[]}]}
+                """);
+        ProcessDefinitionRepository definitionRepository = TestDoubles.processDefinitionRepository();
+        definitionRepository.save(new ProcessDefinitionEntity(
+                400L, "toggleable", "可启停流程", 1, "start", 2,
+                "{\"nodes\":[]}", 0, LocalDateTime.now(), LocalDateTime.now()));
+        WorkflowInstanceService service = new WorkflowInstanceService(
+                TestDoubles.workflowInstanceRepository(),
+                new AtomicLong(3000L)::incrementAndGet,
+                new AtomicLong(6000L)::incrementAndGet,
+                registry,
+                TestDoubles.executionTokenRepository());
+        service.setProcessDefinitionRepository(definitionRepository);
+
+        ProcessDefinitionDisabledException error = org.junit.jupiter.api.Assertions.assertThrows(
+                ProcessDefinitionDisabledException.class,
+                () -> service.start(new StartWorkflowRequest(400L, 1, 88L, Map.of())));
+        assertTrue(error.getMessage().contains("已停用"), error.getMessage());
+
+        definitionRepository.updateStatus(400L, 1);
+        WorkflowInstanceView started = service.start(new StartWorkflowRequest(400L, 1, 88L, Map.of()));
+        assertEquals("RUNNING", started.status());
+    }
 
     @Test
     /** 方法说明：验证发起流程后可查询实例信息、运行状态、当前节点和 START 流转记录。 */
@@ -125,7 +158,9 @@ class WorkflowInstanceServiceTest {
         // 记录触发：决策单元提交后必须调用异步续跑入口
         AtomicLong triggered = new AtomicLong(-1L);
         service.setCommandSubmitter(new com.workflow.resolver.CommandSubmitter() {
+            /** 方法说明：记录命令提交请求的桩实现，固定返回 true。 */
             @Override public boolean submit(com.workflow.api.dto.Command command) { return true; }
+            /** 方法说明：记录异步续跑触发的实例 ID。 */
             @Override public void triggerAsyncContinuation(Long instanceId) { triggered.set(instanceId); }
         });
         StartWorkflowRequest request = new StartWorkflowRequest(500L, 1, 88L, Map.of());
@@ -173,7 +208,9 @@ class WorkflowInstanceServiceTest {
                 null);
         AtomicLong triggered = new AtomicLong(-1L);
         service.setCommandSubmitter(new com.workflow.resolver.CommandSubmitter() {
+            /** 方法说明：记录命令提交请求的桩实现，固定返回 true。 */
             @Override public boolean submit(com.workflow.api.dto.Command command) { return true; }
+            /** 方法说明：记录异步续跑触发的实例 ID（同步模式不应被调用）。 */
             @Override public void triggerAsyncContinuation(Long instanceId) { triggered.set(instanceId); }
         });
         StartWorkflowRequest request = new StartWorkflowRequest(501L, 1, 88L, Map.of());
@@ -331,14 +368,20 @@ class WorkflowInstanceServiceTest {
                 1001L, 700L, 1, 9001L, "RUNNING", 88L, Map.of(),
                 java.time.LocalDateTime.now(), null);
         WorkflowInstanceRepository repo = new WorkflowInstanceRepository() {
+            /** 方法说明：保存实例的空实现。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { }
+            /** 方法说明：保存当前节点的空实现。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
             @Override public void appendRecord(WorkflowRecordView record) { }
+            /** 方法说明：按实例 ID 返回固定的 RUNNING 实例视图。 */
             @Override public java.util.Optional<WorkflowInstanceView> findById(Long instanceId) {
                 return java.util.Optional.of(staleRunning);
             }
+            /** 方法说明：返回当前节点空列表的桩实现。 */
             @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            /** 方法说明：返回流转记录空列表的桩实现。 */
             @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
+            /** 方法说明：查询前驱逐 pendingStore 以模拟刷盘，并返回旧 RUNNING 实例列表。 */
             @Override public List<WorkflowInstanceView> findByProcessDefId(Long processDefId) {
                 pendingStore.evict(1001L, 100L);
                 return List.of(staleRunning);
@@ -497,16 +540,21 @@ class WorkflowInstanceServiceTest {
 
             com.workflow.runtime.cache.ExecutionTokenCache throwingTokenCache =
                     new com.workflow.runtime.cache.ExecutionTokenCache() {
+                        /** 方法说明：写入 L1 Token 缓存时抛出模拟异常。 */
                         @Override public void put(com.workflow.runtime.model.ExecutionToken token) {
                             throw new RuntimeException("simulated L1 token cache failure");
                         }
+                        /** 方法说明：按 key 写入 L1 Token 缓存时抛出模拟异常。 */
                         @Override public void put(long key, com.workflow.runtime.model.ExecutionToken token) {
                             throw new RuntimeException("simulated L1 token cache failure");
                         }
+                        /** 方法说明：从 L1 Token 缓存读取 Token，桩实现固定返回空。 */
                         @Override public java.util.Optional<com.workflow.runtime.model.ExecutionToken> get(long tokenId) {
                             return java.util.Optional.empty();
                         }
+                        /** 方法说明：移除 Token 缓存的空实现。 */
                         @Override public void remove(long tokenId) { }
+                        /** 方法说明：返回 L1 Token 缓存大小的桩实现，固定返回 0。 */
                         @Override public int size() { return 0; }
                     };
 
@@ -525,13 +573,17 @@ class WorkflowInstanceServiceTest {
                     throwingTokenCache);
             service.setNodeStateContainerManager(new com.workflow.runtime.cache.NodeStateContainerManager(10));
             service.setRouteIndex(new com.workflow.resolver.RouteIndex() {
+                /** 方法说明：查询任务路由的桩实现，固定返回空。 */
                 @Override public java.util.Optional<com.workflow.resolver.RouteInfo> getTaskRoute(Long taskId) {
                     return java.util.Optional.empty();
                 }
+                /** 方法说明：写入任务路由时抛出模拟异常。 */
                 @Override public void putTaskRoute(Long taskId, com.workflow.resolver.RouteInfo routeInfo) {
                     throw new RuntimeException("simulated route index failure");
                 }
+                /** 方法说明：查询活跃节点的桩实现，固定返回空列表。 */
                 @Override public java.util.List<Long> getActiveNodes(Long instanceId) { return java.util.List.of(); }
+                /** 方法说明：写入活跃节点的空实现。 */
                 @Override public void putActiveNode(Long instanceId, Long nodeId) { }
             });
 
@@ -748,22 +800,27 @@ class WorkflowInstanceServiceTest {
                   {"key":"end","type":"END","edges":[]}]}
                 """);
         com.workflow.infra.idempotent.IdempotencyStore brokenStore = new com.workflow.infra.idempotent.IdempotencyStore() {
+            /** 方法说明：模拟 Redis 查询异常（直接抛出 IllegalStateException）。 */
             @Override
             public java.util.Optional<com.workflow.infra.idempotent.IdempotencyRecord> get(String commandId) {
                 throw new IllegalStateException("redis down");
             }
+            /** 方法说明：模拟 Redis 写入异常（直接抛出 IllegalStateException）。 */
             @Override
             public boolean putProcessingIfAbsent(String commandId, String payloadHash, java.time.Duration ttl) {
                 throw new IllegalStateException("redis down");
             }
+            /** 方法说明：模拟 Redis 标记成功异常（直接抛出 IllegalStateException）。 */
             @Override
             public void markSucceeded(String commandId, String payloadHash, com.workflow.api.dto.ApiResponse<?> response, java.time.Duration ttl) {
                 throw new IllegalStateException("redis down");
             }
+            /** 方法说明：模拟 Redis 标记失败异常（直接抛出 IllegalStateException）。 */
             @Override
             public void markFailed(String commandId, String payloadHash, com.workflow.api.dto.ApiResponse<?> response, java.time.Duration ttl) {
                 throw new IllegalStateException("redis down");
             }
+            /** 方法说明：模拟 Redis 删除异常（直接抛出 IllegalStateException）。 */
             @Override
             public void delete(String commandId) {
                 throw new IllegalStateException("redis down");
@@ -801,15 +858,21 @@ class WorkflowInstanceServiceTest {
         var delegateRepo = TestDoubles.workflowInstanceRepository();
         java.util.concurrent.atomic.AtomicInteger dbFindCalls = new java.util.concurrent.atomic.AtomicInteger();
         WorkflowInstanceRepository countingRepo = new WorkflowInstanceRepository() {
+            /** 方法说明：委托底层仓库保存实例并同时用于统计查询。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { delegateRepo.saveInstance(instance); }
+            /** 方法说明：委托底层仓库保存当前节点。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { delegateRepo.saveCurrentNode(currentNode); }
             @Override public void appendRecord(WorkflowRecordView record) { delegateRepo.appendRecord(record); }
+            /** 方法说明：委托底层仓库按实例 ID 查询。 */
             @Override public java.util.Optional<WorkflowInstanceView> findById(Long id) { return delegateRepo.findById(id); }
+            /** 方法说明：统计查询次数并委托底层仓库按 businessKey 查询。 */
             @Override public java.util.Optional<WorkflowInstanceView> findByBusinessKey(String key) {
                 dbFindCalls.incrementAndGet();
                 return delegateRepo.findByBusinessKey(key);
             }
+            /** 方法说明：委托底层仓库查询当前节点列表。 */
             @Override public java.util.List<CurrentNodeView> findCurrentNodes(Long id) { return delegateRepo.findCurrentNodes(id); }
+            /** 方法说明：委托底层仓库查询流转记录列表。 */
             @Override public java.util.List<WorkflowRecordView> findRecords(Long id) { return delegateRepo.findRecords(id); }
         };
 
@@ -836,12 +899,18 @@ class WorkflowInstanceServiceTest {
         LocalDateTime first = LocalDateTime.of(2026, 11, 1, 9, 0);
         LocalDateTime last = LocalDateTime.of(2026, 11, 20, 18, 0);
         WorkflowInstanceRepository repo = new WorkflowInstanceRepository() {
+            /** 方法说明：保存实例的空实现。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { }
+            /** 方法说明：保存当前节点的空实现。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
             @Override public void appendRecord(WorkflowRecordView record) { }
+            /** 方法说明：按实例 ID 查询的桩实现，固定返回空。 */
             @Override public Optional<WorkflowInstanceView> findById(Long instanceId) { return Optional.empty(); }
+            /** 方法说明：返回当前节点空列表的桩实现。 */
             @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            /** 方法说明：返回流转记录空列表的桩实现。 */
             @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
+            /** 方法说明：返回预设的节点流转边访问统计，并校验查询参数。 */
             @Override public List<DefinitionTrajectoryView.EdgeVisit> findTrajectoryEdges(
                     Long processDefId, int instanceLimit) {
                 assertEquals(200, instanceLimit);
@@ -852,6 +921,7 @@ class WorkflowInstanceServiceTest {
                         new DefinitionTrajectoryView.EdgeVisit("approve", "end", 3),
                         new DefinitionTrajectoryView.EdgeVisit("approve", "start", 2));
             }
+            /** 方法说明：返回预设的轨迹汇总统计。 */
             @Override public DefinitionTrajectoryView.Summary findTrajectorySummary(
                     Long processDefId, int instanceLimit) {
                 return new DefinitionTrajectoryView.Summary(5, 15, first, last);
@@ -879,18 +949,25 @@ class WorkflowInstanceServiceTest {
     void trajectorySplitsLegacyCommaJoinedForkEdges() {
         LocalDateTime now = LocalDateTime.of(2026, 11, 27, 8, 0);
         WorkflowInstanceRepository repo = new WorkflowInstanceRepository() {
+            /** 方法说明：保存实例的空实现。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { }
+            /** 方法说明：保存当前节点的空实现。 */
             @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
             @Override public void appendRecord(WorkflowRecordView record) { }
+            /** 方法说明：按实例 ID 查询的桩实现，固定返回空。 */
             @Override public Optional<WorkflowInstanceView> findById(Long instanceId) { return Optional.empty(); }
+            /** 方法说明：返回当前节点空列表的桩实现。 */
             @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            /** 方法说明：返回流转记录空列表的桩实现。 */
             @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
+            /** 方法说明：返回含历史逗号拼接目标节点的流转边记录。 */
             @Override public List<DefinitionTrajectoryView.EdgeVisit> findTrajectoryEdges(
                     Long processDefId, int instanceLimit) {
                 return List.of(
                         new DefinitionTrajectoryView.EdgeVisit("parallelGw", "finance,hr", 3),
                         new DefinitionTrajectoryView.EdgeVisit("parallelGw", "finance", 2));
             }
+            /** 方法说明：返回预设的轨迹汇总统计。 */
             @Override public DefinitionTrajectoryView.Summary findTrajectorySummary(
                     Long processDefId, int instanceLimit) {
                 return new DefinitionTrajectoryView.Summary(5, 5, now, now);
@@ -944,11 +1021,13 @@ class WorkflowInstanceServiceTest {
     }
 
     private static final class TestWalRepository implements WalRepository {
+        /** 方法说明：返回与批次数量对应的连续 LSN 列表，模拟 WAL 批量追加。 */
         @Override
         public java.util.List<Long> appendBatch(int shardKey, java.util.List<com.workflow.changeset.ChangeSet> batch) {
             return java.util.stream.LongStream.range(1, batch.size() + 1L).boxed().toList();
         }
 
+        /** 方法说明：返回未刷盘 WAL 记录的空列表替身。 */
         @Override
         public java.util.List<com.workflow.wal.WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
             return java.util.List.of();
@@ -956,8 +1035,11 @@ class WorkflowInstanceServiceTest {
     }
 
     private static final class NoopStorageSink implements StorageSink {
+        /** 方法说明：写入存储的空实现，只测 WAL 确认后的控制面路径。 */
         @Override public void write(int shardKey, java.util.List<com.workflow.changeset.ChangeSet> batch) { }
+        /** 方法说明：死信处理的空实现。 */
         @Override public void moveToDeadLetter(com.workflow.changeset.ChangeSet changeSet, String detail) { }
+        /** 方法说明：返回分片检查点占位值 0。 */
         @Override public long lastCheckpoint(int shardKey) { return 0; }
     }
 }

@@ -16,7 +16,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.Objects;
+import com.workflow.instance.WorkflowInstanceNotFoundException;
+import com.workflow.resolver.AmbiguousTargetException;
+import com.workflow.runtime.kernel.LoopGuardExceededException;
+import com.workflow.runtime.kernel.WorkflowInstanceTerminalException;
+import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
 import com.workflow.runtime.ownership.InstanceNotLocalException;
+import com.workflow.runtime.recall.RecallNotAllowedException;
 
 
 /**
@@ -375,6 +381,7 @@ public class SerialShardExecutor implements AutoCloseable {
          */
         private int consecutiveCount;
 
+        /** 方法说明：创建指定分片与队列容量的串行分片执行状态。 */
         private SerialShard(int shardKey, int capacity) {
             this.shardKey = shardKey;
             this.queue = new ArrayBlockingQueue<>(capacity);
@@ -529,8 +536,16 @@ public class SerialShardExecutor implements AutoCloseable {
                         // future 标记异常 → HTTP 线程 join() 时收到异常 → guard 捕获 → 返回错误码
                         // 注意：这里不会影响同队列的其他命令——下一轮 drainOne 正常执行
                         task.result().completeExceptionally(error);
-                        log.warn("分片命令执行失败 shardKey={} commandId={}", shardKey,
-                                task.command().getCommandId(), error);
+                        if (isExpectedBusinessRejection(error)) {
+                            // 预期业务拒绝（终态、参数非法、权限拒绝、路由冲突等）：单行无堆栈 WARN，保留排查键但不刷屏
+                            log.warn("分片命令业务拒绝 shardKey={} commandId={} type={} reason={}",
+                                    shardKey, task.command().getCommandId(),
+                                    error.getClass().getSimpleName(), error.getMessage());
+                        } else {
+                            // 系统级或未预期异常：保留完整堆栈以便根因定位
+                            log.warn("分片命令执行异常 shardKey={} commandId={}", shardKey,
+                                    task.command().getCommandId(), error);
+                        }
                     } finally {
                         metrics.workerLatency(System.nanoTime() - started);
                     }
@@ -616,5 +631,21 @@ public class SerialShardExecutor implements AutoCloseable {
             return true;
         }
 
+    }
+
+    /**
+     * 方法说明：判定异常是否属于预期内的业务拒绝（终态/参数/权限/路由冲突等）。
+     * <p>此类异常仅记录单行无堆栈 WARN，既保留 {@code shardKey/commandId/type/reason} 供排障，又避免批量审批时堆栈刷屏。</p>
+     */
+    private static boolean isExpectedBusinessRejection(Throwable error) {
+        return error instanceof WorkflowNodeTerminalException
+                || error instanceof WorkflowInstanceTerminalException
+                || error instanceof IllegalArgumentException
+                || error instanceof SecurityException
+                || error instanceof RecallNotAllowedException
+                || error instanceof AmbiguousTargetException
+                || error instanceof InstanceNotLocalException
+                || error instanceof WorkflowInstanceNotFoundException
+                || error instanceof LoopGuardExceededException;
     }
 }

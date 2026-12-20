@@ -115,8 +115,11 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
             if (metrics != null) metrics.routeRemoteRead();
             remote = delegate.getTaskRoute(taskId);
         } catch (RuntimeException error) {
+            // 路由索引是可重建派生数据：远端不可用时降级为空，由解析器回源数据库，避免单点故障导致审批 500
             if (metrics != null) metrics.routeFailure();
-            throw error;
+            log.debug("路由索引远端任务路由读取失败，回退数据库兜底 taskId={} error={}",
+                    taskId, error.getMessage());
+            return Optional.empty();
         }
         remote.ifPresent(route -> taskRoutes.put(taskId, route));
         return remote;
@@ -148,8 +151,11 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
             if (metrics != null) metrics.routeRemoteRead();
             remote = delegate.getActiveNodes(instanceId);
         } catch (RuntimeException error) {
+            // 远端不可用时降级为空集合，调用方（解析器/查询接口）按既有逻辑回源数据库
             if (metrics != null) metrics.routeFailure();
-            throw error;
+            log.debug("路由索引远端活动节点读取失败，回退数据库兜底 instanceId={} error={}",
+                    instanceId, error.getMessage());
+            return List.of();
         }
         if (remote != null && !remote.isEmpty()) {
             activeNodes.put(instanceId, List.copyOf(remote));
@@ -350,10 +356,12 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
 
     private sealed interface RouteUpdate permits TaskRouteUpdate, TaskRouteRemoveUpdate, ActiveNodeUpdate,
             ActiveNodeRemoveUpdate, ActiveNodesClearUpdate {
+        /** 方法说明：把本次路由更新应用到指定索引实现。 */
         void apply(RouteIndex delegate);
     }
 
     private record TaskRouteUpdate(Long taskId, RouteInfo routeInfo) implements RouteUpdate {
+        /** 方法说明：将任务路由写入底层索引。 */
         @Override
         public void apply(RouteIndex delegate) {
             delegate.putTaskRoute(taskId, routeInfo);
@@ -361,6 +369,7 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
     }
 
     private record TaskRouteRemoveUpdate(Long taskId) implements RouteUpdate {
+        /** 方法说明：从底层索引移除任务路由。 */
         @Override
         public void apply(RouteIndex delegate) {
             delegate.removeTaskRoute(taskId);
@@ -368,6 +377,7 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
     }
 
     private record ActiveNodeUpdate(Long instanceId, Long nodeId) implements RouteUpdate {
+        /** 方法说明：向底层索引写入实例当前活跃节点。 */
         @Override
         public void apply(RouteIndex delegate) {
             delegate.putActiveNode(instanceId, nodeId);
@@ -375,6 +385,7 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
     }
 
     private record ActiveNodeRemoveUpdate(Long instanceId, Long nodeId) implements RouteUpdate {
+        /** 方法说明：从底层索引移除实例指定活跃节点。 */
         @Override
         public void apply(RouteIndex delegate) {
             delegate.removeActiveNode(instanceId, nodeId);
@@ -382,6 +393,7 @@ public final class AsyncRouteIndex implements RouteIndex, AutoCloseable {
     }
 
     private record ActiveNodesClearUpdate(Long instanceId) implements RouteUpdate {
+        /** 方法说明：清空底层索引中该实例的全部活跃节点。 */
         @Override
         public void apply(RouteIndex delegate) {
             delegate.clearActiveNodes(instanceId);

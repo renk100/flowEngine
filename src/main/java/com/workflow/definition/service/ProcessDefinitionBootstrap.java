@@ -68,6 +68,7 @@ public class ProcessDefinitionBootstrap implements ApplicationRunner {
                         entity.getKeyName(), entity.getVersion(),
                         compiled.startNodeKey(), compiled.graph().nodes().size());
             } catch (Exception error) {
+                // 单个历史定义编译或注册失败不影响其他定义，记录错误后继续加载
                 failed++;
                 log.error("启动引导：注册失败 keyName={} version={} error={}",
                         entity.getKeyName(), entity.getVersion(), error.getMessage(), error);

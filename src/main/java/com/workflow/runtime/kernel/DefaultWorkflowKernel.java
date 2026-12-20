@@ -17,8 +17,10 @@ import com.workflow.changeset.TransitionLogChange;
 import com.workflow.common.enums.NodeStatus;
 import com.workflow.common.enums.TransitionMode;
 import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.Edge;
 import com.workflow.definition.model.JoinDependency;
 import com.workflow.runtime.token.DefaultExecutionTokenManager;
+import com.workflow.runtime.token.ExecutionTokenRepository;
 import com.workflow.runtime.token.ForkResult;
 import com.workflow.runtime.token.ExecutionTokenManager;
 import com.workflow.runtime.model.ExecutionToken;
@@ -31,11 +33,15 @@ import com.workflow.runtime.node.NodeExecutionResult;
 import com.workflow.runtime.node.NodeExecutor;
 import com.workflow.runtime.node.NodeExecutorResolver;
 import com.workflow.runtime.node.RouteTableReader;
+import com.workflow.runtime.node.RuntimeExecutionOverrides;
 import com.workflow.runtime.state.NodeState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -118,6 +124,15 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
      * 不是事实来源。</p>
      */
     private final Map<Long, ForkGroupInfo> forkGroups = new ConcurrentHashMap<>();
+    /**
+     * 网关 fork 组元数据：fork 父 Token ID → 外层父 Token ID、网关节点 key、派生分支目标与子 Token ID。
+     *
+     * <p>用途有二：① 嵌套 Fork-Join 收敛时将合并 Token 重新挂回外层父 Token，并终态化内层锚点 Token；
+     * ② 分支经过单分支 Join（如排他/单命中包容汇聚）时校验可达分支数，避免误抢外层 fork 组造成死锁。</p>
+     */
+    private final Map<Long, ForkMeta> forkMetaByTokenId = new ConcurrentHashMap<>();
+    /** 可选：Token 仓库，用于在进程重启或未预热时兜底反查 fork 锚点 Token 的外层父 ID 与所在节点。 */
+    private volatile ExecutionTokenRepository executionTokenRepository;
     /** Join 半汇聚最近更新时间：按 key 单独老化（7 天），避免误清长审批流程中的未收敛到达记录。 */
     private final Map<String, Long> joinArrivalUpdatedAt = new ConcurrentHashMap<>();
     /** 半汇聚超时回收阈值（7 天，与 fork_group_state 保留窗口对齐）。 */
@@ -481,6 +496,11 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
         if (instanceTerminated(sink)) {
             return withSinks(result, sink, forkedSink);
         }
+        // sourceNodeKey：记录当前步 dispatch 之前的节点，用于 applyLoopGuard 区分“同节点自环”与“跨节点流转”
+        String sourceNodeKey = command.token().currentNodeKey();
+        // chainNodeVisits：记录本条自动调度链内各节点访问次数，用于拦截多节点自动环（A -> B -> A）
+        Map<String, Integer> chainNodeVisits = new HashMap<>();
+        chainNodeVisits.put(sourceNodeKey, 1);
         for (int depth = 0; depth < budget; depth++) {
             // ① 派生优先：把 fork 出的子 Token 交给 scheduleFork，剩余预算 = budget - depth
             if (!result.forkedTokens().isEmpty()) {
@@ -490,12 +510,12 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
             if (!shouldAutoFollow(result)) {
                 break;
             }
-            // ③ 推进一步：loopGuard 在"离开节点前"计次（防自环死循环）→
+            // ③ 推进一步：loopGuard 仅对真实自环/单链重复回流计次，跨不同普通节点不累加 →
             //    构造下一信封并叠加未落库变量（审批改量 + 同链路网关按新值路由的关键）
             KernelSignal primary = result.signals().getFirst();
-            ExecutionToken guarded = applyLoopGuard(result.token(), command.compiledDefinition());
+            ExecutionToken guarded = applyLoopGuard(sourceNodeKey, result.token(), command.compiledDefinition(), chainNodeVisits);
             NodeExecutionCommand nextCommand = mergePendingFormVariables(
-                    buildNextCommand(guarded, primary, command), result.changeSet());
+                    buildNextCommand(guarded, primary, command), sink);
             if (nextCommand == null) {
                 // 死链兜底（MOVE 目标为空，几乎不可达）：携带 loopGuard 更新后的快照停止
                 result = withToken(result, guarded);
@@ -503,7 +523,8 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
                 break;
             }
             log.debug("Kernel schedule 自动流转 depth={} nodeKey={} -> nextNodeKey={}",
-                    depth, result.token().currentNodeKey(), primary.targetNodeKey());
+                    depth, sourceNodeKey, primary.targetNodeKey());
+            sourceNodeKey = nextCommand.token().currentNodeKey();
             result = dispatch(nextCommand);
             sink.merge(result.changeSet());
             if (instanceTerminated(sink)) {
@@ -595,8 +616,8 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
                 continue;
             }
             NodeExecutionCommand childCommand = buildBranchCommand(child, command);
-            // 与主链路一致：派生分支也叠加本批次未落库的新变量，保证分支内网关/条件用最新变量帧
-            childCommand = mergePendingFormVariables(childCommand, result.changeSet());
+            // 与主链路一致：派生分支也叠加本调度链累计的未落库变量与动态指派，保证分支内网关/条件/审批人用最新状态
+            childCommand = mergePendingFormVariables(childCommand, sink);
             KernelResult childResult = scheduleBranch(childCommand, sink, new ArrayList<>(), childBudget);
             // 子分支调度可能产生自己的父 Token（SPAWN_SCOPE 的宿主分支 Token），
             // 必须收集进快照，否则子流程完成后 prepareParentScopeUpdate 找不到父 Token。
@@ -640,36 +661,55 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
                 List.of(),
                 previous.variables(),
                 previous.compiledDefinition(),
-                previous.nodeDefinitionProvider());
+                previous.nodeDefinitionProvider(),
+                previous.overrides());
     }
 
     /**
      * 方法说明：按编译制品限制自动循环次数，防止坏流程定义耗尽 Worker。
      *
-     * 为什么 loopCounter 在"离开节点"时计数且普通节点清零：
-     * loopGuard 的语义是"这个节点在一条连续自动链里最多转几圈"（自环场景）。
-     * 计数器放在 Token 上、离开普通节点时归零，是为了防止把"不同时间的多次经过"
-     * 误算成循环（历史 bug：默认 guard=2 导致普通节点也被限次，见 README 5.5）。
-     * 只有 guard>0 的自环节点才真正累计，超过即抛 WF-2201（编译期要求自环必须声明 guard）。
+     * <p>为什么必须区分 {@code sourceNodeKey == targetNodeKey}（自环）与跨节点推进：</p>
+     * <ul>
+     *   <li>同节点自环（{@code source == target}）：沿用持久化在 Token 上的 {@code loopCounter} 累加，
+     *       既防自动自环死循环，也支持审批节点跨多次人工命令自环限次；超过 {@code guard} 抛 WF-2201。</li>
+     *   <li>跨节点移动（{@code source != target}）：历史定义可能给连续多个普通节点都写入了默认
+     *       {@code loopGuard > 0}，线性流转绝不能跨节点累加 {@code loopCounter}；仅通过单链访问表
+     *       {@code chainNodeVisits} 拦截同一自动调度链内的多节点环（{@code visitCount - 1 > guard}），
+     *       并将 {@code token.loopCounter} 清零（顺便自愈存量被旧 Bug 污染的在途实例）。</li>
+     * </ul>
      */
-    private ExecutionToken applyLoopGuard(ExecutionToken token, CompiledDefinition commandDefinition) {
+    private ExecutionToken applyLoopGuard(String sourceNodeKey, ExecutionToken token,
+                                          CompiledDefinition commandDefinition,
+                                          Map<String, Integer> chainNodeVisits) {
+        String targetNodeKey = token.currentNodeKey();
         int guard = 0;
         CompiledDefinition definition = commandDefinition != null ? commandDefinition : compiledDefinition;
         if (definition != null) {
-            guard = definition.graph().node(token.currentNodeKey())
+            guard = definition.graph().node(targetNodeKey)
                     .map(node -> node.loopGuard()).orElse(0);
         }
         if (guard <= 0) {
             // 非自环节点：loopCounter 本就是 0 时直接复用原快照，避免每次自动流转都 new 一个 record
             return token.loopCounter() == 0 ? token : token.withLoopCounter(0);
         }
-        int nextCount = token.loopCounter() + 1;
-        if (nextCount > guard) {
+        boolean isSelfLoop = targetNodeKey != null && targetNodeKey.equals(sourceNodeKey);
+        if (isSelfLoop) {
+            int nextCount = token.loopCounter() + 1;
+            if (nextCount > guard) {
+                throw new LoopGuardExceededException(
+                        "loop guard exceeded nodeKey=" + targetNodeKey
+                                + " tokenId=" + token.tokenId() + " guard=" + guard);
+            }
+            return token.withLoopCounter(nextCount);
+        }
+        // 跨节点推进：按单条自动调度链内的重复访问次数校验多节点自动环（首访不计入回流次数）
+        int visitCount = chainNodeVisits.merge(targetNodeKey, 1, Integer::sum);
+        if (visitCount - 1 > guard) {
             throw new LoopGuardExceededException(
-                    "loop guard exceeded nodeKey=" + token.currentNodeKey()
+                    "loop guard exceeded nodeKey=" + targetNodeKey
                             + " tokenId=" + token.tokenId() + " guard=" + guard);
         }
-        return token.withLoopCounter(nextCount);
+        return token.loopCounter() == 0 ? token : token.withLoopCounter(0);
     }
 
     /**
@@ -686,14 +726,25 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
             return null;
         }
         Map<String, FormVariableChange> formVarChanges = changeSet.getFormVarChanges();
-        if (formVarChanges.isEmpty()) {
+        String startNodeKey = nextCommand.compiledDefinition() == null
+                ? null : nextCommand.compiledDefinition().startNodeKey();
+        RuntimeExecutionOverrides mergedOverrides = nextCommand.overrides().withMergedChanges(
+                changeSet, nextCommand.token().tokenId(), nextCommand.token().currentNodeKey(), startNodeKey);
+        boolean varsChanged = !formVarChanges.isEmpty();
+        boolean overridesChanged = mergedOverrides != nextCommand.overrides();
+        if (!varsChanged && !overridesChanged) {
             return nextCommand;
         }
-        Map<String, Object> mergedVariables = new HashMap<>(nextCommand.variables());
-        formVarChanges.forEach((key, change) -> mergedVariables.put(key, change.newValue()));
+        Map<String, Object> mergedVariables = nextCommand.variables();
+        if (varsChanged) {
+            mergedVariables = new HashMap<>(nextCommand.variables());
+            final Map<String, Object> target = mergedVariables;
+            formVarChanges.forEach((key, change) -> target.put(key, change.newValue()));
+        }
         return new NodeExecutionCommand(
                 nextCommand.token(), nextCommand.nodeState(), nextCommand.commands(),
-                mergedVariables, nextCommand.compiledDefinition(), nextCommand.nodeDefinitionProvider());
+                mergedVariables, nextCommand.compiledDefinition(), nextCommand.nodeDefinitionProvider(),
+                mergedOverrides);
     }
 
     /**
@@ -752,12 +803,19 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
                     // join 到达时从子分支的父 Token ID 反查。普通扇出/多实例 scope 不登记（expectedJoinCount=0）。
                     if (signal.expectedJoinCount() > 0) {
                         forkGroups.put(token.tokenId(), new ForkGroupInfo(signal.expectedJoinCount(), 0));
+                        List<Long> childIds = children.stream().map(ExecutionToken::tokenId).toList();
+                        forkMetaByTokenId.put(token.tokenId(), new ForkMeta(
+                                token.parentTokenId(),
+                                token.currentNodeKey(),
+                                signal.forkTargetNodeKeys() == null ? List.of() : List.copyOf(signal.forkTargetNodeKeys()),
+                                childIds));
                         // 与 Token 快照同一 ChangeSet 落库：重启后 Join 仍能拿到实际派生分支数，
                         // 不能退回编译期静态入边数（条件分支未命中会永久等不满）。
                         nodeResult.changeSet().addForkGroupChange(new ForkGroupChange(
                                 instanceId, token.tokenId(), signal.expectedJoinCount(), 0));
-                        log.debug("Kernel 网关 Fork 登记 forkGroupId={} expectedCount={}",
-                                token.tokenId(), signal.expectedJoinCount());
+                        log.debug("Kernel 网关 Fork 登记 forkGroupId={} outerParentId={} nodeKey={} expectedCount={}",
+                                token.tokenId(), token.parentTokenId(), token.currentNodeKey(),
+                                signal.expectedJoinCount());
                     }
                     // 当前 Token 继续担任"第一个分支"，其余分支进 forkedChildren
                     // 交给 scheduleFork 递归激活——这是并行语义：所有分支必须同时活跃。
@@ -780,16 +838,16 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
             } else if (signal.type() == KernelSignal.SignalType.JOIN) {
                 token = applyJoin(token, signal, command, nodeResult.changeSet());
                 String joinKey = instanceId + ":" + signal.targetNodeKey();
-                // 汇聚已收敛（半汇聚集合被清空）→ Token 移到 Join 下一跳并转 MOVE 信号继续自动流转，
-                // 否则 merge 产物停在 Join 节点，流程永久挂起
-                if (!joinArrivals.containsKey(joinKey) || completedJoins.contains(joinKey)) {
+                // 汇聚已完成收敛或判定为单分支直通（均非 WAITING）→ 移到 Join 下一跳并转 MOVE 信号继续自动流转，
+                // 否则 merge 产物停在 Join 节点或直通分支无法穿过，流程永久挂起
+                if (token.tokenState() != TokenState.WAITING) {
                     String nextNodeKey = nextAfterJoin(signal.targetNodeKey(), command);
                     if (nextNodeKey != null && !nextNodeKey.isBlank()) {
                         token = token.moveTo(nextNodeKey);
                         // Join 信号自身 chainDepth=0，汇聚后至少留 1 步让 Token 激活下一节点
                         effectiveSignals.set(i, KernelSignal.moveTo(nextNodeKey,
                                 Math.max(signal.chainDepth(), 1)));
-                        log.debug("Kernel Join 汇聚完成 joinKey={} 继续流转 -> nextNodeKey={}",
+                        log.debug("Kernel Join 推进完成 joinKey={} 继续流转 -> nextNodeKey={}",
                                 joinKey, nextNodeKey);
                     }
                 }
@@ -851,6 +909,21 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
         long instanceId = command.nodeState().getInstanceId();
         // Join key 必须带实例维度，避免不同实例的汇聚互相污染
         String joinKey = instanceId + ":" + signal.targetNodeKey();
+        ForkGroupInfo forkGroup = forkGroupFor(token);
+        Long forkTokenId = token.parentTokenId();
+        ForkMeta meta = forkGroup == null ? null : resolveForkMeta(forkTokenId);
+        // 拓扑校验：仅当当前分支确实可到达该 Join、且同一 fork 组内其余分支均不可到达该 Join
+        // （即 reachable == 1 且当前分支自身可达，如排他分支或仅命中 1 路的包容网关对应的内部 Join）时，
+        // 说明该 Join 并非属于 forkTokenId 的汇聚点，应直接放行当前 Token（保留其 parentTokenId 归属外层 fork）。
+        // 对于因路由表缺失（如精简测试图未画 p2->join）导致的 reachable == 1，不得误直通。
+        if (forkGroup != null && meta != null
+                && isStrictSingleBranchInnerJoin(meta, signal.targetNodeKey(), command)) {
+            log.debug("Kernel Join 单分支直通 joinKey={} forkTokenId={} tokenId={}",
+                    joinKey, forkTokenId, token.tokenId());
+            return token.tokenState() == TokenState.WAITING
+                    ? token.withTokenState(TokenState.ACTIVE)
+                    : token;
+        }
         int required = resolveRequiredJoinCount(token, signal, command);
         Set<Long> arrived = joinArrivals.computeIfAbsent(joinKey, k -> ConcurrentHashMap.newKeySet());
         arrived.add(token.tokenId());
@@ -858,22 +931,22 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
         // 持久化到达事件，供崩溃恢复重建半汇聚状态
         changeSet.getJoinArrivals().add(new JoinArrivalChange(instanceId, signal.targetNodeKey(), token.tokenId()));
 
-        log.debug("Kernel Join 到达 joinKey={} arrived={} required={} tokenId={}",
-                joinKey, arrived.size(), required, token.tokenId());
+        log.debug("Kernel Join 到达 joinKey={} arrived={} required={} tokenId={} forkTokenId={}",
+                joinKey, arrived.size(), required, token.tokenId(), forkTokenId);
 
         if (arrived.size() >= required) {
-            log.debug("Kernel Join 满足阈值，开始汇聚 joinKey={} arrived={}", joinKey, arrived.size());
+            log.debug("Kernel Join 满足阈值，开始汇聚 joinKey={} arrived={} forkTokenId={}",
+                    joinKey, arrived.size(), forkTokenId);
             joinArrivals.remove(joinKey);
             joinArrivalUpdatedAt.remove(joinKey);
-            ForkGroupInfo forkGroup = forkGroupFor(token);
             if (forkGroup != null) {
                 // 网关 fork 组：记录该汇聚已收齐，后续回签/跳转重走的分支到达直接穿过
                 completedJoins.add(joinKey);
-                // 收敛后配额不再需要：内存立即移除、持久化行随同一 ChangeSet 删除，
+                // 收敛后配额与元数据不再需要：内存立即移除、持久化行随同一 ChangeSet 删除，
                 // 表只保留在途 fork 组。后续重走分支由 completedJoins 直接放行。
-                Long forkTokenId = token.parentTokenId();
                 if (forkTokenId != null) {
                     forkGroups.remove(forkTokenId);
+                    forkMetaByTokenId.remove(forkTokenId);
                     changeSet.addForkGroupRemoval(new ForkGroupRemoval(instanceId, forkTokenId));
                 }
             }
@@ -889,22 +962,52 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
             for (Long id : arrived) {
                 ExecutionToken arrivedToken = token.tokenId() == id
                         ? token
-                        : ExecutionToken.child(id, token.parentTokenId() != null ? token.parentTokenId() : id,
+                        : ExecutionToken.child(id, forkTokenId != null ? forkTokenId : id,
                                 signal.targetNodeKey(), token.scopeType(),
                                 token.processDefId(), token.definitionVersion());
                 toMerge.add(arrivedToken);
             }
             // 参与汇聚的原始分支 Token 全部终态化（快照随同一 ChangeSet 落库）：
-            // merge 只创建合并产物，若不终态原 Token，root 父 Token会永远等待永不完成的旧分支。
+            // merge 只创建合并产物，若不终态原 Token，root 父 Token 会永远等待永不完成的旧分支。
             for (Long id : arrived) {
                 ExecutionToken completedToken = ExecutionToken.child(
-                                id, token.parentTokenId() != null ? token.parentTokenId() : id,
+                                id, forkTokenId != null ? forkTokenId : id,
                                 signal.targetNodeKey(), token.scopeType(),
                                 token.processDefId(), token.definitionVersion())
                         .withTokenState(TokenState.COMPLETED);
                 changeSet.addTokenSnapshot(completedToken);
             }
-            return executionTokenManager.merge(toMerge, signal.targetNodeKey());
+            ExecutionToken merged = executionTokenManager.merge(toMerge, signal.targetNodeKey());
+            // 嵌套 Fork-Join 关键修复：内层汇聚完成后，合并产物必须重新挂回外层父 Token，
+            // 否则后续进入外层 Join 时会因内层 forkGroup 已删除而退化为 required=1 提前放行。
+            if (forkGroup != null && meta != null && meta.outerParentTokenId() != null) {
+                long outerParentId = meta.outerParentTokenId();
+                merged = ExecutionToken.child(
+                        merged.tokenId(),
+                        outerParentId,
+                        signal.targetNodeKey(),
+                        merged.scopeType(),
+                        merged.processDefId(),
+                        merged.definitionVersion());
+                // 同时显式终态化内层网关锚点 Token，确保外层网关的全部直接子分支能顺利收口到 COMPLETED
+                if (forkTokenId != null && meta.forkNodeKey() != null && !meta.forkNodeKey().isBlank()) {
+                    ExecutionToken anchorCompleted = new ExecutionToken(
+                            forkTokenId,
+                            outerParentId,
+                            meta.childTokenIds().isEmpty() ? List.copyOf(arrived) : meta.childTokenIds(),
+                            meta.forkNodeKey(),
+                            TokenState.COMPLETED,
+                            token.scopeType(),
+                            0,
+                            0,
+                            token.processDefId(),
+                            token.definitionVersion());
+                    changeSet.addTokenSnapshot(anchorCompleted);
+                }
+                log.debug("Kernel 嵌套 Join 合并并回挂外层父 Token joinKey={} innerFork={} outerParent={} mergedToken={}",
+                        joinKey, forkTokenId, outerParentId, merged.tokenId());
+            }
+            return merged;
         }
         // 未达阈值：本分支 Token 停到 Join 节点并挂起（WAITING），
         // 等待其余分支到达；WAITING 状态会让实例终态判定（全部 COMPLETED）保持不满足。
@@ -985,6 +1088,137 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
             log.debug("Kernel 恢复 fork 组 forkTokenId={} expectedCount={} droppedCount={}",
                     forkTokenId, expectedCount, droppedCount);
         }
+    }
+
+    /** 方法说明：注入可选 Token 仓库，用于在未预热元数据时兜底查询 fork 锚点 Token 的外层父 ID 与节点 key。 */
+    public void setExecutionTokenRepository(ExecutionTokenRepository executionTokenRepository) {
+        this.executionTokenRepository = executionTokenRepository;
+    }
+
+    /**
+     * 方法说明：恢复编排重建网关 fork 组元数据（外层父 Token 与网关节点 key），支持嵌套 Fork-Join 崩溃恢复。
+     */
+    @Override
+    public void seedForkGroupMeta(long forkTokenId, Long outerParentTokenId, String forkNodeKey) {
+        if (forkTokenId <= 0) {
+            return;
+        }
+        forkMetaByTokenId.putIfAbsent(forkTokenId, new ForkMeta(outerParentTokenId, forkNodeKey, List.of(), List.of()));
+    }
+
+    /** 方法说明：解析 fork 组的元数据；内存未命中时尝试从可选 Token 仓库兜底回查并缓存。 */
+    private ForkMeta resolveForkMeta(Long forkTokenId) {
+        if (forkTokenId == null || forkTokenId <= 0) {
+            return null;
+        }
+        ForkMeta cached = forkMetaByTokenId.get(forkTokenId);
+        if (cached != null) {
+            return cached;
+        }
+        ExecutionTokenRepository repo = this.executionTokenRepository;
+        if (repo == null) {
+            return null;
+        }
+        return repo.findById(forkTokenId).map(stored -> {
+            ExecutionToken anchor = stored.token();
+            ForkMeta loaded = new ForkMeta(
+                    anchor.parentTokenId(),
+                    anchor.currentNodeKey(),
+                    List.of(),
+                    anchor.childTokenIds());
+            forkMetaByTokenId.putIfAbsent(forkTokenId, loaded);
+            return loaded;
+        }).orElse(null);
+    }
+
+    /**
+     * 方法说明：严格判定目标 Join 是否为当前 fork 某一条分支的“内部单分支 Join”。
+     *
+     * <p>只有同时满足以下条件才返回 true（直通放行，不消耗外层 fork 组）：
+     * 1. fork 组的派生分支数 > 1；
+     * 2. 所有派生分支均可沿非驳回边到达某处（无缺失路由表的悬空死胡同分支——兼容精简测试图）；
+     * 3. 恰好只有 1 条派生分支可到达 {@code joinNodeKey}。</p>
+     */
+    private boolean isStrictSingleBranchInnerJoin(ForkMeta meta, String joinNodeKey, NodeExecutionCommand command) {
+        if (meta == null || joinNodeKey == null || joinNodeKey.isBlank()) {
+            return false;
+        }
+        CompiledDefinition definition = command != null && command.compiledDefinition() != null
+                ? command.compiledDefinition()
+                : compiledDefinition;
+        if (definition == null || definition.routeTable() == null) {
+            return false;
+        }
+        List<String> targets = meta.forkedTargets();
+        if (targets == null || targets.isEmpty()) {
+            if (meta.forkNodeKey() == null || meta.forkNodeKey().isBlank()) {
+                return false;
+            }
+            targets = definition.routeTable().outgoing(meta.forkNodeKey()).stream()
+                    .filter(edge -> !edge.isReject())
+                    .map(Edge::targetNodeKey)
+                    .toList();
+        }
+        if (targets.size() <= 1) {
+            return false;
+        }
+        int reachable = 0;
+        for (String startTarget : targets) {
+            if (canReachNode(definition, startTarget, joinNodeKey, meta.forkNodeKey())) {
+                reachable++;
+                if (reachable > 1) {
+                    return false;
+                }
+            } else if (definition.routeTable().outgoing(startTarget).stream().noneMatch(e -> !e.isReject())) {
+                // 存在无出边的悬空分支（常见于精简测试图未画完整路径），放弃直通推断以防误放行。
+                return false;
+            }
+        }
+        return reachable == 1;
+    }
+
+    /** 方法说明：沿非驳回边执行 BFS，判断从分支起点是否可到达目标 Join（避免穿过原 fork 节点回环）。 */
+    private boolean canReachNode(CompiledDefinition definition, String startKey, String targetKey, String stopNodeKey) {
+        if (startKey == null || startKey.isBlank()) {
+            return false;
+        }
+        if (startKey.equals(targetKey)) {
+            return true;
+        }
+        Deque<String> queue = new ArrayDeque<>();
+        Set<String> visited = new HashSet<>();
+        queue.add(startKey);
+        visited.add(startKey);
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            for (Edge edge : definition.routeTable().outgoing(current)) {
+                if (edge.isReject()) {
+                    continue;
+                }
+                String next = edge.targetNodeKey();
+                if (next == null || next.isBlank()) {
+                    continue;
+                }
+                if (next.equals(targetKey)) {
+                    return true;
+                }
+                if (stopNodeKey != null && next.equals(stopNodeKey)) {
+                    continue;
+                }
+                if (visited.add(next)) {
+                    queue.add(next);
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 网关 fork 组运行时元数据快照，用于嵌套 Fork-Join 回挂与内部单分支 Join 拓扑识别。 */
+    private record ForkMeta(
+            Long outerParentTokenId,
+            String forkNodeKey,
+            List<String> forkedTargets,
+            List<Long> childTokenIds) {
     }
 
     /**
@@ -1116,7 +1350,8 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
                 List.of(),
                 previous.variables(),
                 previous.compiledDefinition(),
-                previous.nodeDefinitionProvider());
+                previous.nodeDefinitionProvider(),
+                previous.overrides());
     }
 
     /**
@@ -1132,9 +1367,10 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
         return NodeIdCodec.nodeIdFor(token.tokenId(), nodeKey);
     }
 
-    /** 方法说明：撤回并行网关分叉后清理内存中的 fork 组状态，避免残留半汇聚配额。 */
+    /** 方法说明：撤回并行网关分叉后清理内存中的 fork 组配额与元数据，避免残留半汇聚状态。 */
     public void removeForkGroup(long forkTokenId) {
         forkGroups.remove(forkTokenId);
+        forkMetaByTokenId.remove(forkTokenId);
     }
 
     /**

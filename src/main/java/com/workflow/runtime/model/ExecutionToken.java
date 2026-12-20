@@ -156,8 +156,14 @@ public record ExecutionToken(
                 definitionVersion);
     }
 
-    /** 方法说明：返回移动到新节点后的 Token 快照，原对象不变。 */
+    /**
+     * 方法说明：返回移动到新节点后的 Token 快照，原对象不变。
+     * <p>跨节点移动（{@code nextNodeKey != currentNodeKey}）时将 {@code loopCounter} 清零，
+     * 确保 SYNC / ASYNC / 子流程恢复 / Join 汇聚等所有路径在离开原节点时不会把旧节点的自环计数带到下一节点；
+     * 同节点自环移动时保留 {@code loopCounter}，以便继续按节点 {@code loopGuard} 限次。</p>
+     */
     public ExecutionToken moveTo(String nextNodeKey) {
+        int nextLoopCounter = (nextNodeKey != null && nextNodeKey.equals(currentNodeKey)) ? loopCounter : 0;
         return new ExecutionToken(
                 tokenId,
                 parentTokenId,
@@ -166,7 +172,7 @@ public record ExecutionToken(
                 tokenState,
                 scopeType,
                 joinCounter,
-                loopCounter,
+                nextLoopCounter,
                 processDefId,
                 definitionVersion);
     }

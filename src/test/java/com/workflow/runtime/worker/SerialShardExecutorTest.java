@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SerialShardExecutorTest {
 
     @Test
+    /** 方法说明：同一分片的命令必须串行执行且互不重叠，并保持提交顺序。 */
     void serializesCommandsForTheSameShard() throws Exception {
         try (SerialShardExecutor pool = new SerialShardExecutor(new ModuloShardOwnership(16, 0, 1), 4, 8)) {
             List<Integer> order = new CopyOnWriteArrayList<>();
@@ -28,9 +29,11 @@ class SerialShardExecutorTest {
             Command first = command(1L);
             Command second = command(1L);
 
+            // 两个命令命中同一分片，任务内部休眠制造并发重叠窗口
             var one = pool.submit(first, () -> run(1, order, running, overlapped));
             var two = pool.submit(second, () -> run(2, order, running, overlapped));
 
+            // 同分片必须严格按提交顺序串行完成，不能发生重叠执行
             assertTrue(await(one));
             assertTrue(await(two));
             assertEquals(List.of(1, 2), order);
@@ -39,6 +42,7 @@ class SerialShardExecutorTest {
     }
 
     @Test
+    /** 方法说明：非本节点归属实例的命令被拒绝，同分片队列满时拒绝后续提交。 */
     void rejectsNonOwnedAndFullShardQueues() throws Exception {
         ModuloShardOwnership ownership = new ModuloShardOwnership(16, 1, 2);
         try (SerialShardExecutor pool = new SerialShardExecutor(ownership, 1, 1)) {
@@ -55,6 +59,7 @@ class SerialShardExecutorTest {
                     != com.workflow.common.ShardHash.shardOf(sameShard + 1, 16)) {
                 sameShard++;
             }
+            // 队列容量为 1：首个任务阻塞消费时，后续同分片提交应触发有界队列拒绝
             CountDownLatch release = new CountDownLatch(1);
             var first = pool.submit(command(sameShard), () -> awaitLatch(release));
             var second = pool.submit(command(sameShard), () -> true);
@@ -105,6 +110,7 @@ class SerialShardExecutorTest {
         }
     }
 
+    /** 方法说明：模拟工作线程任务，检测并发重叠并记录执行顺序。 */
     private static boolean run(int value, List<Integer> order, AtomicInteger running, AtomicBoolean overlapped)
             {
         if (running.incrementAndGet() != 1) {
@@ -121,6 +127,7 @@ class SerialShardExecutorTest {
         return true;
     }
 
+    /** 方法说明：构造指定实例 ID 的命令对象并生成唯一命令 ID。 */
     private static Command command(long instanceId) {
         Command command = new Command();
         command.setCommandId("cmd-" + instanceId + "-" + System.nanoTime());
@@ -128,6 +135,7 @@ class SerialShardExecutorTest {
         return command;
     }
 
+    /** 方法说明：等待 Future 完成并返回结果（超时 2 秒）。 */
     private static boolean await(java.util.concurrent.CompletableFuture<Boolean> future) {
         try {
             return future.get(2, TimeUnit.SECONDS);
@@ -136,6 +144,7 @@ class SerialShardExecutorTest {
         }
     }
 
+    /** 方法说明：等待 CountDownLatch 释放（超时 2 秒）。 */
     private static boolean awaitLatch(CountDownLatch latch) {
         try {
             latch.await(2, TimeUnit.SECONDS);

@@ -399,6 +399,7 @@ public class WriteBuffer implements AutoCloseable {
         Map<Integer, List<ChangeSet>> batches = new LinkedHashMap<>();
         List<ReentrantLock> heldLocks = new ArrayList<>();
         try {
+            // 按分片升序尝试非阻塞加锁，受变更数与工作量双重上限约束
             int remainingChangeSets = crossShardMaxChangeSets;
             int remainingWork = crossShardMaxEntities;
             Set<Integer> shardKeySet = new HashSet<>(shardQueues.keySet());
@@ -425,6 +426,7 @@ public class WriteBuffer implements AutoCloseable {
             if (batches.isEmpty()) {
                 return;
             }
+            // 落库前过滤墓碑实例变更，避免冲突幻影数据写入
             if (tombstonedInstances.estimatedSize() > 0) {
                 batches.entrySet().removeIf(entry -> {
                     List<ChangeSet> filtered = filterTombstoned(entry.getValue());
@@ -442,6 +444,7 @@ public class WriteBuffer implements AutoCloseable {
                 metrics.writeBufferQueueDepth(queuedCount());
             }
             int batchSize = batches.values().stream().mapToInt(List::size).sum();
+            // 单事务批量落库成功后按分片推进检查点并清理缓存；失败则退回分片级隔离路径
             try {
                 sink.writeBatches(batches);
                 for (Map.Entry<Integer, List<ChangeSet>> entry : batches.entrySet()) {
@@ -482,6 +485,7 @@ public class WriteBuffer implements AutoCloseable {
             synchronized (crossShardScheduleLock) {
                 crossShardActiveFlushes.decrementAndGet();
             }
+            // 仍有积压时根据水位立即调度下一批，否则按 linger 延迟调度
             if (queuedCount() > 0) {
                 scheduleCrossShardFlush(
                         queuedCount() >= crossShardMaxChangeSets
@@ -595,6 +599,7 @@ public class WriteBuffer implements AutoCloseable {
         if (batch.isEmpty()) {
             return;
         }
+        // 先过滤墓碑实例，再尝试刷盘；成功后推进检查点并清理缓存
         List<ChangeSet> liveBatch = filterTombstoned(batch);
         if (liveBatch.isEmpty()) {
             if (metrics != null) metrics.writeBufferLatency(System.nanoTime() - started);
@@ -614,6 +619,7 @@ public class WriteBuffer implements AutoCloseable {
             evictFlushed(liveBatch);
             log.debug("WriteBuffer 批量落库成功 shardKey={} batchSize={} maxLsn={}", shardKey, liveBatch.size(), maxLsn);
         } catch (Exception error) {
+            // 乐观锁竞争属于预期业务冲突，二分确认后收敛而不进死信
             if (isExpectedConflict(error)) {
                 log.debug("WriteBuffer 检测到预期乐观锁冲突，按业务竞争收敛而不进入死信 shardKey={} batchSize={} errorType={} message={}",
                         shardKey, liveBatch.size(), error.getClass().getSimpleName(), error.getMessage());
@@ -623,6 +629,7 @@ public class WriteBuffer implements AutoCloseable {
             if (metrics != null) {
                 metrics.bufferFlushFailed();
             }
+            // 瞬时存储故障保留批次等待重试；不可重试错误进入二分隔离
             if (isRetryable(error)) {
                 retainForRetry(shardKey, liveBatch);
                 log.warn("WriteBuffer 遇到瞬时存储故障，保留批次等待重试 shardKey={} batchSize={} errorType={}",
@@ -705,6 +712,7 @@ public class WriteBuffer implements AutoCloseable {
         tombstonedInstances.put(instanceId, new TombstoneInfo(businessKey, ownerInstanceId, effectiveReason));
     }
 
+    /** 方法说明：过滤掉属于墓碑隔离态实例的 ChangeSet，将其转入死信并触发冲突补偿监听。 */
     private List<ChangeSet> filterTombstoned(List<ChangeSet> batch) {
         if (batch.isEmpty() || tombstonedInstances.estimatedSize() == 0) {
             return batch;
@@ -728,6 +736,7 @@ public class WriteBuffer implements AutoCloseable {
         return live == null ? batch : live;
     }
 
+    /** 方法说明：隔离单个墓碑实例变更：写死信、清理缓存、记录指标并回调业务键冲突监听器。 */
     private void quarantineTombstonedChangeSet(ChangeSet cs, TombstoneInfo tombstone) {
         String detail = "instance tombstoned due to businessKey conflict: " + tombstone.reason();
         log.warn("拦截已进入墓碑隔离态幻影实例的后续变更 instanceId={} lsn={} businessKey={}",
@@ -749,8 +758,10 @@ public class WriteBuffer implements AutoCloseable {
         }
     }
 
+    /** 方法说明：墓碑实例 conflict 摘要，记录 businessKey 归属实例与隔离原因。 */
     private record TombstoneInfo(String businessKey, Long ownerInstanceId, String reason) {}
 
+    /** 方法说明：沿异常原因链查找 businessKey 唯一键冲突异常，未找到返回 null。 */
     private MyBatisStorageSink.BusinessKeyConflictException extractBusinessKeyConflict(Throwable error) {
         Throwable current = error;
         while (current != null) {
@@ -925,10 +936,12 @@ public class WriteBuffer implements AutoCloseable {
         private final BlockingQueue<ChangeSet> queue;
         private final AtomicInteger count = new AtomicInteger(0);
 
+        /** 方法说明：创建指定容量且自带原子计数的分片队列。 */
         private ShardQueue(int capacity) {
             this.queue = new ArrayBlockingQueue<>(capacity);
         }
 
+        /** 方法说明：非阻塞入队 ChangeSet，队满时返回拒绝结果。 */
         OfferResult offer(ChangeSet changeSet) {
             if (queue.offer(changeSet)) {
                 count.incrementAndGet();
@@ -937,14 +950,17 @@ public class WriteBuffer implements AutoCloseable {
             return OfferResult.REJECTED_FULL;
         }
 
+        /** 方法说明：返回当前队列中的变更数量。 */
         int count() {
             return count.get();
         }
 
+        /** 方法说明：判断队列是否为空。 */
         boolean isEmpty() {
             return count.get() == 0;
         }
 
+        /** 方法说明：最多取出指定数量的变更并同步扣减计数。 */
         List<ChangeSet> drain(int max) {
             List<ChangeSet> batch = new ArrayList<>(max);
             int drained = queue.drainTo(batch, max);

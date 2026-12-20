@@ -53,6 +53,7 @@ class SubProcessFlowKernelTest {
     private record Harness(WorkflowKernel kernel, CompiledDefinition definition,
                            com.workflow.runtime.node.NodeDefinitionProvider nodeDefProvider) {}
 
+    /** 方法说明：编译设计器子流程 DSL 并装配包含审批/开始/结束执行器的 Kernel 测试支架。 */
     private static Harness harness() {
         CompiledDefinition definition = new JsonDefinitionCompiler().compileArtifacts(DESIGNER_DSL);
         InMemoryProcessDefinitionRegistry registry = new InMemoryProcessDefinitionRegistry();

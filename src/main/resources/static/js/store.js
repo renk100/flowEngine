@@ -32,6 +32,7 @@ export const AUDIT_ACTION_META = {
   TRANSFER: ['任务转办', 'running'],
   ADD_SIGN: ['加签', 'running'],
   REJECT_TO_NODE: ['退回节点', 'warn'],
+  RESUBMIT: ['重新提交', 'running'],
   JUMP_TO_NODE: ['人工跳审', 'warn'],
   WITHDRAW: ['撤回实例', 'bad'],
   SUB_PROCESS_RESUME: ['子流程回写', 'running'],

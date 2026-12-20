@@ -3,16 +3,28 @@ package com.workflow.runtime.node;
 
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.NodeActivationRecord;
+import com.workflow.changeset.NodeDesignationChange;
+import com.workflow.changeset.ReturnRouteChange;
 import com.workflow.changeset.AuditEntry;
 import com.workflow.changeset.EventChange;
 import com.workflow.changeset.FormVariableChange;
 import com.workflow.changeset.ScheduledJobChange;
 import com.workflow.changeset.InstanceStatusChange;
+import com.workflow.common.enums.DesignationTriggerMode;
+import com.workflow.common.enums.DesignationType;
+import com.workflow.common.enums.ReturnMode;
 import com.workflow.common.enums.TimeoutAction;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.ActionType;
 import com.workflow.common.enums.NodeStatus;
+import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.Edge;
 import com.workflow.definition.model.ExecutionGraphNode;
+import com.workflow.definition.model.ReturnPolicyConfig;
+import com.workflow.api.dto.DesignationInput;
+import com.workflow.runtime.node.RuntimeExecutionOverrides.ActiveReturnRoute;
+import java.util.concurrent.atomic.AtomicLong;
 import com.workflow.runtime.applier.PlannedActionApplier;
 import com.workflow.runtime.action.PlannedAction;
 import com.workflow.runtime.node.RouteTableReader;
@@ -49,6 +61,7 @@ import java.util.Set;
  */
 public class ApprovalNodeExecutor implements NodeExecutor {
     private static final Logger log = LoggerFactory.getLogger(ApprovalNodeExecutor.class);
+    private static final AtomicLong FALLBACK_ID_SEQ = new AtomicLong(1_000_000L);
     private final Planner planner;
     private final PlannedActionApplier applier;
     private final NodeDefinitionProvider nodeDefinitionProvider;
@@ -95,8 +108,11 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
     }
 
-    /** 动作规划结果：同时携带跨实例退回/跳转时的实例终态，避免单例执行器使用可变实例字段。 */
-    private record ActionPlan(List<PlannedAction> actions, String parentReturnInstanceStatus) {
+    /** 动作规划结果：携带跨实例退回终态、退回路由变更及动态目标解析，避免单例执行器使用可变实例字段。 */
+    private record ActionPlan(List<PlannedAction> actions,
+                              String parentReturnInstanceStatus,
+                              List<ReturnRouteChange> returnRouteChanges,
+                              Map<Long, String> resolvedReturnModes) {
     }
 
     /** 方法说明：执行审批节点命令批次，并输出 ChangeSet 与 Kernel 调度信号。
@@ -159,12 +175,19 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         } else if (actionPlan.parentReturnInstanceStatus() != null) {
             changeSet.setInstanceStatusChange(new InstanceStatusChange("RUNNING", actionPlan.parentReturnInstanceStatus()));
         }
-        // ⑧ 附加能力：节点级超时调度登记 / 生命周期事件 / 审计 / 命令携带变量落库 / 条件线覆盖默认出口
+        // ⑦.1 写入退回路由变更（直送栈推入/顺序清栈/退回开始节点等待态）
+        if (actionPlan.returnRouteChanges() != null && !actionPlan.returnRouteChanges().isEmpty()) {
+            actionPlan.returnRouteChanges().forEach(changeSet::addReturnRouteChange);
+        }
+        // ⑧ 附加能力：节点级超时调度登记 / 生命周期事件 / 审计 / 命令携带变量落库 / 动态指派 / 条件线与直送覆盖
         appendTimeoutSchedule(changeSet, command, nodeDef, freshActivation);
         appendLifecycleEvents(changeSet, command, nodeDef, timeoutCommands, freshActivation);
-        appendAuditEntries(changeSet, command, timeoutCommands);
+        String designationSummary = applyDesignations(changeSet, command, nodeDef);
+        appendAuditEntries(changeSet, command, timeoutCommands, actionPlan.resolvedReturnModes(), designationSummary);
         applyCommandVariables(changeSet, command);
         applyConditionalTarget(changeSet, command);
+        applyDirectReturnIfActive(changeSet, command);
+        cancelDanglingReturnRoutesOnTerminal(changeSet, command);
         // ⑨ 把跨节点激活计划动作转成调度信号（单目标 MOVE / 多目标 FORK 扇出），返回给 Kernel
         return new NodeExecutionResult(changeSet, signalsFrom(changeSet));
     }
@@ -177,6 +200,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                                                 com.workflow.runtime.state.NodeState nodeState) {
         List<Command> expanded = new ArrayList<>();
         for (var command : commands) {
+            // 非超时命令或缺少种子任务列表时原样保留
             Object rawTaskIds = command.getExtra().get("timeoutTaskIds");
             if (command.getAction() != ActionType.TIMEOUT_TRIGGER || !(rawTaskIds instanceof List<?> ids)) {
                 expanded.add(command);
@@ -189,6 +213,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 }
                 seedIds.add(number.longValue());
             }
+            // 种子任务均不属于当前激活周期（滞后定时器），静默丢弃本次超时批次
             if (seedIds.stream().noneMatch(nodeState::hasTask)) {
                 continue;
             }
@@ -205,11 +230,13 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                     anySeedTransferred = true;
                 }
             }
+            // 种子已转办时覆盖整个节点待办；否则仅纳入该种子的未完成加签任务
             if (anySeedTransferred) {
                 targetIds.addAll(nodeState.pendingTaskIds());
             } else {
                 targetIds.addAll(nodeState.pendingAddSignTaskIdsFor(seedIds));
             }
+            // 为每个目标待办展开独立的 TIMEOUT_TRIGGER 命令并携带原批次额外属性
             for (Long targetTaskId : targetIds) {
                 var item = new Command();
                 item.setAction(ActionType.TIMEOUT_TRIGGER);
@@ -321,6 +348,272 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 nodeKey, matched, effectiveVariables);
     }
 
+    /**
+     * 方法说明：若当前 Token 在本节点存在活跃的 DIRECT_RETURN 退回记录且本次节点审批通过，
+     * 消费该记录并将出口重定向到退回发起节点（跳过中间节点，优先级高于常规/条件出边）。
+     */
+    private void applyDirectReturnIfActive(ChangeSet changeSet, NodeExecutionCommand command) {
+        if (changeSet.getNodeStatusChange() == null
+                || changeSet.getNodeStatusChange().newStatus() != NodeStatus.APPROVED
+                || changeSet.getNodeActivationRecords().isEmpty()) {
+            return;
+        }
+        long tokenId = command.token().tokenId();
+        String nodeKey = command.nodeState().getNodeDefKey();
+        ActiveReturnRoute route = command.overrides().topReturnRouteFor(tokenId, nodeKey).orElse(null);
+        if (route == null || route.returnMode() != ReturnMode.DIRECT_RETURN
+                || route.returnFromNodeKey() == null || route.returnFromNodeKey().isBlank()) {
+            return;
+        }
+        changeSet.addReturnRouteChange(new ReturnRouteChange(
+                route.id(),
+                command.nodeState().getInstanceId(),
+                tokenId,
+                route.returnFromNodeKey(),
+                route.returnToNodeKey(),
+                route.returnMode().name(),
+                route.assigneeMode().name(),
+                "CONSUMED",
+                false));
+        NodeActivationRecord original = changeSet.getNodeActivationRecords().getFirst();
+        changeSet.getNodeActivationRecords().clear();
+        changeSet.getNodeActivationRecords().add(new NodeActivationRecord(
+                original.instanceId(), route.returnFromNodeKey(), original.chainDepth()));
+        log.info("审批通过触发退回直送 instanceId={} tokenId={} fromNode={} -> directReturnTarget={}",
+                command.nodeState().getInstanceId(), tokenId, nodeKey, route.returnFromNodeKey());
+    }
+
+    /** 方法说明：节点被 REJECT 或 WITHDRAW 终结时取消当前 Token 上悬空的退回直送栈。 */
+    private void cancelDanglingReturnRoutesOnTerminal(ChangeSet changeSet, NodeExecutionCommand command) {
+        if (changeSet.getNodeStatusChange() == null) {
+            return;
+        }
+        NodeStatus status = changeSet.getNodeStatusChange().newStatus();
+        if (status != NodeStatus.REJECTED && status != NodeStatus.VOIDED) {
+            return;
+        }
+        long tokenId = command.token().tokenId();
+        boolean hasActive = command.overrides().activeReturnRoutes().stream()
+                .anyMatch(r -> r.tokenId() == tokenId);
+        if (hasActive) {
+            changeSet.addReturnRouteChange(new ReturnRouteChange(
+                    0L, command.nodeState().getInstanceId(), tokenId,
+                    command.nodeState().getNodeDefKey(), command.nodeState().getNodeDefKey(),
+                    ReturnMode.SEQUENTIAL.name(), "CONFIGURED_ASSIGNEES", "CANCELED", true));
+        }
+    }
+
+    /**
+     * 方法说明：校验并处理审批通过时提交的动态指派规则（审批人指派 / 网关分支指派）。
+     * 返回简明指派摘要供审计记录拼接。
+     */
+    private String applyDesignations(ChangeSet changeSet, NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
+        List<DesignationRuleConfig> rules = nodeDef.designations();
+        List<Command> approveCommands = command.commands().stream()
+                .filter(c -> c.getAction() == ActionType.APPROVE)
+                .toList();
+        if (approveCommands.isEmpty()) {
+            return null;
+        }
+        boolean nodeCompleted = changeSet.getNodeStatusChange() != null
+                && changeSet.getNodeStatusChange().newStatus() == NodeStatus.APPROVED;
+        boolean everyApprover = nodeDef.designationTriggerMode() == DesignationTriggerMode.EVERY_APPROVER;
+        CompiledDefinition compiledDef = command.compiledDefinition();
+        Long instanceId = command.nodeState().getInstanceId();
+        String sourceNodeKey = command.nodeState().getNodeDefKey();
+
+        Map<String, DesignationRuleConfig> ruleByTarget = new HashMap<>();
+        if (rules != null) {
+            for (DesignationRuleConfig rule : rules) {
+                if (rule.targetNodeKey() != null) {
+                    ruleByTarget.put(rule.targetNodeKey(), rule);
+                }
+            }
+        }
+
+        List<String> summaryParts = new ArrayList<>();
+        Set<String> submittedTargets = new HashSet<>();
+        for (Command item : approveCommands) {
+            List<DesignationInput> inputs = parseDesignationInputs(item.getExtra().get("designations"));
+            if (inputs.isEmpty()) {
+                continue;
+            }
+            for (DesignationInput input : inputs) {
+                if (input == null || input.targetNodeKey() == null || input.targetNodeKey().isBlank()) {
+                    throw new IllegalArgumentException("designation targetNodeKey is required");
+                }
+                DesignationRuleConfig rule = ruleByTarget.get(input.targetNodeKey());
+                if (rule == null) {
+                    throw new IllegalArgumentException(
+                            "node " + sourceNodeKey + " does not configure designation rule for target: "
+                                    + input.targetNodeKey());
+                }
+                List<String> normalizedValues = validateDesignationValues(rule, input.values(), compiledDef, sourceNodeKey);
+                if (normalizedValues.isEmpty()) {
+                    continue;
+                }
+                submittedTargets.add(rule.targetNodeKey());
+                changeSet.addNodeDesignationChange(new NodeDesignationChange(
+                        nextId(),
+                        instanceId,
+                        sourceNodeKey,
+                        item.getTaskId(),
+                        item.getOperatorId() == null ? 0L : item.getOperatorId(),
+                        rule.targetNodeKey(),
+                        rule.type().name(),
+                        normalizedValues));
+                if (rule.type() == DesignationType.ASSIGNEE) {
+                    summaryParts.add("指派 " + rule.targetNodeKey() + " 处理人: " + String.join(",", normalizedValues));
+                } else {
+                    summaryParts.add("指派 " + rule.targetNodeKey() + " 分支: " + String.join(",", normalizedValues));
+                }
+            }
+        }
+
+        // 必填校验：EVERY_APPROVER 每次审批检查；LAST_APPROVER_ONLY 仅在节点本次审批将完成时检查
+        // 系统超时自动通过不强制要求人工填写动态指派
+        boolean onlyTimeoutApproves = approveCommands.stream()
+                .allMatch(c -> c.getExtra().containsKey("timeoutStrategy"));
+        if (!onlyTimeoutApproves && rules != null && !rules.isEmpty() && (everyApprover || nodeCompleted)) {
+            for (DesignationRuleConfig rule : rules) {
+                if (!rule.required()) {
+                    continue;
+                }
+                if (submittedTargets.contains(rule.targetNodeKey())) {
+                    continue;
+                }
+                boolean hasExisting = rule.type() == DesignationType.ASSIGNEE
+                        ? !command.overrides().assigneeDesignations().getOrDefault(rule.targetNodeKey(), List.of()).isEmpty()
+                        : !command.overrides().gatewayDesignations().getOrDefault(rule.targetNodeKey(), List.of()).isEmpty();
+                if (!hasExisting) {
+                    throw new IllegalArgumentException(
+                            "必须先指派后续节点 " + rule.targetNodeKey()
+                                    + (rule.type() == DesignationType.ASSIGNEE ? " 的审批人" : " 的分支"));
+                }
+            }
+        }
+        // ④ 对本次提交的指派摘要记录关键流转日志，便于排查后续节点审批人或网关分支被覆盖的原因
+        if (!summaryParts.isEmpty()) {
+            log.info("审批写入动态指派 instanceId={} sourceNode={} summary={}",
+                    instanceId, sourceNodeKey, String.join("；", summaryParts));
+        }
+        return summaryParts.isEmpty() ? null : String.join("；", summaryParts);
+    }
+
+    /**
+     * 方法说明：校验并归一化动态指派值：审批人需为正数且在候选范围内，
+     * 网关分支需为目标网关出边目标，并遵守单选/多选与互斥网关约束。
+     */
+    private List<String> validateDesignationValues(DesignationRuleConfig rule,
+                                                   List<String> rawValues,
+                                                   CompiledDefinition compiledDef,
+                                                   String sourceNodeKey) {
+        if (rawValues == null || rawValues.isEmpty()) {
+            return List.of();
+        }
+        List<String> distinct = rawValues.stream()
+                .filter(v -> v != null && !v.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        if (distinct.isEmpty()) {
+            return List.of();
+        }
+        // 审批人指派：去重后解析为正数并校验单选与候选范围
+        if (rule.type() == DesignationType.ASSIGNEE) {
+            if (!rule.multiple() && distinct.size() > 1) {
+                throw new IllegalArgumentException(
+                        "designation rule for " + rule.targetNodeKey() + " at node " + sourceNodeKey
+                                + " only allows a single assignee");
+            }
+            Set<Long> candidates = rule.candidateAssigneeIds().isEmpty()
+                    ? Set.of() : new HashSet<>(rule.candidateAssigneeIds());
+            List<String> normalized = new ArrayList<>(distinct.size());
+            for (String raw : distinct) {
+                long uid;
+                try {
+                    uid = Long.parseLong(raw);
+                } catch (NumberFormatException error) {
+                    throw new IllegalArgumentException("invalid designated assigneeId: " + raw);
+                }
+                if (uid <= 0) {
+                    throw new IllegalArgumentException("designated assigneeId must be positive: " + raw);
+                }
+                if (!candidates.isEmpty() && !candidates.contains(uid)) {
+                    throw new IllegalArgumentException(
+                            "designated assigneeId " + uid + " is not in allowed candidates for " + rule.targetNodeKey());
+                }
+                normalized.add(String.valueOf(uid));
+            }
+            return List.copyOf(normalized);
+        }
+
+        // 网关分支指派：校验目标为条件网关、出边合法，且满足单选/互斥网关约束
+        // GATEWAY_BRANCH
+        if (compiledDef != null && compiledDef.graph() != null) {
+            ExecutionGraphNode targetNode = compiledDef.graph().node(rule.targetNodeKey()).orElse(null);
+            if (targetNode == null) {
+                throw new IllegalArgumentException("designated gateway node not found: " + rule.targetNodeKey());
+            }
+            if (targetNode.nodeType() != NodeType.EXCLUSIVE_GATEWAY
+                    && targetNode.nodeType() != NodeType.INCLUSIVE_GATEWAY) {
+                throw new IllegalArgumentException("designated node is not a conditional gateway: " + rule.targetNodeKey());
+            }
+            if (targetNode.nodeType() == NodeType.EXCLUSIVE_GATEWAY && distinct.size() > 1) {
+                throw new IllegalArgumentException(
+                        "EXCLUSIVE_GATEWAY " + rule.targetNodeKey() + " only allows a single designated branch");
+            }
+            if (!rule.multiple() && distinct.size() > 1) {
+                throw new IllegalArgumentException(
+                        "designation rule for gateway " + rule.targetNodeKey() + " only allows a single branch");
+            }
+            Set<String> validTargets = new HashSet<>();
+            for (Edge edge : RouteTableReader.outgoing(rule.targetNodeKey(), compiledDef.routeTable())) {
+                validTargets.add(edge.targetNodeKey());
+            }
+            for (String branch : distinct) {
+                if (!validTargets.contains(branch)) {
+                    throw new IllegalArgumentException(
+                            "branch target " + branch + " is not an outgoing edge of gateway " + rule.targetNodeKey());
+                }
+            }
+        } else if (!rule.multiple() && distinct.size() > 1) {
+            throw new IllegalArgumentException(
+                    "designation rule for gateway " + rule.targetNodeKey() + " only allows a single branch");
+        }
+        return distinct;
+    }
+
+    /** 方法说明：解析命令 extra 中的动态指派输入，兼容 DesignationInput 对象与 Map 结构。 */
+    private List<DesignationInput> parseDesignationInputs(Object raw) {
+        if (!(raw instanceof List<?> list) || list.isEmpty()) {
+            return List.of();
+        }
+        List<DesignationInput> result = new ArrayList<>(list.size());
+        for (Object elem : list) {
+            if (elem instanceof DesignationInput input) {
+                result.add(input);
+            } else if (elem instanceof Map<?, ?> map) {
+                Object target = map.get("targetNodeKey");
+                Object type = map.get("designationType");
+                Object rawVals = map.get("values");
+                List<String> vals = new ArrayList<>();
+                if (rawVals instanceof List<?> vl) {
+                    for (Object v : vl) {
+                        if (v != null && !String.valueOf(v).isBlank()) {
+                            vals.add(String.valueOf(v).trim());
+                        }
+                    }
+                }
+                result.add(new DesignationInput(
+                        target == null ? null : String.valueOf(target).trim(),
+                        type == null ? null : String.valueOf(type).trim(),
+                        vals));
+            }
+        }
+        return result;
+    }
+
     /** 方法说明：把审批命令携带的流程变量转为 FormVariableChange，旧值取变量帧快照用于撤回冲突判断。 */
     private void applyCommandVariables(ChangeSet changeSet, NodeExecutionCommand command) {
         for (Command item : command.commands()) {
@@ -358,14 +651,16 @@ public class ApprovalNodeExecutor implements NodeExecutor {
     /** 方法说明：为每个命令写入稳定审计项，保留目标节点/目标处理人等上下文并随同一 ChangeSet/WAL 落库；
      *  空转的超时触发（无任何匹配待办任务可处理）不写入误导性审计。 */
     private void appendAuditEntries(ChangeSet changeSet, NodeExecutionCommand command,
-                                    List<Command> timeoutCommands) {
+                                    List<Command> timeoutCommands,
+                                    Map<Long, String> resolvedReturnModes,
+                                    String designationSummary) {
         for (Command item : command.commands()) {
             if (item.getAction() == ActionType.TIMEOUT_TRIGGER && timeoutCommands.isEmpty()) {
                 continue;
             }
             String opinion = item.getAction() == ActionType.TIMEOUT_TRIGGER
                     ? formatTimeoutAuditOpinion(item, timeoutCommands.size())
-                    : formatAuditOpinion(item);
+                    : formatAuditOpinion(item, resolvedReturnModes, designationSummary);
             changeSet.getAuditEntries().add(new AuditEntry(
                     command.nodeState().getNodeId(), item.getTaskId(), item.getOperatorId(),
                     item.getAction() == null ? "UNKNOWN" : item.getAction().name(),
@@ -373,6 +668,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         }
     }
 
+    /** 方法说明：按超时策略生成超时触发审计意见文本。 */
     private String formatTimeoutAuditOpinion(Command item, int affectedCount) {
         TimeoutAction timeoutAction = timeoutAction(item);
         return switch (timeoutAction) {
@@ -382,11 +678,15 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         };
     }
 
-    private static String formatAuditOpinion(Command item) {
+    /** 方法说明：拼装人工审批动作的审计意见，补充转办/加签/退回/跳审摘要、变量更新与动态指派信息。 */
+    private static String formatAuditOpinion(Command item,
+                                             Map<Long, String> resolvedReturnModes,
+                                             String designationSummary) {
         ActionType action = item.getAction();
         String rawOpinion = item.getOpinion() == null || item.getOpinion().isBlank()
                 ? null : item.getOpinion().trim();
         String summary = null;
+        // 转办/加签/退回/跳审生成对应动作摘要，随后与原始意见拼接
         if (action == ActionType.TRANSFER && item.getTargetAssigneeId() != null) {
             summary = "转办给处理人 " + item.getTargetAssigneeId();
         } else if (action == ActionType.ADD_SIGN && item.getTargetAssigneeId() != null) {
@@ -395,19 +695,39 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                     + "处理人 " + item.getTargetAssigneeId();
         } else if (action == ActionType.REJECT_TO_NODE
                 && item.getTargetNodeDefKey() != null && !item.getTargetNodeDefKey().isBlank()) {
-            summary = "退回至节点 " + item.getTargetNodeDefKey().trim();
+            String modeLabel = "";
+            if (resolvedReturnModes != null && item.getTaskId() != null) {
+                String mode = resolvedReturnModes.get(item.getTaskId());
+                if ("DIRECT_RETURN".equals(mode)) {
+                    modeLabel = "（退回后直送）";
+                } else if ("SEQUENTIAL".equals(mode)) {
+                    modeLabel = "（退回后顺序执行）";
+                }
+            }
+            summary = "退回至节点 " + item.getTargetNodeDefKey().trim() + modeLabel;
         } else if (action == ActionType.JUMP_TO_NODE
                 && item.getTargetNodeDefKey() != null && !item.getTargetNodeDefKey().isBlank()) {
             summary = "跳审至节点 " + item.getTargetNodeDefKey().trim();
-        } else if (action == ActionType.APPROVE
-                && item.getExtra().get("variables") instanceof Map<?, ?> vars && !vars.isEmpty()) {
-            String keys = vars.keySet().stream().map(String::valueOf).limit(6)
-                    .collect(java.util.stream.Collectors.joining(", "));
-            if (vars.size() > 6) {
-                keys += " 等 " + vars.size() + " 项";
+        } else if (action == ActionType.APPROVE) {
+            // 审批通过时附带变量更新键名与动态指派摘要
+            StringBuilder note = new StringBuilder();
+            if (item.getExtra().get("variables") instanceof Map<?, ?> vars && !vars.isEmpty()) {
+                String keys = vars.keySet().stream().map(String::valueOf).limit(6)
+                        .collect(java.util.stream.Collectors.joining(", "));
+                if (vars.size() > 6) {
+                    keys += " 等 " + vars.size() + " 项";
+                }
+                note.append("（更新变量：").append(keys).append("）");
             }
-            String varNote = "（更新变量：" + keys + "）";
-            return truncateAuditOpinion(rawOpinion == null ? varNote : rawOpinion + " " + varNote);
+            if (designationSummary != null && !designationSummary.isBlank()) {
+                if (!note.isEmpty()) {
+                    note.append(" ");
+                }
+                note.append("（").append(designationSummary).append("）");
+            }
+            if (!note.isEmpty()) {
+                return truncateAuditOpinion(rawOpinion == null ? note.toString() : rawOpinion + " " + note);
+            }
         }
         if (summary != null) {
             return truncateAuditOpinion(rawOpinion == null ? summary : summary + " · " + rawOpinion);
@@ -415,6 +735,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         return truncateAuditOpinion(rawOpinion);
     }
 
+    /** 方法说明：将审计意见截断到 500 字符以内，超长时以省略号结尾。 */
     private static String truncateAuditOpinion(String text) {
         if (text == null || text.length() <= 500) {
             return text;
@@ -431,6 +752,8 @@ public class ApprovalNodeExecutor implements NodeExecutor {
      *  - WITHDRAW：节点置 VOIDED（实例 CANCELED 由 execute 里统一补 InstanceStatusChange）。 */
     private ActionPlan actionPlannedActions(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
         List<PlannedAction> plannedActions = new ArrayList<>();
+        List<ReturnRouteChange> returnRouteChanges = new ArrayList<>();
+        Map<Long, String> resolvedReturnModes = new HashMap<>();
         String parentReturnInstanceStatus = null;
         for (Command item : command.commands()) {
             ActionType action = item.getAction();
@@ -450,29 +773,130 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                         ? PlannedAction.addSignTask(sourceTaskId, newTaskId, targetAssignee, position)
                         : PlannedAction.transferTask(sourceTaskId, newTaskId, targetAssignee));
             } else if (action == ActionType.JUMP_TO_NODE || action == ActionType.REJECT_TO_NODE) {
-                // ② 跳转/退回指定节点：结束当前任务 + 节点终态 + 直接激活目标节点
-                if (item.getTargetNodeDefKey() == null || item.getTargetNodeDefKey().isBlank()) {
-                    throw new IllegalArgumentException("targetNodeDefKey is required");
+                boolean isParentReturn = item.getExtra().containsKey(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET);
+                String targetKey = item.getTargetNodeDefKey() == null ? null : item.getTargetNodeDefKey().trim();
+                ReturnMode effectiveReturnMode = null;
+                if (action == ActionType.REJECT_TO_NODE) {
+                    ReturnPolicyConfig policy = nodeDef.returnPolicy();
+                    if (policy.hasFixedTarget()) {
+                        if (targetKey == null || targetKey.isBlank()) {
+                            targetKey = policy.fixedTargetNodeKey();
+                            item.setTargetNodeDefKey(targetKey);
+                        } else if (!policy.fixedTargetNodeKey().equals(targetKey) && !isParentReturn) {
+                            throw new IllegalArgumentException(
+                                    "该节点已配置固定退回目标: " + policy.fixedTargetNodeKey());
+                        }
+                    }
+                    if (targetKey == null || targetKey.isBlank()) {
+                        throw new IllegalArgumentException("targetNodeDefKey is required");
+                    }
+                    if (!isParentReturn) {
+                        validateReturnTargetRuntime(command, nodeDef, policy, targetKey);
+                    }
+                    effectiveReturnMode = resolveEffectiveReturnMode(policy, item.getExtra().get("returnMode"));
+                } else {
+                    if (targetKey == null || targetKey.isBlank()) {
+                        throw new IllegalArgumentException("targetNodeDefKey is required");
+                    }
                 }
                 Long sourceTaskId = requireSourceTask(command, item);
                 plannedActions.add(PlannedAction.markTaskDone(sourceTaskId,
                         action == ActionType.JUMP_TO_NODE ? TaskStatus.VOIDED
                                 : TaskStatus.REJECTED));
                 plannedActions.add(PlannedAction.terminateNode(NodeStatus.JUMPED));
+                if (action == ActionType.REJECT_TO_NODE && !isParentReturn) {
+                    resolvedReturnModes.put(sourceTaskId, effectiveReturnMode.name());
+                    long tokenId = command.token().tokenId();
+                    Long instanceId = command.nodeState().getInstanceId();
+                    String fromKey = command.nodeState().getNodeDefKey();
+                    String startNodeKey = command.compiledDefinition() == null
+                            ? null : command.compiledDefinition().startNodeKey();
+                    boolean targetIsStart = startNodeKey != null && startNodeKey.equals(targetKey);
+                    String assigneeMode = nodeDef.returnPolicy().assigneeMode().name();
+                    if (effectiveReturnMode == ReturnMode.DIRECT_RETURN) {
+                        // 直送模式：推入栈顶（支持嵌套退回直送）
+                        returnRouteChanges.add(new ReturnRouteChange(
+                                nextId(), instanceId, tokenId, fromKey, targetKey,
+                                ReturnMode.DIRECT_RETURN.name(), assigneeMode, "ACTIVE", false));
+                    } else if (targetIsStart) {
+                        // 顺序退回开始节点：先清空旧直送栈，再写入等待发起人重提的记录
+                        returnRouteChanges.add(new ReturnRouteChange(
+                                nextId(), instanceId, tokenId, fromKey, targetKey,
+                                ReturnMode.SEQUENTIAL.name(), assigneeMode, "ACTIVE", true));
+                    } else {
+                        // 顺序退回普通审批节点：若该 Token 存在未消费的直送栈则清空
+                        boolean hasActive = command.overrides().activeReturnRoutes().stream()
+                                .anyMatch(r -> r.tokenId() == tokenId);
+                        if (hasActive) {
+                            returnRouteChanges.add(new ReturnRouteChange(
+                                    0L, instanceId, tokenId, fromKey, targetKey,
+                                    ReturnMode.SEQUENTIAL.name(), assigneeMode, "CANCELED", true));
+                        }
+                    }
+                }
                 // ②.1 退回/跳转到主流程（目标节点不属于本子流程定义）：不在子流程内激活目标，
                 //     而是把子实例置终态，由终态事件携带父目标节点、恢复链把父 Token 移动到该节点。
-                if (item.getExtra().containsKey(
-                        SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET)) {
+                if (isParentReturn) {
                     parentReturnInstanceStatus = action == ActionType.JUMP_TO_NODE ? "CANCELED" : "REJECTED";
                 } else {
-                    plannedActions.add(PlannedAction.activateTargetNode(item.getTargetNodeDefKey(), nodeDef.defaultChainDepth()));
+                    plannedActions.add(PlannedAction.activateTargetNode(targetKey, nodeDef.defaultChainDepth()));
                 }
             } else if (action == ActionType.WITHDRAW) {
                 // ③ 撤回：当前节点作废（实例 CANCELED 由 execute 补充）
                 plannedActions.add(PlannedAction.terminateNode(NodeStatus.VOIDED));
             }
         }
-        return new ActionPlan(plannedActions, parentReturnInstanceStatus);
+        return new ActionPlan(plannedActions, parentReturnInstanceStatus, returnRouteChanges, resolvedReturnModes);
+    }
+
+    /** 方法说明：运行时校验退回目标不是当前节点、存在且类型合法、位于白名单内且为已流转过的历史节点。 */
+    private void validateReturnTargetRuntime(NodeExecutionCommand command,
+                                             ExecutionGraphNode nodeDef,
+                                             ReturnPolicyConfig policy,
+                                             String targetKey) {
+        if (targetKey.equals(nodeDef.nodeDefKey())) {
+            throw new IllegalArgumentException("不能退回到当前节点自身: " + targetKey);
+        }
+        CompiledDefinition def = command.compiledDefinition();
+        if (def != null && def.graph() != null) {
+            ExecutionGraphNode target = def.graph().node(targetKey).orElse(null);
+            if (target == null) {
+                throw new IllegalArgumentException("退回目标节点不存在: " + targetKey);
+            }
+            if (target.nodeType() != NodeType.APPROVAL && target.nodeType() != NodeType.START) {
+                throw new IllegalArgumentException("退回目标必须是审批节点或开始节点: " + targetKey);
+            }
+        }
+        if (!policy.allowedTargetNodeKeys().isEmpty() && !policy.allowedTargetNodeKeys().contains(targetKey)) {
+            throw new IllegalArgumentException("目标节点不在当前节点允许退回的白名单内: " + targetKey);
+        }
+        Set<String> visited = command.overrides().visitedNodeKeys();
+        if (visited != null && !visited.contains(targetKey)) {
+            throw new IllegalArgumentException("只能退回到当前实例已流转过的历史节点或开始节点: " + targetKey);
+        }
+    }
+
+    /** 方法说明：结合节点退回策略与请求参数确定实际退回模式，USER_SELECT 时必须显式传入合法模式。 */
+    private ReturnMode resolveEffectiveReturnMode(ReturnPolicyConfig policy, Object rawRequestMode) {
+        if (policy.mode() != ReturnMode.USER_SELECT) {
+            return policy.mode();
+        }
+        if (rawRequestMode == null || String.valueOf(rawRequestMode).isBlank()) {
+            throw new IllegalArgumentException("该节点退回策略为 USER_SELECT，必须指定 returnMode（DIRECT_RETURN 或 SEQUENTIAL）");
+        }
+        String str = String.valueOf(rawRequestMode).trim().toUpperCase(Locale.ROOT);
+        if (ReturnMode.DIRECT_RETURN.name().equals(str)) {
+            return ReturnMode.DIRECT_RETURN;
+        }
+        if (ReturnMode.SEQUENTIAL.name().equals(str)) {
+            return ReturnMode.SEQUENTIAL;
+        }
+        throw new IllegalArgumentException("非法的 returnMode: " + rawRequestMode + "，仅允许 DIRECT_RETURN 或 SEQUENTIAL");
+    }
+
+    /** 方法说明：生成新的 ID，优先使用注入的 ID 生成器，缺失时使用本地兜底序列。 */
+    private long nextId() {
+        return taskIdGenerator != null ? taskIdGenerator.getAsLong() : FALLBACK_ID_SEQ.incrementAndGet();
     }
 
     /** 方法说明：解析动作源任务；未指定时仅允许节点恰好有一个待办任务。 */
@@ -513,13 +937,30 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         }
     }
 
-    /** 方法说明：判断节点是否为首次激活（无任何已登记任务）。
-     *  核心逻辑：节点从"无任务"被调度进来（Token 首次进入）→ 需要按 assignees 建任务；
-     *  后续命令（已有任务）进入则复用既有任务，不再重复创建。 */
+    /** 方法说明：判断节点是否为首次激活（无任何已登记任务且可解析出审批人）。 */
     private boolean isFreshActivation(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
         return nodeDef.nodeType() == NodeType.APPROVAL
                 && command.nodeState().getTaskCount() == 0
-                && !nodeDef.assigneeIds().isEmpty();
+                && !resolveActivationAssignees(command, nodeDef).isEmpty();
+    }
+
+    /**
+     * 方法说明：按优先级解析首次激活审批人列表：
+     * ① 退回目标历史实际审批通过人（HISTORICAL_APPROVERS 策略注入）
+     * ② 上游动态指派的审批人（最新生效）
+     * ③ 节点静态配置的 assigneeIds
+     */
+    private List<Long> resolveActivationAssignees(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
+        String key = nodeDef.nodeDefKey();
+        List<Long> returnAssignees = command.overrides().returnTargetAssignees().get(key);
+        if (returnAssignees != null && !returnAssignees.isEmpty()) {
+            return returnAssignees;
+        }
+        List<Long> designated = command.overrides().assigneeDesignations().get(key);
+        if (designated != null && !designated.isEmpty()) {
+            return designated;
+        }
+        return nodeDef.assigneeIds();
     }
 
     /** 方法说明：为首次激活的审批节点生成任务创建意图，每个处理人一个任务。 */
@@ -528,8 +969,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
             throw new IllegalStateException("taskIdGenerator is required to activate approval node "
                     + command.nodeState().getNodeDefKey());
         }
-        // 每个 assignee 一个待办任务；会签=多人同批审，或签=任一通过即可，比例签=阈值判定
-        return nodeDef.assigneeIds().stream()
+        return resolveActivationAssignees(command, nodeDef).stream()
                 .map(assignee -> PlannedAction.addTask(taskIdGenerator.getAsLong(), assignee))
                 .toList();
     }

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """用例驱动的功能测试：每个用例都断言"接口调用后的业务结果"是否符合预期。
 
-覆盖流程定义 376733327916269568（Process3/流程+子2 v2）：
+运行时动态部署等价测试定义（不依赖库中已有业务定义 ID）：
   start → approve[77,770,771]会签 → subprocess3(独立实例子流程,ALL,回写ack)
         → exclusivegateway3697(ack>2→approval5528; ack<=2→approval3329) → approval2794 → end
 
 断言维度：实例状态、当前节点、任务状态/归属人、流转记录、子流程关系、变量回写、幂等与过期命令防护。
 
 用法：
-  python3 scripts/functional_cases.py --base http://127.0.0.1:8081
+  python3 scripts/functional_cases.py --base http://127.0.0.1:8080
   python3 scripts/functional_cases.py --case uc06        # 只跑某个用例
 """
 import argparse
@@ -19,18 +19,21 @@ import uuid
 
 import requests
 
-PARENT_DEF_ID = 376733327916269568
-PARENT_DEF_VERSION = 2
-
-TASK_PENDING, TASK_APPROVED, TASK_REJECTED, TASK_TRANSFERRED, TASK_VOIDED = 0, 1, 2, 3, 4
+from test_definitions import (TASK_APPROVED, TASK_PENDING, TASK_REJECTED,
+                              TASK_TRANSFERRED, TASK_VOIDED, deploy_functional_scenario,
+                              resolve_base_url)
 
 
 class Functional:
     def __init__(self, base):
-        self.base = base.rstrip("/")
+        self.base = resolve_base_url(base)
         self.passed = 0
         self.failed = 0
         self.failures = []
+        scenario = deploy_functional_scenario(self.base)
+        self.def_id = scenario["parentDefId"]
+        self.def_version = scenario["parentVersion"]
+        print(f"# 已部署测试定义 parentDefId={self.def_id} childKey={scenario['childKey']}")
 
     # ---------- HTTP ----------
     def call(self, method, path, body=None):
@@ -53,9 +56,16 @@ class Functional:
 
     # ---------- 业务读取 ----------
     def start(self):
-        return self.post("/api/v1/instances/start", {
-            "processDefId": PARENT_DEF_ID, "definitionVersion": PARENT_DEF_VERSION,
-            "startedBy": 88, "variables": {}})[1]["data"]["instanceId"]
+        payload = {
+            "processDefId": self.def_id, "definitionVersion": self.def_version,
+            "startedBy": 88, "variables": {},
+            # 每次启动携带唯一 businessKey，避免接入层 2s 请求防抖把连续用例误判为重复请求
+            "businessKey": "func-" + uuid.uuid4().hex,
+        }
+        status, resp = self.post("/api/v1/instances/start", payload)
+        if status != 200 or not resp.get("success") or not resp.get("data"):
+            raise RuntimeError(f"启动实例失败 status={status} resp={str(resp)[:200]}")
+        return resp["data"]["instanceId"]
 
     def detail(self, iid):
         return self.get(f"/api/v1/instances/{iid}")
@@ -95,6 +105,12 @@ class Functional:
     def reject(self, task_id):
         return self.post(f"/api/v1/tasks/{task_id}/reject",
                          {"commandId": str(uuid.uuid4()), "opinion": "func-reject"})
+
+    def resubmit(self, task_id, variables=None, command_id=None):
+        body = {"commandId": command_id or str(uuid.uuid4()), "opinion": "func-resubmit"}
+        if variables:
+            body["variables"] = variables
+        return self.post(f"/api/v1/tasks/{task_id}/resubmit", body)
 
     def transfer(self, task_id, target):
         return self.post(f"/api/v1/tasks/{task_id}/transfer",
@@ -338,7 +354,7 @@ class Functional:
         return iid
 
     def uc11_reject_to_node_start(self):
-        print("\nUC-11 退回开始节点：源任务 REJECTED、重新走 start→approve（新任务）")
+        print("\nUC-11 退回开始节点：生成发起人待办，重新提交后走 start→approve（新任务）")
         iid = self.start()
         t77 = self.task_by_assignee(iid, 77)[0]
         status, resp = self.reject_to(t77["id"], "start")
@@ -347,17 +363,23 @@ class Functional:
         old_task = [t for t in self.tasks(iid) if t["id"] == t77["id"]][0]
         self.check("UC-11", "源任务=REJECTED", old_task["status"], TASK_REJECTED)
         nodes = self.nodes(iid)
-        print(f"    [观察] 退回后当前节点={nodes}, 实例={self.status(iid)}")
         pending = self.pending(iid)
-        print(f"    [观察] 退回后待办={[(t['assigneeId'], t['nodeDefKey']) for t in pending]}")
-        recs = self.records(iid)
-        print(f"    [观察] 记录尾部={recs[-4:]}")
-        # 预期：回到 start 后应重新推进到 approve 并生成新一批任务（旧任务不复活）
-        self.check("UC-11", "当前节点=[approve]", nodes, ["approve"])
-        self.check("UC-11", "新待办=3 且均为 PENDING", len(pending), 3)
-        self.check("UC-11", "新待办归属人={77,770,771}", sorted(t["assigneeId"] for t in pending), [77, 770, 771])
+        self.check("UC-11", "当前节点=[start]", nodes, ["start"])
+        self.check("UC-11", "发起人待办=1 且归属人=88",
+                   [(t["assigneeId"], t["nodeDefKey"]) for t in pending], [(88, "start")])
+        records = self.records(iid)
+        self.check_true("UC-11", "记录包含 approve→start", ("approve", "start") in records, str(records[-4:]))
+        # 当前语义：退回 START 后暂停等待重新提交，不自动推进到 approve
+        status, resp = self.resubmit(pending[0]["id"])
+        self.check_true("UC-11", "重新提交接口成功", status == 200 and resp.get("success"), str(resp)[:150])
+        time.sleep(0.5)
+        new_pending = self.pending(iid)
+        self.check("UC-11", "重提后当前节点=[approve]", self.nodes(iid), ["approve"])
+        self.check("UC-11", "新待办=3 且均为 PENDING", len(new_pending), 3)
+        self.check("UC-11", "新待办归属人={77,770,771}",
+                   sorted(t["assigneeId"] for t in new_pending), [77, 770, 771])
         self.check_true("UC-11", "新任务 ID 与旧任务不同",
-                        all(t["id"] != t77["id"] for t in pending), "")
+                        all(t["id"] != t77["id"] for t in new_pending), "")
         return iid
 
     def uc12_reject_no_target(self):
@@ -371,7 +393,6 @@ class Functional:
         nodes = self.nodes(iid)
         inst = self.status(iid)
         pending = self.pending(iid)
-        print(f"    [观察] 驳回后实例={inst} 当前节点={nodes} 待办={[(t['assigneeId']) for t in pending]}")
         # 预期：驳回后实例不应卡死在 RUNNING+无待办；应为终态（REJECTED/CANCELED）
         self.check_true("UC-12", "实例进入终态（不卡死）", inst != "RUNNING", f"status={inst} nodes={nodes}")
         self.check("UC-12", "无残留待办", len(pending), 0)
@@ -399,10 +420,9 @@ class Functional:
         child_task = self.pending(child)[0]
         # 子任务退回主流程的 approval2794 节点
         status, resp = self.reject_to(child_task["id"], "approval2794")
-        print(f"    [观察] 子任务退回主流程: status={status} resp={json.dumps(resp, ensure_ascii=False)[:180]}")
         time.sleep(1.0)
-        print(f"    [观察] 子实例={self.status(child)} 父实例={self.status(iid)} 父节点={self.nodes(iid)}")
-        print(f"    [观察] 子流程关系={json.dumps(self.subs(iid), ensure_ascii=False)[:200]}")
+        self.check_true("UC-14", "子任务退回主流程成功",
+                        status == 200 and resp.get("success"), json.dumps(resp, ensure_ascii=False)[:180])
         # 预期：子实例作废/终态、父流程移动到 approval2794 并生成待办 {100,101}
         self.check("UC-14", "父当前节点=[approval2794]", self.nodes(iid), ["approval2794"])
         self.check("UC-14", "父待办归属人={100,101}",
@@ -434,9 +454,18 @@ class Functional:
         t77 = self.task_by_assignee(iid, 77)[0]
         cid = "func-idem-" + uuid.uuid4().hex
         s1, r1 = self.approve(t77["id"], command_id=cid)
+        # 2s 防抖窗口内的完全重复请求：允许接入层 429/WF-1053 拦截，也允许幂等层直接返回成功缓存
         s2, r2 = self.approve(t77["id"], command_id=cid)
-        self.check_true("UC-15", "两次调用均成功", s1 == 200 and s2 == 200 and r1.get("success") and r2.get("success"),
+        self.check_true("UC-15", "首次调用成功且重复被防抖/幂等拦截",
+                        s1 == 200 and r1.get("success")
+                        and (s2 == 429 or r2.get("errorCode") == "WF-1053"
+                             or (s2 == 200 and r2.get("success"))),
                         f"{r1} / {r2}")
+        # 等待防抖窗口过期后再用同一 commandId 重放：必须命中命令级幂等缓存并返回成功，不产生副作用
+        time.sleep(2.2)
+        s3, r3 = self.approve(t77["id"], command_id=cid)
+        self.check_true("UC-15", "防抖窗口后同一 commandId 幂等返回成功",
+                        s3 == 200 and r3.get("success"), f"status={s3} resp={r3}")
         self.check("UC-15", "任务数仍=3（无重复副作用）", len(self.tasks(iid)), 3)
         self.check("UC-15", "77=APPROVED", self.task_by_assignee(iid, 77)[0]["status"], TASK_APPROVED)
         return iid
@@ -491,15 +520,21 @@ class Functional:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", default="http://127.0.0.1:8081")
+    parser.add_argument("--base", default=None,
+                        help="服务地址（默认取 WORKFLOW_BASE_URL，否则 http://127.0.0.1:8080）")
     parser.add_argument("--case", default=None)
     args = parser.parse_args()
 
-    runner = Functional(args.base)
-    status, payload = runner.call("GET", "/api/v1/cluster/identity")
-    if status != 200:
-        print(f"应用不可达：{args.base}")
+    base = resolve_base_url(args.base)
+    try:
+        probe = requests.get(base + "/api/v1/cluster/identity", timeout=10)
+    except requests.RequestException as error:
+        print(f"应用不可达：{base}（{error}）")
         sys.exit(2)
+    if probe.status_code != 200:
+        print(f"应用不可达：{base}（status={probe.status_code}）")
+        sys.exit(2)
+    runner = Functional(base)
     runner.run(args.case)
 
     print(f"\n================ 功能用例结果：{runner.passed} 通过 / {runner.failed} 失败 ================")

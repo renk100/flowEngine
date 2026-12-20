@@ -17,6 +17,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
+from test_definitions import resolve_base_url
+
 _conn = threading.local()
 COUNTERSIGN_DEF = json.dumps({
     "processDefId": 1, "version": 1, "startNodeKey": "start",
@@ -57,7 +59,8 @@ def request(method, url, payload=None):
     try:
         c = conn_for(p.netloc)
         body = json.dumps(payload).encode() if payload is not None else None
-        c.request(method, p.path, body=body,
+        path = p.path + ("?" + p.query if p.query else "")
+        c.request(method, path, body=body,
                   headers={"Content-Type": "application/json", "Connection": "keep-alive"})
         r = c.getresponse()
         d = json.loads(r.read().decode())
@@ -67,6 +70,7 @@ def request(method, url, payload=None):
         if c is not None:
             c.close()
         _conn.c = None
+        _conn.key = None
         return (time.perf_counter_ns() - st) / 1_000_000, 599, {"success": False, "message": str(e)}
 
 
@@ -103,19 +107,21 @@ class WindowStats:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
+    ap.add_argument("--base-url", default=None,
+                    help="服务地址（默认取 WORKFLOW_BASE_URL，否则 http://127.0.0.1:8080）")
     ap.add_argument("--mode", choices=["start", "approve"], required=True)
     ap.add_argument("--duration-s", type=int, default=90)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--batch", type=int, default=512)
     args = ap.parse_args()
-    base = args.base_url.rstrip("/")
+    base = resolve_base_url(args.base_url)
 
-    _, _, d = request("POST", base + "/api/v1/definitions/deploy", {
+    _, deploy_status, deploy_d = request("POST", base + "/api/v1/definitions/deploy", {
         "keyName": ("sus-start-" if args.mode == "start" else "sus-approve-") + uuid.uuid4().hex[:6],
         "name": "sustained", "definitionJson": APPROVE_DEF if args.mode == "approve" else COUNTERSIGN_DEF})
-    if not d.get("success"):
-        raise SystemExit(f"deploy failed: {json.dumps(d, ensure_ascii=False)}")
+    if deploy_status != 200 or not deploy_d.get("success"):
+        raise SystemExit(f"deploy failed: status={deploy_status} {json.dumps(deploy_d, ensure_ascii=False)}")
+    d = deploy_d
     pid = d["data"]["id"]
     print(f"# sustained {args.mode} processDefId={pid} duration={args.duration_s}s concurrency={args.concurrency}",
           flush=True)
@@ -128,10 +134,9 @@ def main():
     since_id = 0
     # 后台补池线程：持续 start + pending-feed 增量收任务（不进负载统计）
     if args.mode == "approve":
-        preload_done = False
-
         def feeder():
             nonlocal next_id, since_id
+            started_instances = set()
             while time.perf_counter() < deadline:
                 # ① 补 start（每批 64 个，产生 64 个 assignee=0 任务）
                 seq0 = next_id
@@ -139,28 +144,27 @@ def main():
                 with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
                     futs = [pool.submit(request, "POST", base + "/api/v1/instances/start",
                                         {"processDefId": pid, "definitionVersion": 1,
-                                         "startedBy": 0, "variables": {"seq": seq0 + k}})
+                                         "startedBy": 0, "variables": {"seq": seq0 + k},
+                                         "businessKey": "sus-" + uuid.uuid4().hex})
                             for k in range(64)]
-                for f in futs:
-                    f.result()
-                # ② pending-feed 增量取任务 ID（1ms 内存源）
-                _, _, d = request("GET",
-                                  base + f"/api/v1/tasks/pending-feed?sinceId={since_id}&limit=5000")
-                if d.get("success"):
-                    items = d.get("data") or {}
+                    for f in as_completed(futs):
+                        _, st, d = f.result()
+                        if st == 200 and d.get("success") and d.get("data"):
+                            started_instances.add(d["data"]["instanceId"])
+                # ② pending-feed 增量取任务 ID（1ms 内存源）；只认本定义本轮启动的实例
+                _, _, feed = request("GET",
+                                     base + f"/api/v1/tasks/pending-feed?sinceId={since_id}&limit=5000")
+                if feed.get("success"):
+                    items = feed.get("data") or {}
                     tasks = items.get("tasks") or []
                     with pool_lock:
                         for t in tasks:
+                            if t.get("instanceId") not in started_instances:
+                                continue
                             if t["taskId"] not in task_pool:
                                 task_pool.append(t["taskId"])
-                                queue = t["taskId"]
-                            else:
-                                queue = None
-                            if queue is None:
-                                continue
-                    news = [t["taskId"] for t in tasks]
-                    if news:
-                        since_id = max(since_id, news[-1])
+                    if tasks:
+                        since_id = max(since_id, max(t["taskId"] for t in tasks))
 
         threading.Thread(target=feeder, daemon=True).start()
 
@@ -172,7 +176,8 @@ def main():
             with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
                 futs = [pool.submit(request, "POST", base + "/api/v1/instances/start",
                                     {"processDefId": pid, "definitionVersion": 1,
-                                     "startedBy": 0, "variables": {"seq": seq0 + k}})
+                                     "startedBy": 0, "variables": {"seq": seq0 + k},
+                                     "businessKey": "sus-" + uuid.uuid4().hex})
                         for k in range(batch)]
                 for f in as_completed(futs):
                     ms, st, d = f.result()

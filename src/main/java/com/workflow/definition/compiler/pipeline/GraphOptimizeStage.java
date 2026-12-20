@@ -51,6 +51,7 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
         JoinDependency joinDependency = JoinDependency.empty();
         Map<String, JoinDependency> joinDependencies = new HashMap<>();
 
+        // 只为可达节点构建执行图、能力表与编译后出边，不可达死节点直接跳过
         for (DefinitionAst.NodeAst node : input.nodes()) {
             if (!input.reachableNodeKeys().contains(node.key())) {
                 log.debug("跳过不可达死节点 key={}", node.key());
@@ -61,9 +62,11 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
             edgesByNode.put(node.key(), new ArrayList<>(compileEdges(node)));
         }
 
+        // 选取隐式 END 并补齐缺失的驳回/正常完成出线
         String implicitEndKey = implicitEndKey(input.reachableNodeKeys(), graphNodes);
         injectImplicitEdges(input, graphNodes, edgesByNode, implicitEndKey);
 
+        // 为汇聚网关生成入边计数与等待模式，并记录首个 Join 依赖作为主依赖
         for (DefinitionAst.NodeAst node : input.nodes()) {
             if (node.nodeType() == NodeType.JOIN_GATEWAY) {
                 int required = countIncomingEdges(node.key(), input.nodes());
@@ -77,6 +80,7 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
             }
         }
 
+        // 冻结节点映射、路由表与能力表，输出不可变编译制品
         Map<String, List<Edge>> immutableEdges = new HashMap<>();
         edgesByNode.forEach((key, list) -> immutableEdges.put(key, List.copyOf(list)));
         return new CompiledDefinition(
@@ -189,7 +193,8 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
             case APPROVAL -> new ExecutionGraphNode(node.key(), NodeType.APPROVAL, node.signStrategyType(),
                     node.percentageThreshold(), node.defaultChainDepth(), null,
                     List.of(), node.assigneeIds(), node.loopGuard(), node.timeoutPolicy(),
-                    null, node.routeStrategy(), node.recallStrategy());
+                    null, node.routeStrategy(), node.recallStrategy(),
+                    node.returnPolicy(), node.designationTriggerMode(), node.designations());
             case EXCLUSIVE_GATEWAY, INCLUSIVE_GATEWAY, PARALLEL_GATEWAY, JOIN_GATEWAY,
                  SERVICE_TASK, SCRIPT, TIMER -> new ExecutionGraphNode(node.key(), node.nodeType(), null, 1.0,
                     node.defaultChainDepth(), null, List.of(), List.of(), node.loopGuard(), node.timeoutPolicy(),

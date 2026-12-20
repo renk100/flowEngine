@@ -165,6 +165,7 @@ class EventDispatcherTest {
         boolean evaluate();
     }
 
+    /** 方法说明：构造事件 Outbox 测试实体（指定主键、实例与事件类型）。 */
     private static EventOutboxEntity entity(Long id, Long instanceId, String eventType) {
         EventOutboxEntity entity = new EventOutboxEntity();
         entity.setId(id);
@@ -185,6 +186,7 @@ class EventDispatcherTest {
         private final List<Long> sent = new ArrayList<>();
         private final List<Long> failed = new ArrayList<>();
 
+        /** 方法说明：把失败事件加入待重试集合。 */
         private void add(EventOutboxEntity entity) {
             pending.add(entity);
         }

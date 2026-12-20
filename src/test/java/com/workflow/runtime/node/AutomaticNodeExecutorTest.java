@@ -36,6 +36,7 @@ class AutomaticNodeExecutorTest {
         assertNotNull(executor.execute(command(NodeType.SERVICE_TASK, "service")).changeSet());
     }
 
+    /** 方法说明：构造指定类型与节点 key 的自动节点执行命令。 */
     private static NodeExecutionCommand command(NodeType type, String key) {
         ExecutionGraphNode node = new ExecutionGraphNode(key, type, null, 1.0, 1, null, List.of(), List.of(), 0, null, null);
         ExecutionGraph graph = new ExecutionGraph(1L, 1, Map.of(key, node));

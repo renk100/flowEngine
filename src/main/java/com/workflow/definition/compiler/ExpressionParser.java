@@ -7,6 +7,8 @@ import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.IntPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,6 +31,7 @@ public final class ExpressionParser {
     private static final Pattern COMPARISON_PATTERN = Pattern.compile(
             "\\s*(\\w+)\\s*(>=|<=|==|!=|>|<)\\s*(.+?)\\s*");
 
+    /** 方法说明：工具类禁止实例化。 */
     private ExpressionParser() {
     }
 
@@ -71,10 +74,10 @@ public final class ExpressionParser {
         }
     }
 
-    /** 方法说明：按运算符创建对应的 ExpressionIR Lambda。
+    /** 方法说明：按运算符创建对应的 ExpressionIR（保留引用变量名与原始表达式供运行图预测）。
      *  数值比较统一走 BigDecimal.compareTo，避免 double 的精度丢失。 */
     private static ExpressionIR createIR(String varName, String operator, Object literal, String rawExpr) {
-        return switch (operator) {
+        ExpressionIR delegate = switch (operator) {
             case ">" -> numericComparison(varName, literal, rawExpr, cmp -> cmp > 0);
             case ">=" -> numericComparison(varName, literal, rawExpr, cmp -> cmp >= 0);
             case "<" -> numericComparison(varName, literal, rawExpr, cmp -> cmp < 0);
@@ -89,6 +92,17 @@ public final class ExpressionParser {
             };
             default -> throw new DefinitionCompileException("不支持的运算符: " + operator + " in " + rawExpr);
         };
+        return new CompiledExpression(Set.of(varName), rawExpr, delegate);
+    }
+
+    /** 携带元数据（引用变量名与原始表达式）的编译后表达式，支持预测阶段缺变量判定。 */
+    private record CompiledExpression(Set<String> referencedVariables, String rawExpression,
+                                      ExpressionIR delegate) implements ExpressionIR {
+        /** 方法说明：委托底层表达式执行求值。 */
+        @Override
+        public boolean evaluate(Map<String, Object> variables) {
+            return delegate.evaluate(variables);
+        }
     }
 
     /** 方法说明：创建数值比较 IR。

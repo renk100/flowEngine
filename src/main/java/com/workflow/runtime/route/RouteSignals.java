@@ -17,6 +17,7 @@ import java.util.List;
  */
 public final class RouteSignals {
 
+    /** 方法说明：工具类私有构造器，禁止实例化。 */
     private RouteSignals() {
     }
 

@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ProductionAcceptanceTest {
 
+    /** 方法说明：验证串行分片执行器仅接收本地归属实例的命令，并按提交顺序串行处理同一实例任务。 */
     @Test
     void acceptsOnlyLocallyOwnedInstancesAndProcessesSameInstanceInOrder() throws Exception {
         ModuloShardOwnership ownership = new ModuloShardOwnership(64, 0, 1);
@@ -28,6 +29,7 @@ class ProductionAcceptanceTest {
         }
     }
 
+    /** 方法说明：构造指定实例与命令 ID 的测试 Command。 */
     private static Command command(long instanceId, String commandId) {
         Command command = new Command();
         command.setInstanceId(instanceId);

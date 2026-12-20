@@ -27,6 +27,7 @@ public class StartRouteStrategy implements RouteStrategy, RouteStrategyResolver.
         return NAME;
     }
 
+    /** 方法说明：合并起始节点命中条件线与全部无条件线的目标，按目标数返回 fork、move 或 none。 */
     @Override
     public RouteDecision resolve(RouteContext ctx) {
         // ① union 目标集：命中条件线 + 全部无条件线（PASS），按目标去重。

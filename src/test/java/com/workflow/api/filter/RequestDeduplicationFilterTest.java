@@ -34,6 +34,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class RequestDeduplicationFilterTest {
     private final JsonMapper objectMapper = JsonMapper.builder().findAndAddModules().build();
 
+    /** 方法说明：构建挂载请求防抖过滤器与可控时钟去重存储的独立 MockMvc。 */
     private MockMvc buildMvc(WorkflowInstanceService service,
                              InstanceQueryService queryService,
                              AtomicLong clockNanos) {

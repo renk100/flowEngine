@@ -70,9 +70,11 @@ public class AuditLogController {
     private final Cache<Long, DefinitionMeta> definitionMetaCache = Caffeine.newBuilder()
             .maximumSize(10_000).expireAfterWrite(Duration.ofMinutes(30)).build();
 
+    /** 方法说明：审计日志回源使用的实例定义引用（流程定义 ID 与版本）。 */
     private record InstanceDefRef(long processDefId, int definitionVersion) {
     }
 
+    /** 方法说明：审计日志节点名称解析所需的流程定义元数据（开始节点与节点名称表）。 */
     private record DefinitionMeta(long processDefId, String startNodeKey, Map<String, String> nodeNames) {
     }
 
@@ -82,41 +84,49 @@ public class AuditLogController {
         this.auditLogMapper = auditLogMapper;
     }
 
+    /** 方法说明：注入运行中待落库变更存储（可选，用于叠加未刷盘审计记录）。 */
     @Autowired(required = false)
     public void setPendingChangeStore(PendingChangeStore pendingChangeStore) {
         this.pendingChangeStore = pendingChangeStore;
     }
 
+    /** 方法说明：注入子流程关系 Mapper（可选，用于聚合后代实例审计日志）。 */
     @Autowired(required = false)
     public void setSubProcessRelationMapper(SubProcessRelationMapper subProcessRelationMapper) {
         this.subProcessRelationMapper = subProcessRelationMapper;
     }
 
+    /** 方法说明：注入任务实例 Mapper（可选，用于反解审计记录处理人）。 */
     @Autowired(required = false)
     public void setTaskInstanceMapper(TaskInstanceMapper taskInstanceMapper) {
         this.taskInstanceMapper = taskInstanceMapper;
     }
 
+    /** 方法说明：注入流程实例 Mapper（可选，用于补齐生命周期起止节点）。 */
     @Autowired(required = false)
     public void setWorkflowInstanceMapper(WorkflowInstanceMapper workflowInstanceMapper) {
         this.workflowInstanceMapper = workflowInstanceMapper;
     }
 
+    /** 方法说明：注入执行令牌仓库（可选，用于反解节点 Key）。 */
     @Autowired(required = false)
     public void setExecutionTokenRepository(ExecutionTokenRepository executionTokenRepository) {
         this.executionTokenRepository = executionTokenRepository;
     }
 
+    /** 方法说明：注入流程定义注册中心（可选，用于读取已编译节点信息）。 */
     @Autowired(required = false)
     public void setProcessDefinitionRegistry(ProcessDefinitionRegistry processDefinitionRegistry) {
         this.processDefinitionRegistry = processDefinitionRegistry;
     }
 
+    /** 方法说明：注入流程定义仓库（可选，用于读取节点名称等元数据）。 */
     @Autowired(required = false)
     public void setDefinitionRepository(ProcessDefinitionRepository definitionRepository) {
         this.definitionRepository = definitionRepository;
     }
 
+    /** 方法说明：注入 JSON 序列化器（可选，用于解析定义元数据）。 */
     @Autowired(required = false)
     public void setObjectMapper(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
@@ -134,12 +144,14 @@ public class AuditLogController {
                                                 @RequestParam(defaultValue = "200") int limit,
                                                 @RequestParam(defaultValue = "desc") String order) {
         int safeLimit = Math.max(1, Math.min(limit, 500));
+        // includeSubProcess 时聚合后代子流程实例，最多收集 100 个
         List<Long> targetInstanceIds = new ArrayList<>();
         targetInstanceIds.add(instanceId);
         if (includeSubProcess && (subProcessRelationMapper != null || pendingChangeStore != null)) {
             targetInstanceIds.addAll(collectDescendantInstanceIds(instanceId));
         }
 
+        // 读取 DB 基线并按确定性 ID 建立索引，供后续合并去重
         List<AuditLogEntity> dbRows = targetInstanceIds.size() == 1
                 ? auditLogMapper.findByInstanceId(instanceId, safeLimit)
                 : auditLogMapper.findByInstanceIds(targetInstanceIds, safeLimit);
@@ -151,6 +163,7 @@ public class AuditLogController {
                 }
             }
         }
+        // 叠加未刷盘审计与生命周期节点后，再统一排序并截断到请求条数
         overlayPendingAudits(targetInstanceIds, mergedById);
         Set<Long> dbCheckedInstances = appendLifecycleMilestones(targetInstanceIds, mergedById);
 
@@ -167,6 +180,7 @@ public class AuditLogController {
         return ApiResponse.ok(enrichAuditViews(topRows, dbCheckedInstances));
     }
 
+    /** 方法说明：将内存中未落库的审计条目按确定性 ID 合并进查询结果，避免重复展示。 */
     private void overlayPendingAudits(List<Long> targetInstanceIds, Map<Long, AuditLogEntity> mergedById) {
         if (pendingChangeStore == null) {
             return;
@@ -178,7 +192,9 @@ public class AuditLogController {
                     continue;
                 }
                 long ownerId = cs.getInstanceId() != null ? cs.getInstanceId() : instId;
+                // 优先取 ChangeSet 业务时间，缺失时回退当前时间
                 LocalDateTime fallbackTime = resolveChangeSetTime(cs);
+                // 用确定性审计 ID 与已落库记录去重，同 ID 时保留 DB 记录
                 for (int i = 0; i < entries.size(); i++) {
                     AuditEntry entry = entries.get(i);
                     long auditId = AuditIdCodec.deterministicId(
@@ -207,6 +223,7 @@ public class AuditLogController {
     private static final Set<String> TERMINAL_INSTANCE_STATUSES = Set.of(
             "COMPLETED", "REJECTED", "CANCELED", "TERMINATED");
 
+    /** 方法说明：为实例补齐 START/终态结束节点，并结合未落库状态变更计算最终状态，返回已核对 DB 的实例集合。 */
     private Set<Long> appendLifecycleMilestones(List<Long> targetInstanceIds, Map<Long, AuditLogEntity> mergedById) {
         if (workflowInstanceMapper == null || targetInstanceIds.isEmpty()) {
             return Set.of();
@@ -215,6 +232,7 @@ public class AuditLogController {
         if (validIds.isEmpty()) {
             return Set.of();
         }
+        // 批量读取实例行，并顺带刷新实例到流程定义引用的缓存
         Map<Long, ProcessInstanceEntity> instancesById = new HashMap<>();
         List<ProcessInstanceEntity> loadedInstances = workflowInstanceMapper.findInstancesByIds(validIds);
         if (loadedInstances != null) {
@@ -230,6 +248,7 @@ public class AuditLogController {
                 }
             }
         }
+        // 已有 START 审计记录的实例无需补造开始节点
         Set<Long> instancesWithStart = new HashSet<>();
         for (AuditLogEntity entity : mergedById.values()) {
             if (entity != null && entity.getInstanceId() != null && "START".equals(entity.getAction())) {
@@ -241,6 +260,7 @@ public class AuditLogController {
             if (inst == null) {
                 continue;
             }
+            // 缺失开始记录的实例按启动时间与发起人补造 START 里程碑
             if (!instancesWithStart.contains(instId) && inst.getStartedAt() != null) {
                 long op = inst.getStartedBy() == null ? 0L : inst.getStartedBy();
                 long startId = AuditIdCodec.deterministicId(0L, instId, 0L, null, "START", op, 0);
@@ -259,6 +279,7 @@ public class AuditLogController {
                 });
             }
 
+            // 未落库的实例状态变更优先于 DB 状态，用于即时展示终态结束节点
             String effectiveStatus = inst.getStatus() == null ? null : InstanceStatusCodec.decode(inst.getStatus());
             LocalDateTime terminalTime = inst.getFinishedAt();
             if (pendingChangeStore != null) {
@@ -270,6 +291,7 @@ public class AuditLogController {
                 }
             }
             String normalizedStatus = effectiveStatus == null ? "" : effectiveStatus.toUpperCase(Locale.ROOT);
+            // 仅终态且有结束时间时补造实例结束里程碑
             if (TERMINAL_INSTANCE_STATUSES.contains(normalizedStatus) && terminalTime != null) {
                 String action = "INSTANCE_" + normalizedStatus;
                 long endId = AuditIdCodec.deterministicId(Long.MAX_VALUE / 2, instId, 0L, null, action, 0L, 0);
@@ -292,7 +314,9 @@ public class AuditLogController {
         return Set.copyOf(validIds);
     }
 
+    /** 方法说明：按优先级从 ChangeSet 提取展示时间（启动/节点激活/流转），均缺失时回退当前时间。 */
     private static LocalDateTime resolveChangeSetTime(ChangeSet cs) {
+        // 依次取启动、节点激活与首条流转时间，均缺失时以当前时间兜底
         if (cs.getInstanceStartChange() != null && cs.getInstanceStartChange().startedAt() != null) {
             return cs.getInstanceStartChange().startedAt();
         }
@@ -305,15 +329,18 @@ public class AuditLogController {
         return LocalDateTime.now();
     }
 
+    /** 方法说明：将审计实体补充节点 Key、节点名称与任务处理人，转换为对外视图。 */
     private List<AuditLogView> enrichAuditViews(List<AuditLogEntity> rows, Set<Long> dbCheckedInstances) {
         if (rows.isEmpty()) {
             return List.of();
         }
         Map<Long, Map<Long, String>> nodeKeysByInstance = new HashMap<>();
         Map<Long, DefinitionMeta> metaByInstance = new HashMap<>();
+        // 批量加载任务处理人，避免逐行查询
         Map<Long, Long> assigneesByTaskId = loadAssigneesForRows(rows);
 
         List<AuditLogView> views = new ArrayList<>(rows.size());
+        // 按动作类型反解节点 Key 与展示名称：START 取起始节点，INSTANCE_* 取结束节点，其余按节点 ID 反查
         for (AuditLogEntity row : rows) {
             Long instId = row.getInstanceId();
             boolean dbChecked = instId != null && dbCheckedInstances.contains(instId);
@@ -354,6 +381,7 @@ public class AuditLogController {
         return views;
     }
 
+    /** 方法说明：批量加载审计行关联任务的处理人，合并 DB 与未落库新任务。 */
     private Map<Long, Long> loadAssigneesForRows(List<AuditLogEntity> rows) {
         Set<Long> taskIdSet = new LinkedHashSet<>();
         Set<Long> instIdsWithTask = new LinkedHashSet<>();
@@ -369,6 +397,7 @@ public class AuditLogController {
             return Map.of();
         }
         Map<Long, Long> assignees = new HashMap<>();
+        // 先按任务 ID 批量回查 DB
         if (taskInstanceMapper != null) {
             List<TaskInstanceEntity> dbTasks = taskInstanceMapper.selectByIds(List.copyOf(taskIdSet));
             if (dbTasks != null) {
@@ -379,6 +408,7 @@ public class AuditLogController {
                 }
             }
         }
+        // 再用未落库新任务覆盖/补充尚未刷盘的处理人
         if (pendingChangeStore != null) {
             for (Long instId : instIdsWithTask) {
                 for (ChangeSet cs : pendingChangeStore.getAll(instId)) {
@@ -393,12 +423,14 @@ public class AuditLogController {
         return assignees;
     }
 
+    /** 方法说明：广度优先收集指定实例的后代子流程实例 ID（上限 100 个），合并 DB 与未落库关系。 */
     private List<Long> collectDescendantInstanceIds(Long instanceId) {
         List<Long> descendants = new ArrayList<>();
         Set<Long> visited = new HashSet<>();
         visited.add(instanceId);
         ArrayDeque<Long> frontier = new ArrayDeque<>();
         frontier.add(instanceId);
+        // 广度优先合并 DB 与未落库子流程关系，visited 防环且限制后代数量上限
         while (!frontier.isEmpty() && descendants.size() < MAX_DESCENDANT_INSTANCES) {
             Long current = frontier.poll();
             if (subProcessRelationMapper != null) {
@@ -437,13 +469,16 @@ public class AuditLogController {
         return descendants;
     }
 
+    /** 方法说明：解析实例绑定的流程定义元数据（起始节点与节点名称）。 */
     private DefinitionMeta resolveMetaForInstance(Long instanceId, boolean dbAlreadyChecked) {
         InstanceDefRef ref = resolveInstanceDef(instanceId, dbAlreadyChecked);
         return ref == null ? null : resolveDefinitionMeta(ref.processDefId());
     }
 
+    /** 方法说明：根据实例关联的 Token 与节点 Key 生成节点 ID 到节点 Key 的反查映射。 */
     private Map<Long, String> buildNodeKeyById(Long instanceId, DefinitionMeta meta, boolean dbAlreadyChecked) {
         InstanceDefRef ref = resolveInstanceDef(instanceId, dbAlreadyChecked);
+        // 优先从已编译定义取节点键集合，定义不可用时回退到元数据中的节点名称键
         Set<String> nodeKeys = new LinkedHashSet<>();
         if (ref != null && processDefinitionRegistry != null) {
             CompiledDefinition compiled = processDefinitionRegistry
@@ -459,6 +494,7 @@ public class AuditLogController {
         if (nodeKeys.isEmpty()) {
             return Map.of();
         }
+        // 合并 DB 与未落库 Token，按确定性节点 ID 公式反推节点 ID 到节点 Key 的映射
         Set<Long> tokenIds = new LinkedHashSet<>();
         if (executionTokenRepository != null) {
             executionTokenRepository.findByInstanceId(instanceId)
@@ -488,10 +524,12 @@ public class AuditLogController {
         return mapping;
     }
 
+    /** 方法说明：解析实例的流程定义 ID 与版本，优先本地缓存，其次 DB 与未落库变更，并写入缓存。 */
     private InstanceDefRef resolveInstanceDef(Long instanceId, boolean dbAlreadyChecked) {
         if (instanceId == null) {
             return null;
         }
+        // 命中本地缓存直接返回；否则回源 DB，缺失时再回退未落库启动变更
         InstanceDefRef cached = instanceDefCache.getIfPresent(instanceId);
         if (cached != null) {
             return cached;
@@ -519,10 +557,12 @@ public class AuditLogController {
         return resolved;
     }
 
+    /** 方法说明：按流程定义 ID 加载元数据并缓存；仓库不可用或加载失败时返回空。 */
     private DefinitionMeta resolveDefinitionMeta(long processDefId) {
         if (definitionRepository == null) {
             return null;
         }
+        // 命中元数据缓存直接返回，未命中再解析定义 JSON 并回填
         DefinitionMeta cached = definitionMetaCache.getIfPresent(processDefId);
         if (cached != null) {
             return cached;
@@ -534,12 +574,14 @@ public class AuditLogController {
         return loaded;
     }
 
+    /** 方法说明：从流程定义 JSON 解析起始节点与节点名称映射，解析异常时保留已读取部分。 */
     private DefinitionMeta loadDefinitionMeta(long processDefId) {
         try {
             return definitionRepository.findById(processDefId)
                     .map(entity -> {
                         String startKey = null;
                         Map<String, String> names = new HashMap<>();
+                        // 解析定义 JSON 中的起始节点与节点名称，解析失败仅告警不阻断查询
                         if (objectMapper != null && entity.getDefinitionJson() != null) {
                             try {
                                 var root = objectMapper.readTree(entity.getDefinitionJson());
@@ -562,6 +604,7 @@ public class AuditLogController {
                     })
                     .orElse(null);
         } catch (RuntimeException error) {
+            // 元数据加载失败时降级返回空，不影响审计日志主查询
             log.warn("读取定义元数据失败 defId={} error={}", processDefId, error.getMessage());
             return null;
         }

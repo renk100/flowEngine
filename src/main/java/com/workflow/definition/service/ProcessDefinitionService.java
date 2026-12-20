@@ -8,6 +8,7 @@ import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessDefinitionEntity;
+import com.workflow.runtime.cache.PendingChangeStore;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -30,12 +31,20 @@ public class ProcessDefinitionService {
     private final JsonDefinitionCompiler compiler;
     private final LongSupplier idGenerator;
     private final ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
-    /** 定义列表快照缓存：deploy/delete 已主动失效缓存，60 秒 TTL 避免控制台切页反复回源。 */
+    /** 待刷盘变更缓存：删除校验叠加 WAL 已确认但尚未落库的实例启动变更，避免刷盘窗口误删。 */
+    private volatile PendingChangeStore pendingChangeStore;
+    /** 定义列表快照缓存：deploy/delete/status 已主动失效缓存，60 秒 TTL 避免控制台切页反复回源。 */
     private final Cache<String, List<ProcessDefinitionView>> listCache = Caffeine.newBuilder()
             .maximumSize(1)
             .expireAfterWrite(Duration.ofSeconds(60))
             .build();
 
+    /** 方法说明：注入待落库缓存，供删除流程定义时校验尚未落库的实例启动变更。 */
+    public void setPendingChangeStore(PendingChangeStore pendingChangeStore) {
+        this.pendingChangeStore = pendingChangeStore;
+    }
+
+    /** 方法说明：注入仓库、注册中心、编译器与 ID 生成器，并校验依赖非空。 */
     public ProcessDefinitionService(
             ProcessDefinitionRepository repository,
             ProcessDefinitionRegistry registry,
@@ -93,6 +102,7 @@ public class ProcessDefinitionService {
         int attempts = 0;
         int version = repository.getNextVersion(request.keyName());
         while (true) {
+            // 每次重试都按最新版本号重写定义身份并重新编译，保证 JSON、版本与编译制品一致
             String definitionJson = normalizeIdentity(request.definitionJson(), id, version);
             CompiledDefinition compiled = compiler.compileArtifacts(definitionJson);
             ProcessDefinitionEntity entity = new ProcessDefinitionEntity(
@@ -110,6 +120,7 @@ public class ProcessDefinitionService {
                 repository.save(entity);
                 return new PersistedDefinition(version, definitionJson, compiled);
             } catch (org.springframework.dao.DuplicateKeyException conflict) {
+                // 并发部署撞唯一键时递增版本重试，超过 3 次直接失败由调用方稍后重试
                 attempts++;
                 version = repository.getNextVersion(request.keyName());
                 log.warn("流程定义并发部署冲突，重试递增版本 keyName={} attempts={}",
@@ -149,23 +160,79 @@ public class ProcessDefinitionService {
                 .toList());
     }
 
-    /** 方法说明：按编号查询流程定义详情。 */
+    /** 方法说明：按编号查询流程定义详情（已删除/归档版本按不存在处理）。 */
     public ProcessDefinitionView getById(Long id) {
         ProcessDefinitionEntity entity = repository.findById(id)
+                .filter(found -> found.getStatus() != 2)
                 .orElseThrow(() -> new IllegalArgumentException("Process definition not found for id=" + id));
         return toView(entity);
     }
 
-    /** 方法说明：软删除流程定义版本并从内存注册表移除，历史实例不受影响。 */
+    /**
+     * 方法说明：删除流程定义版本——仅允许删除从未创建过流程实例的版本。
+     * <p>存在历史实例（含 WAL 已确认尚未刷盘的启动变更）时拒绝删除并提示；
+     * 删除采用归档 status=2 保留版本号单调递增与审计追溯，同时从注册中心移除。</p>
+     */
     public void delete(Long id) {
         ProcessDefinitionEntity entity = repository.findById(id)
+                .filter(found -> found.getStatus() != 2)
                 .orElseThrow(() -> new IllegalArgumentException("Process definition not found for id=" + id));
-        if (!repository.disable(id)) {
-            throw new IllegalStateException("Process definition is already disabled for id=" + id);
+        long persistedInstances = repository.countInstances(id);
+        boolean pendingStart = hasPendingInstanceStart(id);
+        if (persistedInstances > 0 || pendingStart) {
+            throw new IllegalStateException("该流程定义已创建过流程实例，不能删除；只能删除从未创建过流程实例的版本 "
+                    + entity.getKeyName() + " v" + entity.getVersion());
+        }
+        if (!repository.archive(id)) {
+            throw new IllegalStateException("流程定义删除失败，可能已被删除或状态已变化 id=" + id);
         }
         registry.unregister(entity.getId(), entity.getVersion());
         listCache.invalidateAll();
-        log.info("流程定义已停用 id={} keyName={} version={}", id, entity.getKeyName(), entity.getVersion());
+        log.info("流程定义已删除 id={} keyName={} version={}", id, entity.getKeyName(), entity.getVersion());
+    }
+
+    /**
+     * 方法说明：切换流程定义启用状态（0=停用，1=启用）。
+     * <p>停用后只禁止发起新实例，已有实例仍使用内存注册制品继续流转；重新启用恢复可发起。</p>
+     */
+    public ProcessDefinitionView updateStatus(Long id, int status) {
+        if (status != 0 && status != 1) {
+            throw new IllegalArgumentException("status must be 0 (disabled) or 1 (enabled)");
+        }
+        ProcessDefinitionEntity entity = repository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Process definition not found for id=" + id));
+        if (entity.getStatus() == 2) {
+            throw new IllegalStateException("流程定义已删除，不能修改启用状态 id=" + id);
+        }
+        CompiledDefinition compiled = null;
+        if (status == 1 && registry.find(id, entity.getVersion()).isEmpty()) {
+            // 重新启用前先编译校验，避免把坏定义注册进运行时
+            compiled = compiler.compileArtifacts(normalizeIdentity(
+                    entity.getDefinitionJson(), entity.getId(), entity.getVersion()));
+        }
+        if (!repository.updateStatus(id, status)) {
+            throw new IllegalStateException("流程定义启用状态更新失败 id=" + id);
+        }
+        if (compiled != null) {
+            registry.register(compiled);
+        }
+        listCache.invalidateAll();
+        log.info("流程定义启用状态已更新 id={} keyName={} version={} status={}",
+                id, entity.getKeyName(), entity.getVersion(), status);
+        return getById(id);
+    }
+
+    /** 方法说明：检查 WAL 已确认但尚未落库的变更中是否存在该定义的实例启动记录。 */
+    private boolean hasPendingInstanceStart(Long processDefId) {
+        PendingChangeStore store = pendingChangeStore;
+        if (store == null || processDefId == null) {
+            return false;
+        }
+        return store.snapshotAll().values().stream()
+                .flatMap(List::stream)
+                .map(changeSet -> changeSet.getInstanceStartChange())
+                .filter(java.util.Objects::nonNull)
+                .anyMatch(start -> java.util.Objects.equals(processDefId, start.processDefId()));
     }
 
     /** 列表用摘要元信息。 */
@@ -180,6 +247,7 @@ public class ProcessDefinitionService {
         String startNodeKey = entity.getStartNodeKey() != null ? entity.getStartNodeKey() : "start";
         int nodeCount = entity.getNodeCount() != null ? entity.getNodeCount() : 0;
         String rawJson = entity.getDefinitionJson();
+        // 摘要列缺失时回退解析 JSON，仅提取缺失的起始节点或节点数，解析异常保持默认值
         if (rawJson != null && !rawJson.isBlank()) {
             try {
                 var root = objectMapper.readTree(rawJson);
@@ -217,6 +285,7 @@ public class ProcessDefinitionService {
                 entity.getCreatedAt());
     }
 
+    /** 方法说明：将持久化实体转换为携带完整定义 JSON 的流程定义视图。 */
     private ProcessDefinitionView toView(ProcessDefinitionEntity entity) {
         DefinitionSummaryMeta meta = resolveMeta(entity);
         return new ProcessDefinitionView(

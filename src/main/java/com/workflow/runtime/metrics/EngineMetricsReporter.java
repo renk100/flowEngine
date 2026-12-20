@@ -41,6 +41,7 @@ public final class EngineMetricsReporter implements AutoCloseable {
         return running.get();
     }
 
+    /** 方法说明：后台上报线程循环，按配置间隔输出指标快照直到停止。 */
     private void run() {
         while (running.get()) {
             try {
@@ -55,6 +56,7 @@ public final class EngineMetricsReporter implements AutoCloseable {
         }
     }
 
+    /** 方法说明：把指标快照格式化为单行日志文本，延迟以 P50/P95/P99 毫秒展示。 */
     private String format(EngineMetrics.Snapshot snapshot) {
         return "accepted=" + snapshot.acceptedCommands()
                 + " walEntries=" + snapshot.walEntries()
@@ -89,6 +91,7 @@ public final class EngineMetricsReporter implements AutoCloseable {
                 + " dbPoolWaiting=" + snapshot.databasePoolWaiting();
     }
 
+    /** 方法说明：将纳秒分位数组格式化为毫秒文本并附带样本数。 */
     private String millis(EngineMetrics.Percentiles percentiles) {
         return Math.round(percentiles.p50Nanos() / 1_000_000.0 * 100.0) / 100.0
                 + "/" + Math.round(percentiles.p95Nanos() / 1_000_000.0 * 100.0) / 100.0

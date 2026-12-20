@@ -57,6 +57,7 @@ class SubProcessCoordinatorTest {
     private WorkflowInstanceView parentView;
 
     @BeforeEach
+    /** 方法说明：注册父子流程定义并装配子流程协调器与内存父子关系表。 */
     void setUp() {
         registry.registerJson(PARENT_DEF);
         registry.registerJson("""
@@ -66,9 +67,13 @@ class SubProcessCoordinatorTest {
         ProcessDefinitionRepository defRepo = new ProcessDefinitionRepository() {
             private final Map<Long, ProcessDefinitionEntity> byId = new ConcurrentHashMap<>();
 
+            /** 方法说明：保存记录到内存仓库（测试替身）。 */
             @Override public void save(ProcessDefinitionEntity entity) { byId.put(entity.getId(), entity); }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public Optional<ProcessDefinitionEntity> findById(Long id) { return Optional.ofNullable(byId.get(id)); }
+            /** 方法说明：按流程 key 与版本查询定义（测试替身）。 */
             @Override public Optional<ProcessDefinitionEntity> findByKeyAndVersion(String keyName, int version) { return Optional.empty(); }
+            /** 方法说明：按流程 key 查询最新有效定义（测试替身）。 */
             @Override public Optional<ProcessDefinitionEntity> findLatestActiveByKey(String keyName) {
                 if ("childFlow".equals(keyName)) {
                     ProcessDefinitionEntity e = new ProcessDefinitionEntity();
@@ -79,15 +84,21 @@ class SubProcessCoordinatorTest {
                 }
                 return Optional.empty();
             }
+            /** 方法说明：查询全部流程定义（测试替身返回内存副本）。 */
             @Override public List<ProcessDefinitionEntity> findAll() { return new ArrayList<>(byId.values()); }
+            /** 方法说明：返回流程定义下一个版本号（测试替身固定为 1）。 */
             @Override public int getNextVersion(String keyName) { return 1; }
         };
         coordinator = new SubProcessCoordinator(
                 defRepo, registry, new SubProcessResolverRegistry(), relationMapper,
                 new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) {
                         if (id.equals(9001L)) {
                             return Optional.of(new WorkflowInstanceView(
@@ -98,7 +109,9 @@ class SubProcessCoordinatorTest {
                                 id, 200L, 1, id + 1L, "RUNNING", 88L,
                                 Map.of("result", "child-result"), LocalDateTime.now(), null));
                     }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 },
                 new InMemoryFormVariableMapper(),
@@ -175,11 +188,17 @@ class SubProcessCoordinatorTest {
         SubProcessCoordinator deepCoordinator = new SubProcessCoordinator(
                 coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
                 relationMapper, new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 }, null, childIds::incrementAndGet, 1, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         WorkflowInstanceView nested = new WorkflowInstanceView(
@@ -205,11 +224,17 @@ class SubProcessCoordinatorTest {
         coordinator.setWorkflowInstanceService(service);
         // 归属桩：仅 7001 归本节点（nodeCount=2 模拟多节点部署）
         coordinator.setShardOwnership(new com.workflow.runtime.ownership.ShardOwnership() {
+            /** 方法说明：计算实例所属分片键（分片归属测试桩）。 */
             @Override public int shardOf(long instanceId) { return 0; }
+            /** 方法说明：计算分片所属节点编号（分片归属测试桩）。 */
             @Override public int ownerNodeOfShard(int shardKey) { return 0; }
+            /** 方法说明：判断实例是否归属本节点（分片归属测试桩）。 */
             @Override public boolean isLocalOwner(long instanceId) { return instanceId == 7001L; }
+            /** 方法说明：返回分片总数（分片归属测试桩）。 */
             @Override public int shardCount() { return 4096; }
+            /** 方法说明：返回本节点编号（分片归属测试桩）。 */
             @Override public int nodeId() { return 0; }
+            /** 方法说明：返回节点总数（分片归属测试桩）。 */
             @Override public int nodeCount() { return 2; }
         });
 
@@ -250,11 +275,17 @@ class SubProcessCoordinatorTest {
         SubProcessCoordinator dynamicCoordinator = new SubProcessCoordinator(
                 coordinator.definitionRepositoryForTest(), registry, resolvers, relationMapper,
                 new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         registry.registerJson("""
@@ -305,11 +336,17 @@ class SubProcessCoordinatorTest {
         SubProcessCoordinator waitCoordinator = new SubProcessCoordinator(
                 coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
                 mapper, new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
         var failed = waitCoordinator.prepareResume(resume(5003L, "TERMINATED"), parentView);
@@ -352,7 +389,7 @@ class SubProcessCoordinatorTest {
     }
 
     @Test
-    /** 方法说明：ANY 条件——任一完成即满足，其余子流程状态仅记录不再移动父 Token。 */
+    /** 方法说明：ANY 条件——默认达标放行后同时产出待取消的兄弟子流程关系与子实例 ID 列表。 */
     void anyConditionResumesOnFirstCompletion() {
         relationMapper.seed(relationAny(5001L, "CREATED"));
         relationMapper.seed(relationAny(5002L, "CREATED"));
@@ -361,18 +398,61 @@ class SubProcessCoordinatorTest {
 
         assertEquals("end", decision.moveTo());
         assertFalse(decision.terminateParent());
+        assertEquals(List.of(5002L), decision.siblingChildIdsToCancel());
+        assertEquals(1, decision.canceledSiblingRelations().size());
+        assertEquals("CANCELED", decision.canceledSiblingRelations().getFirst().status());
     }
 
     @Test
-    /** 方法说明：M_OF_N 条件——达到 M 个完成才恢复。 */
+    /** 方法说明：节点显式关闭 cancelRemainingOnComplete=false 时，ANY 放行不取消剩余兄弟子流程。 */
+    void anyConditionKeepsSiblingsWhenCancelRemainingDisabled() {
+        String parentJson = """
+                {"processDefId":100,"version":1,"startNodeKey":"start","nodes":[
+                  {"key":"start","type":"START","edges":[{"target":"sub"}]},
+                  {"key":"sub","type":"SUBPROCESS","subProcessKeys":["childFlow","childFlow"],"completionCondition":"ANY","cancelRemainingOnComplete":false,"edges":[{"target":"end"}]},
+                  {"key":"end","type":"END","edges":[]}
+                ]}
+                """;
+        var localRegistry = new InMemoryProcessDefinitionRegistry();
+        localRegistry.register(new com.workflow.definition.compiler.JsonDefinitionCompiler().compileArtifacts(parentJson));
+        var localMapper = new InMemoryRelationMapper();
+        localMapper.seed(relationAny(5001L, "CREATED"));
+        localMapper.seed(relationAny(5002L, "CREATED"));
+        SubProcessCoordinator localCoordinator = new SubProcessCoordinator(
+                coordinator.definitionRepositoryForTest(), localRegistry, new SubProcessResolverRegistry(),
+                localMapper, com.workflow.TestDoubles.workflowInstanceRepository(), null,
+                new AtomicLong(6000L)::incrementAndGet, 8,
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
+        try {
+            var decision = localCoordinator.prepareResume(resume(5001L, "COMPLETED"), parentView);
+            assertEquals("end", decision.moveTo());
+            assertTrue(decision.siblingChildIdsToCancel().isEmpty());
+            assertTrue(decision.canceledSiblingRelations().isEmpty());
+        } finally {
+            localCoordinator.close();
+        }
+    }
+
+    @Test
+    /** 方法说明：M_OF_N 条件——达到 M 个完成才恢复并取消第 3 个在途兄弟；已标记 CANCELED 的迟到回调被忽略。 */
     void mOfNConditionRequiresCount() {
         relationMapper.seed(relationMOfN(5001L, "CREATED"));
         relationMapper.seed(relationMOfN(5002L, "CREATED"));
         relationMapper.seed(relationMOfN(5003L, "CREATED"));
 
-        assertEquals("", coordinator.prepareResume(resume(5001L, "COMPLETED"), parentView).moveTo());
+        var first = coordinator.prepareResume(resume(5001L, "COMPLETED"), parentView);
+        assertEquals("", first.moveTo());
+        assertTrue(first.siblingChildIdsToCancel().isEmpty());
         relationMapper.markTerminal(5001L, "COMPLETED", LocalDateTime.now());
-        assertEquals("end", coordinator.prepareResume(resume(5002L, "COMPLETED"), parentView).moveTo());
+        var second = coordinator.prepareResume(resume(5002L, "COMPLETED"), parentView);
+        assertEquals("end", second.moveTo());
+        assertEquals(List.of(5003L), second.siblingChildIdsToCancel());
+
+        // 模拟 5003 已被标记为 CANCELED，其迟到完成回调必须被忽略
+        relationMapper.markTerminal(5003L, "CANCELED", LocalDateTime.now());
+        var late = coordinator.prepareResume(resume(5003L, "COMPLETED"), parentView);
+        assertEquals("", late.moveTo());
+        assertTrue(late.terminalRelation() == null);
     }
 
     @Test
@@ -384,11 +464,17 @@ class SubProcessCoordinatorTest {
         SubProcessCoordinator policyCoordinator = new SubProcessCoordinator(
                 coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
                 mapper, new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
@@ -406,11 +492,17 @@ class SubProcessCoordinatorTest {
         SubProcessCoordinator policyCoordinator = new SubProcessCoordinator(
                 coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
                 mapper, new com.workflow.instance.WorkflowInstanceRepository() {
+                    /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
                     @Override public void saveInstance(WorkflowInstanceView instance) { }
+                    /** 方法说明：保存实例当前节点（测试替身）。 */
                     @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                    /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
                     @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                    /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
                     @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                    /** 方法说明：查询实例当前节点列表（测试替身）。 */
                     @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                    /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
                     @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
                 }, null, childIds::incrementAndGet, 8, tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
 
@@ -503,13 +595,56 @@ class SubProcessCoordinatorTest {
     }
 
     @Test
+    /** 方法说明：关系已进入任一终态（完成/终止/失败/取消/撤回）后，重复或迟到回调必须返回空决策，
+     *  不重复计数、不产生兄弟取消、不回写变量。 */
+    void terminalRelationCallbackIsIgnoredIdempotently() {
+        for (String terminalStatus : List.of("COMPLETED", "TERMINATED", "FAILED", "CANCELED", "RECALLED")) {
+            InMemoryRelationMapper mapper = new InMemoryRelationMapper();
+            mapper.seed(relation(5001L, terminalStatus));
+            mapper.seed(relation(5002L, "CREATED"));
+            SubProcessCoordinator local = new SubProcessCoordinator(
+                    coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
+                    mapper, new com.workflow.instance.WorkflowInstanceRepository() {
+                        /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
+                        @Override public void saveInstance(WorkflowInstanceView instance) { }
+                        /** 方法说明：保存实例当前节点（测试替身）。 */
+                        @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+                        /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
+                        @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+                        /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
+                        @Override public Optional<WorkflowInstanceView> findById(Long id) { return Optional.empty(); }
+                        /** 方法说明：查询实例当前节点列表（测试替身）。 */
+                        @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+                        /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
+                        @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
+                    }, new InMemoryFormVariableMapper(), childIds::incrementAndGet, 8,
+                    tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
+
+            var decision = local.prepareResume(resume(5001L, "COMPLETED"), parentView);
+
+            assertEquals(null, decision.terminalRelation(), "终态关系 " + terminalStatus + " 应忽略重复回调");
+            assertEquals("", decision.moveTo());
+            assertFalse(decision.terminateParent());
+            assertTrue(decision.writebackVariables().isEmpty());
+            assertTrue(decision.canceledSiblingRelations().isEmpty());
+            assertTrue(decision.siblingChildIdsToCancel().isEmpty());
+            assertEquals("CREATED", mapper.findByChildInstance(5002L).getStatus(),
+                    "重复回调不得误取消同节点兄弟关系");
+        }
+    }
+
+    @Test
     /** 方法说明：模拟 JVM 重启后 childInstances 内存缓存为空时，maybeEmitCompletionEvent 仍能回源实例表发出完成事件。 */
     void maybeEmitCompletionEventFallsBackToRepositoryAfterRestart() {
         long restartedChildId = 9501L;
         var repo = new com.workflow.instance.WorkflowInstanceRepository() {
+            /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
             @Override public void saveInstance(WorkflowInstanceView instance) { }
+            /** 方法说明：保存实例当前节点（测试替身）。 */
             @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+            /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
             @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public Optional<WorkflowInstanceView> findById(Long id) {
                 if (id.equals(restartedChildId)) {
                     return Optional.of(new WorkflowInstanceView(
@@ -519,7 +654,9 @@ class SubProcessCoordinatorTest {
                 }
                 return Optional.empty();
             }
+            /** 方法说明：查询实例当前节点列表（测试替身）。 */
             @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+            /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
             @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
         };
         SubProcessCoordinator restarted = new SubProcessCoordinator(
@@ -567,6 +704,7 @@ class SubProcessCoordinatorTest {
         return registry.find(200L, 1).orElseThrow();
     }
 
+    /** 方法说明：构造发往父流程的子流程恢复测试命令。 */
     private static Command resume(Long childId, String status) {
         Command command = new Command();
         command.setAction(ActionType.SUB_PROCESS_RESUME);
@@ -577,22 +715,27 @@ class SubProcessCoordinatorTest {
         return command;
     }
 
+    /** 方法说明：构造默认 ALL 条件与 WAIT 策略的子流程关系测试实体。 */
     private static SubProcessRelationEntity relation(Long childId, String status) {
         return relation(childId, SubProcessCompletionCondition.ALL, SubProcessErrorPolicy.WAIT, 1, status);
     }
 
+    /** 方法说明：构造 ANY 完成条件的子流程关系测试实体。 */
     private static SubProcessRelationEntity relationAny(Long childId, String status) {
         return relation(childId, SubProcessCompletionCondition.ANY, SubProcessErrorPolicy.WAIT, 1, status);
     }
 
+    /** 方法说明：构造 M_OF_N（M=2）完成条件的子流程关系测试实体。 */
     private static SubProcessRelationEntity relationMOfN(Long childId, String status) {
         return relation(childId, SubProcessCompletionCondition.M_OF_N, SubProcessErrorPolicy.WAIT, 2, status);
     }
 
+    /** 方法说明：构造指定异常策略的子流程关系测试实体。 */
     private static SubProcessRelationEntity relationPolicy(Long childId, SubProcessErrorPolicy policy, String status) {
         return relation(childId, SubProcessCompletionCondition.ALL, policy, 1, status);
     }
 
+    /** 方法说明：构造指定完成条件、异常策略、所需数量与状态的子流程关系测试实体。 */
     private static SubProcessRelationEntity relation(Long childId, SubProcessCompletionCondition condition,
                                                      SubProcessErrorPolicy policy, int required, String status) {
         SubProcessRelationEntity e = new SubProcessRelationEntity();
@@ -617,21 +760,27 @@ class SubProcessCoordinatorTest {
     static class InMemoryRelationMapper implements SubProcessRelationMapper {
         private final Map<Long, SubProcessRelationEntity> byChild = new ConcurrentHashMap<>();
 
+        /** 方法说明：向内存关系表写入一条子流程关系测试数据。 */
         void seed(SubProcessRelationEntity entity) { byChild.put(entity.getChildInstanceId(), entity); }
 
+        /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
         @Override public int batchInsert(List<SubProcessRelationEntity> entities) {
             entities.forEach(e -> byChild.put(e.getChildInstanceId(), e));
             return entities.size();
         }
+        /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
         @Override public int insert(SubProcessRelationEntity entity) { byChild.put(entity.getChildInstanceId(), entity); return 1; }
+        /** 方法说明：将子流程关系标记为终态（测试替身按当前状态判断是否更新）。 */
         @Override public int markTerminal(Long id, String status, java.time.LocalDateTime completedAt) {
             SubProcessRelationEntity e = byChild.get(id);
-            if (e != null && !List.of("COMPLETED", "TERMINATED", "FAILED", "RECALLED").contains(e.getStatus())) {
+            if (e != null && !List.of("COMPLETED", "TERMINATED", "FAILED", "RECALLED", "CANCELED")
+                    .contains(e.getStatus())) {
                 e.setStatus(status);
                 e.setCompletedAt(completedAt);
             }
             return 1;
         }
+        /** 方法说明：将终态子流程关系重置为 CREATED（测试替身）。 */
         @Override public int resetToCreated(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && List.of("COMPLETED", "TERMINATED", "FAILED").contains(e.getStatus())) {
@@ -641,6 +790,7 @@ class SubProcessCoordinatorTest {
             }
             return 0;
         }
+        /** 方法说明：将 RECALLED 子流程关系恢复为 CREATED（测试替身）。 */
         @Override public int restoreFromRecalled(Long id) {
             SubProcessRelationEntity e = byChild.get(id);
             if (e != null && "RECALLED".equals(e.getStatus())) {
@@ -650,12 +800,14 @@ class SubProcessCoordinatorTest {
             }
             return 0;
         }
+        /** 方法说明：按父实例与父节点 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentNode(Long parentInstanceId, Long parentNodeId) {
             return byChild.values().stream()
                     .filter(e -> e.getParentInstanceId().equals(parentInstanceId)
                             && e.getParentNodeId().equals(parentNodeId))
                     .toList();
         }
+        /** 方法说明：按父实例 ID 查询子流程关系列表（测试替身）。 */
         @Override public List<SubProcessRelationEntity> findByParentInstance(Long parentInstanceId) {
             return byChild.values().stream()
                     .filter(e -> e.getParentInstanceId().equals(parentInstanceId))
@@ -687,6 +839,7 @@ class SubProcessCoordinatorTest {
                     .limit(limit)
                     .toList();
         }
+        /** 方法说明：按子实例 ID 查询父子关系（测试替身）。 */
         @Override public SubProcessRelationEntity findByChildInstance(Long childInstanceId) {
             return byChild.get(childInstanceId);
         }
@@ -694,9 +847,13 @@ class SubProcessCoordinatorTest {
 
     /** 内存版流程变量 Mapper，模拟子流程终态变量回读。 */
     static class InMemoryFormVariableMapper implements FormVariableMapper {
+        /** 方法说明：新增或更新记录（测试替身返回影响行数）。 */
         @Override public int upsert(FormVariableEntity entity) { return 1; }
+        /** 方法说明：按实例与变量 key 删除表单变量（测试替身）。 */
         @Override public int deleteByInstanceAndKey(Long instanceId, String varKey) { return 0; }
+        /** 方法说明：批量新增或更新记录（测试替身返回处理条数）。 */
         @Override public int batchUpsert(java.util.List<FormVariableEntity> entities) { return entities.size(); }
+        /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
         @Override public java.util.List<FormVariableEntity> selectByInstanceId(Long instanceId) {
             FormVariableEntity e = new FormVariableEntity();
             e.setInstanceId(instanceId);
@@ -710,6 +867,7 @@ class SubProcessCoordinatorTest {
     static class CapturingResolver implements com.workflow.resolver.CommandResolver {
         final java.util.List<Command> submitted = new java.util.concurrent.CopyOnWriteArrayList<>();
 
+        /** 方法说明：记录并返回解析成功结果（捕获型命令解析器替身）。 */
         @Override public com.workflow.resolver.ResolveResult resolve(Command command) {
             submitted.add(command);
             return new com.workflow.resolver.ResolveResult(true, command.getInstanceId(), command.getNodeId());

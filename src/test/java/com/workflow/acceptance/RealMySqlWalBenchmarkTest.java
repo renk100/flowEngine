@@ -84,6 +84,7 @@ class RealMySqlWalBenchmarkTest {
                 mean(emptyTxMs));
     }
 
+    /** 方法说明：对 Double 延迟列表计算指定分位值（毫秒）。 */
     private static double percentileMs(List<Double> values, double ratio) {
         if (values.isEmpty()) return 0.0;
         List<Double> ordered = new ArrayList<>(values);
@@ -92,6 +93,7 @@ class RealMySqlWalBenchmarkTest {
         return ordered.get(Math.max(0, index));
     }
 
+    /** 方法说明：计算 Double 列表的算术平均值，空列表返回 0。 */
     private static double mean(List<Double> values) {
         if (values.isEmpty()) return 0.0;
         return values.stream().mapToDouble(Double::doubleValue).sum() / values.size();
@@ -443,6 +445,7 @@ class RealMySqlWalBenchmarkTest {
         });
     }
 
+    /** 方法说明：按真实表主键列名统计本轮 ID 范围内的记录数。 */
     private int countByInstance(String table, long idBase, int total) {
         // process_instance 的主键历史上命名为 id，其余运行态表使用 instance_id；
         // 基准校验必须使用真实 schema 列名，不能因校验 SQL 错误而误判 StorageSink。
@@ -452,6 +455,7 @@ class RealMySqlWalBenchmarkTest {
                 idBase + 1L, idBase + total);
     }
 
+    /** 方法说明：计算统一启动 ChangeSet 的平均序列化字节数。 */
     private static double averagePayloadBytes(List<ChangeSet> changes) {
         return ApplicationBenchmarkWorkload.averageSerializedBytes(
                 tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build(), changes);
@@ -494,22 +498,26 @@ class RealMySqlWalBenchmarkTest {
         return result;
     }
 
+    /** 方法说明：读取 benchmark 总请求数环境变量或默认值。 */
     private static int total() {
         String value = System.getenv("WORKFLOW_BENCHMARK_TOTAL");
         return value == null || value.isBlank()
                 ? ApplicationBenchmarkWorkload.DEFAULT_TOTAL : Math.max(1, Integer.parseInt(value));
     }
 
+    /** 方法说明：读取 WAL 批量大小环境变量或默认值。 */
     private static int walBatchSize() {
         String value = System.getenv("WORKFLOW_WAL_BATCH_SIZE");
         return value == null || value.isBlank()
                 ? ApplicationBenchmarkWorkload.DEFAULT_WAL_BATCH_SIZE : Math.max(1, Integer.parseInt(value));
     }
 
+    /** 方法说明：读取强一致提交调用方并发数环境变量，默认 32。 */
     private static int strongCommitCallerConcurrency() {
         return Integer.parseInt(System.getenv().getOrDefault("WORKFLOW_STRONG_COMMIT_CALLER_CONCURRENCY", "32"));
     }
 
+    /** 方法说明：基于当前时间生成本轮基准使用的实例 ID 起始值。 */
     private static long idBase() {
         return (System.currentTimeMillis() * 1_000L) + 100_000_000L;
     }

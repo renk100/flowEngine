@@ -2,6 +2,7 @@
 package com.workflow.definition.model;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 编译期生成的表达式 IR（Intermediate Representation）。
@@ -16,4 +17,14 @@ public interface ExpressionIR {
 
     /** 方法说明：基于运行时变量帧求值表达式，拿当前流程变量跑一遍这条线上的条件。返回布尔结果 */
     boolean evaluate(Map<String, Object> variables);
+
+    /** 方法说明：返回表达式引用的变量名集合（供运行图预测判断是否缺变量）。 */
+    default Set<String> referencedVariables() {
+        return Set.of();
+    }
+
+    /** 方法说明：返回原始条件表达式文本（供运行图预测展示原因）。 */
+    default String rawExpression() {
+        return "";
+    }
 }

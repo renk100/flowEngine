@@ -329,6 +329,16 @@ public class ChangeSet {
     private List<Long> reactivatedRecordIds = new ArrayList<>();
 
     // ────────────────────────────────────────────────────────────────
+    // 动态指派与退回路由状态
+    // ────────────────────────────────────────────────────────────────
+
+    /** 前置审批节点对后续审批节点审批人或网关分支的动态指派变更（随 WAL/WriteBuffer 同事务提交）。 */
+    private List<NodeDesignationChange> nodeDesignationChanges = new ArrayList<>();
+
+    /** 退回路由状态变更（直送栈推入/消费、顺序退回清栈、退回至开始节点状态）。 */
+    private List<ReturnRouteChange> returnRouteChanges = new ArrayList<>();
+
+    // ────────────────────────────────────────────────────────────────
     // freeze 机制
     // ────────────────────────────────────────────────────────────────
 
@@ -365,6 +375,8 @@ public class ChangeSet {
         actionRecallRecords = List.copyOf(actionRecallRecords);
         recalledRecordIds = List.copyOf(recalledRecordIds);
         reactivatedRecordIds = List.copyOf(reactivatedRecordIds);
+        nodeDesignationChanges = List.copyOf(nodeDesignationChanges);
+        returnRouteChanges = List.copyOf(returnRouteChanges);
     }
 
     /** 方法说明：校验变更集仍可修改，已冻结时抛出状态异常。 */
@@ -595,6 +607,36 @@ public class ChangeSet {
         if (recordId != null) reactivatedRecordIds.add(recordId);
     }
 
+    /** 读取动态指派变更列表。 */
+    public List<NodeDesignationChange> getNodeDesignationChanges() { return nodeDesignationChanges; }
+
+    /** Jackson 反序列化恢复动态指派变更列表。 */
+    public void setNodeDesignationChanges(List<NodeDesignationChange> changes) {
+        assertMutable();
+        this.nodeDesignationChanges = changes == null ? new ArrayList<>() : new ArrayList<>(changes);
+    }
+
+    /** 追加动态指派变更（与源审批动作同一 WAL 原子提交）。 */
+    public void addNodeDesignationChange(NodeDesignationChange change) {
+        assertMutable();
+        if (change != null) nodeDesignationChanges.add(change);
+    }
+
+    /** 读取退回路由状态变更列表。 */
+    public List<ReturnRouteChange> getReturnRouteChanges() { return returnRouteChanges; }
+
+    /** Jackson 反序列化恢复退回路由状态变更列表。 */
+    public void setReturnRouteChanges(List<ReturnRouteChange> changes) {
+        assertMutable();
+        this.returnRouteChanges = changes == null ? new ArrayList<>() : new ArrayList<>(changes);
+    }
+
+    /** 追加退回路由状态变更（直送栈推入/消费、顺序清栈或退回开始节点等待态）。 */
+    public void addReturnRouteChange(ReturnRouteChange change) {
+        assertMutable();
+        if (change != null) returnRouteChanges.add(change);
+    }
+
     /** 读取跨节点激活命令列表（Kernel applySignals 消费）。 */
     public List<NodeActivationRecord> getNodeActivationRecords() { return nodeActivationRecords; }
 
@@ -748,6 +790,8 @@ public class ChangeSet {
         actionRecallRecords.addAll(other.getActionRecallRecords());
         recalledRecordIds.addAll(other.getRecalledRecordIds());
         reactivatedRecordIds.addAll(other.getReactivatedRecordIds());
+        nodeDesignationChanges.addAll(other.getNodeDesignationChanges());
+        returnRouteChanges.addAll(other.getReturnRouteChanges());
         if (instanceId == null) instanceId = other.getInstanceId();
         if (nodeId == null) nodeId = other.getNodeId();
         if (traceId == null) traceId = other.getTraceId();

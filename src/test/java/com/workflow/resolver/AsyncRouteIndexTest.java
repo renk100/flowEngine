@@ -92,6 +92,19 @@ class AsyncRouteIndexTest {
     }
 
     @Test
+    /** 方法说明：远端路由读取异常时降级为空结果（交由数据库兜底），不得把存储故障抛成请求 500。 */
+    void remoteReadFailureDegradesToEmptyForDatabaseFallback() {
+        BlockingRouteIndex delegate = new BlockingRouteIndex();
+        delegate.failReads = true;
+        AsyncRouteIndex index = new AsyncRouteIndex(delegate, 100, Duration.ofMinutes(5), 1, 16);
+        try {
+            assertTrue(index.getTaskRoute(99L).isEmpty());
+            assertTrue(index.getActiveNodes(7L).isEmpty());
+        } finally {
+            index.close();
+        }
+    }
+
     /** 方法说明：节点终态移除活动节点——本地立即生效、远端 SREM 异步转发（防止集合只增不减）。 */
     void removesActiveNodeLocallyAndForwardsAsync() throws Exception {
         RecordingRouteIndex delegate = new RecordingRouteIndex();
@@ -130,13 +143,19 @@ class AsyncRouteIndexTest {
         private final List<String> removed = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         private final List<Long> cleared = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
 
+        /** 方法说明：记录型路由索引桩：查询任务路由返回空。 */
         @Override public Optional<RouteInfo> getTaskRoute(Long taskId) { return Optional.empty(); }
+        /** 方法说明：记录型路由索引桩：任务路由写入为空实现。 */
         @Override public void putTaskRoute(Long taskId, RouteInfo routeInfo) { }
+        /** 方法说明：记录型路由索引桩：查询活动节点返回空列表。 */
         @Override public List<Long> getActiveNodes(Long instanceId) { return List.of(); }
+        /** 方法说明：记录型路由索引桩：登记活动节点为空实现。 */
         @Override public void putActiveNode(Long instanceId, Long nodeId) { }
+        /** 方法说明：记录型路由索引桩：记录被移除的活动节点。 */
         @Override public void removeActiveNode(Long instanceId, Long nodeId) {
             removed.add(instanceId + ":" + nodeId);
         }
+        /** 方法说明：记录型路由索引桩：记录被清空活动节点的实例。 */
         @Override public void clearActiveNodes(Long instanceId) { cleared.add(instanceId); }
     }
 
@@ -149,15 +168,22 @@ class AsyncRouteIndexTest {
         private final AtomicInteger attemptedWrites = new AtomicInteger();
         private final AtomicInteger taskReads = new AtomicInteger();
         private volatile int failuresBeforeSuccess;
+        /** 测试开关：模拟远端读取整体不可用（Redis 断连）。 */
+        private volatile boolean failReads;
         private Optional<RouteInfo> remoteRoute = Optional.empty();
 
         @Override
+        /** 方法说明：计数远端路由查询并返回预置路由；failReads=true 时模拟远端读取异常。 */
         public Optional<RouteInfo> getTaskRoute(Long taskId) {
             taskReads.incrementAndGet();
+            if (failReads) {
+                throw new IllegalStateException("route backend unavailable");
+            }
             return remoteRoute;
         }
 
         @Override
+        /** 方法说明：模拟阻塞或失败的远端路由写入以验证异步重试。 */
         public void putTaskRoute(Long taskId, RouteInfo routeInfo) {
             int attempt = attemptedWrites.incrementAndGet();
             writeStarted.countDown();
@@ -175,11 +201,16 @@ class AsyncRouteIndexTest {
         }
 
         @Override
+        /** 方法说明：阻塞型路由索引桩：failReads=true 时模拟远端读取异常，否则返回空列表。 */
         public List<Long> getActiveNodes(Long instanceId) {
+            if (failReads) {
+                throw new IllegalStateException("route backend unavailable");
+            }
             return List.of();
         }
 
         @Override
+        /** 方法说明：阻塞型路由索引桩：登记活动节点为空实现。 */
         public void putActiveNode(Long instanceId, Long nodeId) {
             // 当前测试只验证任务路由；ActiveNode 由同一实现覆盖。
         }

@@ -152,6 +152,7 @@ class IdempotencyDefenseBenchmarkTest {
         assertTrue(opsPerSec > 0);
     }
 
+    /** 方法说明：构造含 5 个待办任务的节点状态并执行单次审批，用于测量任务级 PENDING 校验开销。 */
     private NodeExecutionResult executeSingleApproval(ApprovalNodeExecutor executor, int seq) {
         NodeState state = NodeState.freshInit(1000L + seq, 11L, "approve", 5);
         state.registerTask(201L);
@@ -166,6 +167,7 @@ class IdempotencyDefenseBenchmarkTest {
                 ExecutionToken.root(9001L, "approve"), state, List.of(cmd), Map.of()));
     }
 
+    /** 方法说明：按指定并发、DB/Redis RTT 与 businessKey 开关运行发起压测场景并输出延迟统计。 */
     private void runStartCase(String label,
                               int count,
                               long dbRttNanos,
@@ -282,6 +284,7 @@ class IdempotencyDefenseBenchmarkTest {
         }
     }
 
+    /** 方法说明：按指定并发与 Redis RTT 运行请求指纹防抖过滤器压测场景并输出延迟统计。 */
     private void runDedupCase(String label,
                               int count,
                               long redisRttNanos,
@@ -363,6 +366,7 @@ class IdempotencyDefenseBenchmarkTest {
         }
     }
 
+    /** 方法说明：构造带鉴权、链路与可选幂等序头的 Mock HTTP 请求。 */
     private MockHttpServletRequest buildRequest(byte[] body, String traceId, String tenantHeader) {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/v1/instances/start");
         req.setContentType("application/json");
@@ -375,6 +379,7 @@ class IdempotencyDefenseBenchmarkTest {
         return req;
     }
 
+    /** 方法说明：计算并打印 TPS、P50/P95/P99 延迟及 DB/Redis 调用次数。 */
     private void printLatencyStats(String group, String label, int count, long wallNanos,
                                    long[] latenciesNanos, long dbCalls, long redisCalls) {
         List<Long> sorted = new ArrayList<>(latenciesNanos.length);
@@ -389,11 +394,13 @@ class IdempotencyDefenseBenchmarkTest {
                 pctMs(sorted, 0.50), pctMs(sorted, 0.95), pctMs(sorted, 0.99), dbCalls, redisCalls);
     }
 
+    /** 方法说明：对有序纳秒延迟列表计算指定分位值并转换为毫秒。 */
     private static double pctMs(List<Long> sorted, double q) {
         int idx = Math.min(sorted.size() - 1, Math.max(0, (int) Math.ceil(q * sorted.size()) - 1));
         return sorted.get(idx) / 1_000_000.0;
     }
 
+    /** 方法说明：递归删除基准临时目录，忽略删除异常。 */
     private static void deleteDirectory(Path dir) throws Exception {
         if (!Files.exists(dir)) {
             return;
@@ -409,8 +416,11 @@ class IdempotencyDefenseBenchmarkTest {
     }
 
     private static final class NoOpSink implements StorageSink {
+        /** 方法说明：空写存储替身，避免压测期间引入数据库 IO。 */
         @Override public void write(int shardKey, List<ChangeSet> batch) { }
+        /** 方法说明：空死信处理替身。 */
         @Override public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) { }
+        /** 方法说明：返回检查点占位值 0。 */
         @Override public long lastCheckpoint(int shardKey) { return 0L; }
     }
 
@@ -420,10 +430,12 @@ class IdempotencyDefenseBenchmarkTest {
         private final Map<String, WorkflowInstanceView> byBusinessKey = new ConcurrentHashMap<>();
         final AtomicLong dbFindByBusinessKeyCalls = new AtomicLong();
 
+        /** 方法说明：构造带可配置模拟数据库 RTT 的实例仓库替身。 */
         CountingWorkflowInstanceRepository(long rttNanos) {
             this.rttNanos = rttNanos;
         }
 
+        /** 方法说明：保存实例并按 businessKey 建立内存索引。 */
         @Override
         public void saveInstance(WorkflowInstanceView instance) {
             byId.put(instance.instanceId(), instance);
@@ -432,12 +444,15 @@ class IdempotencyDefenseBenchmarkTest {
             }
         }
 
+        /** 方法说明：保存当前节点的空实现，压测不关注节点视图。 */
         @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
         @Override public void appendRecord(WorkflowRecordView record) { }
+        /** 方法说明：按实例 ID 返回内存中的实例视图。 */
         @Override public Optional<WorkflowInstanceView> findById(Long instanceId) {
             return Optional.ofNullable(byId.get(instanceId));
         }
 
+        /** 方法说明：按 businessKey 查询实例并记录调用次数、模拟数据库 RTT。 */
         @Override
         public Optional<WorkflowInstanceView> findByBusinessKey(String businessKey) {
             dbFindByBusinessKeyCalls.incrementAndGet();
@@ -447,7 +462,9 @@ class IdempotencyDefenseBenchmarkTest {
             return Optional.ofNullable(byBusinessKey.get(businessKey));
         }
 
+        /** 方法说明：返回当前节点的空列表替身。 */
         @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+        /** 方法说明：返回流转记录的空列表替身。 */
         @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
     }
 
@@ -456,15 +473,18 @@ class IdempotencyDefenseBenchmarkTest {
         private final Map<String, IdempotencyRecord> records = new ConcurrentHashMap<>();
         final AtomicLong getOrCreateCalls = new AtomicLong();
 
+        /** 方法说明：构造带可配置模拟 Redis RTT 的幂等存储替身。 */
         CountingIdempotencyStore(long rttNanos) {
             this.rttNanos = rttNanos;
         }
 
+        /** 方法说明：按 commandId 查询已缓存的幂等记录。 */
         @Override
         public Optional<IdempotencyRecord> get(String commandId) {
             return Optional.ofNullable(records.get(commandId));
         }
 
+        /** 方法说明：记录调用次数、模拟 Redis RTT 并原子写入 PROCESSING 记录。 */
         @Override
         public Optional<IdempotencyRecord> getOrCreateProcessing(String commandId, String payloadHash, Duration ttl) {
             getOrCreateCalls.incrementAndGet();
@@ -476,23 +496,27 @@ class IdempotencyDefenseBenchmarkTest {
             return Optional.ofNullable(existing);
         }
 
+        /** 方法说明：尝试写入 PROCESSING 记录，已存在时返回 false。 */
         @Override
         public boolean putProcessingIfAbsent(String commandId, String payloadHash, Duration ttl) {
             return records.putIfAbsent(
                     commandId, new IdempotencyRecord(payloadHash, IdempotencyStatus.PROCESSING, null)) == null;
         }
 
+        /** 方法说明：将幂等记录标记为成功并缓存响应。 */
         @Override
         public void markSucceeded(String commandId, String payloadHash, ApiResponse<?> response, Duration ttl) {
             // 对齐 LocalFirstIdempotencyStore：本地立即写，Redis 走后台异步队列，不阻塞热路径
             records.put(commandId, new IdempotencyRecord(payloadHash, IdempotencyStatus.SUCCEEDED, response));
         }
 
+        /** 方法说明：将幂等记录标记为失败并缓存响应。 */
         @Override
         public void markFailed(String commandId, String payloadHash, ApiResponse<?> response, Duration ttl) {
             records.put(commandId, new IdempotencyRecord(payloadHash, IdempotencyStatus.FAILED, response));
         }
 
+        /** 方法说明：删除指定 commandId 的幂等记录。 */
         @Override
         public void delete(String commandId) {
             records.remove(commandId);

@@ -97,6 +97,7 @@ class EngineOptimizationBenchmarkTest {
         }
     }
 
+    /** 方法说明：构造只含实例、节点与 LSN 的最小 ChangeSet 供调度基准使用。 */
     private static ChangeSet changeSet(long instanceId) {
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(instanceId);
@@ -105,6 +106,7 @@ class EngineOptimizationBenchmarkTest {
         return changeSet;
     }
 
+    /** 方法说明：通过反射读取 WriteBuffer 的待调度刷盘任务数诊断值。 */
     private static int pendingFlushTaskCount(WriteBuffer buffer) {
         try {
             Method method = WriteBuffer.class.getDeclaredMethod("pendingFlushTaskCount");
@@ -150,16 +152,19 @@ class EngineOptimizationBenchmarkTest {
     }
 
     private static final class NoOpSink implements StorageSink {
+        /** 方法说明：空写存储实现，基准只测调度结构不引入数据库与网络 IO。 */
         @Override
         public void write(int shardKey, List<ChangeSet> batch) {
             // 只测调度结构，不引入数据库或网络 IO。
         }
 
+        /** 方法说明：基准不应产生死信，调用即抛出断言错误。 */
         @Override
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             throw new AssertionError("benchmark must not dead-letter data");
         }
 
+        /** 方法说明：返回检查点占位值 0。 */
         @Override
         public long lastCheckpoint(int shardKey) {
             return 0L;

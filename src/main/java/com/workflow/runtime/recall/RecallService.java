@@ -197,6 +197,7 @@ public class RecallService {
     // 分支 A 辅助：父流程 A -> 子流程(A1) 的子流程校验与无事件取消
     // ────────────────────────────────────────────────────────────────
 
+    /** 方法说明：在父流程实例分片内确认父流程仍在运行、Token 仍等待该子流程且台账仍有效。 */
     private void verifyParentReadyForChildRollback(ActionRecallRecord parentRecord) {
         submitter.executeInInstanceShard(parentRecord.instanceId(), "recall-precheck-" + parentRecord.id(), () -> {
             ensureRecordStillActive(parentRecord);
@@ -214,12 +215,14 @@ public class RecallService {
         });
     }
 
+    /** 方法说明：逐个递归校验所有待取消子流程均未被后续操作触碰。 */
     private void verifyChildrenUntouchedRecursive(List<Long> childInstanceIds) {
         for (Long childId : childInstanceIds) {
             verifyChildUntouchedRecursive(childId);
         }
     }
 
+    /** 方法说明：先递归校验嵌套子流程，再在子流程所属分片内校验自身未被操作。 */
     private void verifyChildUntouchedRecursive(Long childId) {
         List<Long> nestedChildren = directChildInstances(childId);
         if (!nestedChildren.isEmpty()) {
@@ -231,6 +234,7 @@ public class RecallService {
         });
     }
 
+    /** 方法说明：在分片内确认子流程无活动台账、状态可取消且任务均未进入审批结果状态。 */
     private void verifyUntouchedChildInShard(Long childId) {
         List<ActionRecallRecord> childActions = recallRecordStore.findActiveByInstanceId(childId);
         if (!childActions.isEmpty()) {
@@ -267,11 +271,16 @@ public class RecallService {
         }
     }
 
+    /**
+     * 方法说明：递归取消未被操作的目标子流程及其嵌套子流程，作废未处理任务与 Token，
+     * 并记录补偿上下文供父流程回滚失败时恢复。
+     */
     private void rollbackUntouchedChildRecursive(Long childId,
                                                  String commandId,
                                                  List<Long> canceledCollector,
                                                  List<CanceledChildCompensation> compensations) {
         List<Long> nestedChildren = directChildInstances(childId);
+        // 先递归处理嵌套子流程，再取消当前子流程，确保子节点先于父节点收口
         for (Long grandChildId : nestedChildren) {
             rollbackUntouchedChildRecursive(grandChildId, commandId, canceledCollector, compensations);
         }
@@ -290,11 +299,13 @@ public class RecallService {
             List<Long> voidedNodeIds = new ArrayList<>();
             List<Long> voidedTaskIds = new ArrayList<>();
             List<RecallCommitRequest.RestoredTaskInfo> preCancelPendingTasks = new ArrayList<>();
+            // 汇总当前轮待作废待办任务、节点与 Token，供撤销后记录补偿上下文
             List<ExecutionToken> currentTokens = submitter.loadInstanceTokens(childId);
             List<ExecutionToken> updatedTokens = new ArrayList<>();
             Long lastNodeId = null;
             String lastNodeKey = "start";
 
+            // 仅作废仍在活跃作用域节点的待办任务，并把 ACTIVE/WAITING/JOINING Token 标记为 CANCELED
             for (ExecutionToken token : currentTokens) {
                 if (token.currentNodeKey() != null && (token.tokenState() == TokenState.ACTIVE
                         || token.tokenState() == TokenState.WAITING)) {
@@ -333,6 +344,7 @@ public class RecallService {
                     updatedTokens.add(canceledToken);
                 }
             }
+            // 同步把嵌套子流程关系标记为 RECALLED，避免父取消后残留活动关系
             List<SubProcessRelationEntity> nestedRelationsBefore = new ArrayList<>();
             if (!nestedChildren.isEmpty()) {
                 LocalDateTime now = LocalDateTime.now();
@@ -355,6 +367,7 @@ public class RecallService {
                     lastNodeId == null ? 0L : lastNodeId, null, 0L,
                     "RECALL_CANCEL_CHILD", "上游节点撤回并取消未操作子流程", true));
 
+            // 不发射子流程完成事件，直接以 CANCELED 提交并登记补偿快照
             submitter.commitAndPublishRecall(new RecallCommitRequest(
                     childId, cancelCs, updatedNodes, updatedTokens,
                     "CANCELED", true, voidedNodeIds, voidedTaskIds,
@@ -380,6 +393,7 @@ public class RecallService {
         for (int i = compensations.size() - 1; i >= 0; i--) {
             CanceledChildCompensation comp = compensations.get(i);
             try {
+                // 在子实例分片内按取消前快照恢复节点/任务/Token/关系状态
                 submitter.executeInInstanceShard(comp.childId(), commandId + "-compensate-child-" + comp.childId(), () -> {
                     ChangeSet compCs = new ChangeSet();
                     compCs.setInstanceId(comp.childId());
@@ -394,6 +408,7 @@ public class RecallService {
                         compCs.setNodeStatusChange(new NodeStatusChange(
                                 NodeStatus.VOIDED, NodeStatus.PENDING, nVer,
                                 preNode.getNodeDefKey(), preNode.getNodeId()));
+                        // 恢复被作废待办任务为 PENDING，并递增版本避免与后续命令冲突
                         for (Long tid : preNode.pendingTaskIds()) {
                             long tVer = currentNode.getTaskVersion(tid);
                             currentNode.setStatus(tid, TaskStatus.PENDING);
@@ -421,6 +436,7 @@ public class RecallService {
                     compCs.getAuditEntries().add(new AuditEntry(
                             comp.lastNodeId() == null ? 0L : comp.lastNodeId(), null, 0L,
                             "RECALL_COMPENSATE_CHILD", "父流程撤回失败，补偿恢复已取消子流程为 RUNNING", true));
+                    // 解析编译定义供缓存回填，随后提交补偿 ChangeSet 并发布
                     CompiledDefinition childDef = restoredTokens.isEmpty()
                             ? null
                             : submitter.resolveCompiledDefinitionForRecall(comp.childId(), restoredTokens.getFirst());
@@ -441,6 +457,7 @@ public class RecallService {
     // 分支 B 辅助：子流程 C1 -> end -> 父流程 B 的父流程校验与回滚
     // ────────────────────────────────────────────────────────────────
 
+    /** 方法说明：确认子流程台账仍有效且实例终态未变化，防止并发完成或撤回导致状态错配。 */
     private void verifyChildTerminalStateBeforeParentRollback(ActionRecallRecord childRecord) {
         submitter.executeInInstanceShard(childRecord.instanceId(), "recall-verify-child-end-" + childRecord.id(), () -> {
             ensureRecordStillActive(childRecord);
@@ -467,6 +484,7 @@ public class RecallService {
                 recallRecordStore.findLatestActiveSubProcessResume(parentId, childId);
 
         if (resumeOpt.isEmpty()) {
+            // 父流程尚未消费子流程完成回调：只锁定父等待态、恢复非 CREATED 关系并抑制旧回调 LSN
             submitter.executeInInstanceShard(parentId, commandId + "-suppress-parent-" + childId, () -> {
                 String parentStatus = submitter.resolveCurrentInstanceStatus(parentId);
                 if (!"RUNNING".equalsIgnoreCase(parentStatus)) {
@@ -478,6 +496,7 @@ public class RecallService {
                 if (waitingParent == null) {
                     throw new RecallNotAllowedException("父流程已离开子流程等待节点，无法从子流程撤回 parentInstanceId=" + parentId);
                 }
+                // REOPENED/COMPENSATED_CREATED 统一折叠为 CREATED，避免旧状态阻断后续恢复
                 SubProcessRelationEntity restoredFromRel = null;
                 if (rel != null && !"CREATED".equalsIgnoreCase(rel.getStatus())) {
                     String restoreStatus = "RECALLED".equalsIgnoreCase(rel.getStatus())
@@ -495,6 +514,7 @@ public class RecallService {
                     log.info("子流程撤回时恢复非 CREATED 子流程关系 parentInstanceId={} childInstanceId={} relationRestoredFrom={} restoreStatus={}",
                             parentId, childId, rel.getStatus(), restoreStatus);
                 }
+                // 登记旧终态 LSN 抑制，防止在途异步完成事件误唤醒父流程
                 if (subProcessCoordinator != null) {
                     subProcessCoordinator.suppressCompletion(childId, childTerminalLsn);
                 }
@@ -509,6 +529,7 @@ public class RecallService {
             return;
         }
 
+        // 父流程已消费过子流程恢复：需要完整回滚父流程恢复动作并准备逆序补偿
         ActionRecallRecord parentResume = resumeOpt.get();
         if (parentResume.hasIrreversibleSideEffect()) {
             throw new RecallNotAllowedException("父流程下游已触发不可逆自动节点或汇聚，无法从子流程撤回 parentInstanceId=" + parentId);
@@ -517,6 +538,7 @@ public class RecallService {
         List<CanceledChildCompensation> downstreamChildCompensations = new ArrayList<>();
         boolean attachedToParentComp = false;
         try {
+            // 父恢复后又启动了新子流程时，先级联校验并取消这些下游子流程
             if (!parentResume.launchedChildInstanceIds().isEmpty()) {
                 verifyChildrenUntouchedRecursive(parentResume.launchedChildInstanceIds());
                 List<Long> dummyCanceled = new ArrayList<>();
@@ -524,6 +546,7 @@ public class RecallService {
                     rollbackUntouchedChildRecursive(nextChildId, commandId, dummyCanceled, downstreamChildCompensations);
                 }
             }
+            // 父流程恢复后已到终态时，递归处理祖父流程或校验 Root 终态撤回开关
             // 若子流程直接让父流程到达 END，先检查祖父流程或 Root allowRecallAfterComplete 配置
             if (parentResume.instanceTerminated()) {
                 Long grandParentId = resolveParentInstanceId(parentId);
@@ -539,6 +562,7 @@ public class RecallService {
                 }
             }
 
+            // 在父实例分片内重新校验状态、下游未触碰后，构造父流程回滚 ChangeSet
             boolean committed = submitter.executeInInstanceShard(parentId, commandId + "-rollback-parent-" + childId, () -> {
                 ensureRecordStillActive(parentResume);
                 String currentParentStatus = submitter.resolveCurrentInstanceStatus(parentId);
@@ -576,6 +600,7 @@ public class RecallService {
                 List<NodeState> updatedNodes = new ArrayList<>();
                 List<Long> voidedNodeIds = new ArrayList<>();
                 List<Long> voidedTaskIds = new ArrayList<>();
+                // 依次处理：作废派生下游、移除 Join 到达、回滚变量、恢复 Token 到等待态
                 voidSpawnedDownstream(parentId, parentResume, parentCs, updatedNodes, voidedNodeIds, voidedTaskIds);
                 appendJoinArrivalRemovals(parentId, parentResume, parentCs);
                 rollbackFormVariablesIfNotOverwritten(parentId, parentResume, parentCs);
@@ -584,11 +609,13 @@ public class RecallService {
                 List<ExecutionToken> updatedTokens = new ArrayList<>();
                 restoreTokensToPreActionState(parentResume, TokenState.WAITING, tokenById, parentCs, updatedTokens);
 
+                // 父流程曾在恢复后终态化时，将其复活为 RUNNING 并作废终态自动节点
                 if (parentResume.instanceTerminated()) {
                     parentCs.setInstanceStatusChange(new InstanceStatusChange(
                             parentResume.afterInstanceStatus(), "RUNNING"));
                     voidTerminalAutoNodeIfPresent(parentId, parentResume, parentCs, updatedNodes);
                 }
+                // 将父子关系重置为 REOPENED，并取消父流程恢复后新启动的下游子流程关系
                 SubProcessRelationEntity rel = findRelationByChildInstance(childId, parentId);
                 if (rel != null) {
                     parentCs.addSubProcessRelationChange(relationWithStatus(rel, "REOPENED", null));
@@ -623,6 +650,7 @@ public class RecallService {
                 ExecutionToken baseToken = tokenById.get(parentResume.tokenId());
                 CompiledDefinition parentDef = baseToken == null
                         ? null : submitter.resolveCompiledDefinitionForRecall(parentId, baseToken);
+                // 提交父流程回滚并清理 Kernel Join 到达，随后抑制子流程旧完成回调并登记补偿快照
                 submitter.commitAndPublishRecall(new RecallCommitRequest(
                         parentId, parentCs, updatedNodes, updatedTokens,
                         parentResume.instanceTerminated() ? "RUNNING" : null,
@@ -645,6 +673,7 @@ public class RecallService {
             });
             attachedToParentComp = committed && parentCompensations != null;
         } catch (RuntimeException error) {
+            // 父回滚未成功附加补偿上下文时，先补偿已取消的下游子流程再抛出原异常
             if (!attachedToParentComp && !downstreamChildCompensations.isEmpty()) {
                 compensateCanceledChildren(downstreamChildCompensations, commandId);
             }
@@ -659,11 +688,14 @@ public class RecallService {
         if (compensations == null || compensations.isEmpty()) {
             return;
         }
+        // 逆序遍历补偿：先恢复被抑制的回调与关系，再还原完整父流程回滚
         for (int i = compensations.size() - 1; i >= 0; i--) {
             ParentRevivalCompensation comp = compensations.get(i);
+            // 清理回调抑制标记，使后续正常完成事件可再次生效
             if (subProcessCoordinator != null) {
                 subProcessCoordinator.clearSuppressedCompletion(comp.childId(), comp.childTerminalLsn());
             }
+            // 仅抑制场景：仅需恢复之前非 CREATED 的父子关系状态
             if (comp.suppressedOnly()) {
                 SubProcessRelationEntity prevRel = comp.previousRelation();
                 if (prevRel != null && !"CREATED".equalsIgnoreCase(prevRel.getStatus())) {
@@ -689,6 +721,7 @@ public class RecallService {
                 }
                 continue;
             }
+            // 完整回滚场景：按回滚前快照恢复节点、任务、变量、Token、状态与关系
             ActionRecallRecord resume = comp.parentResume();
             try {
                 submitter.executeInInstanceShard(comp.parentId(),
@@ -697,6 +730,7 @@ public class RecallService {
                     compCs.setInstanceId(comp.parentId());
                     compCs.setNodeId(resume.nodeId());
 
+                    // 重开被回滚关闭的节点并恢复原待办任务与任务版本
                     List<NodeState> restoredNodes = new ArrayList<>();
                     for (NodeState preNode : comp.preRollbackNodes()) {
                         NodeState currentNode = submitter.loadNodeStateForRecall(
@@ -727,6 +761,7 @@ public class RecallService {
                         compCs.replaceTokenSnapshot(preToken);
                         restoredTokens.add(preToken);
                     }
+                    // 还原父流程原终态及关系完成时间
                     String targetParentStatus = null;
                     if (resume.instanceTerminated() && comp.previousParentStatus() != null) {
                         targetParentStatus = comp.previousParentStatus();
@@ -746,6 +781,7 @@ public class RecallService {
                         compCs.addSubProcessRelationChange(
                                 relationWithStatus(downstreamRel, "COMPENSATED_CREATED", null));
                     }
+                    // 回补父流程回滚前的 Join 到达并重新登记撤回台账
                     for (ActionRecallRecord.JoinArrivalSnapshot arrival : resume.joinArrivals()) {
                         compCs.getJoinArrivals().add(new JoinArrivalChange(
                                 comp.parentId(), arrival.joinNodeKey(), arrival.tokenId()));
@@ -769,6 +805,7 @@ public class RecallService {
                             targetParentStatus, resume.instanceTerminated(),
                             List.of(), List.of(), comp.preRollbackPendingTasks(),
                             !compCs.getFormVarChanges().isEmpty(), parentDef));
+                    // 同步恢复内核内存中的 Join 半汇聚到达
                     if (!resume.joinArrivals().isEmpty() && workflowKernel instanceof DefaultWorkflowKernel defaultKernel) {
                         for (ActionRecallRecord.JoinArrivalSnapshot arrival : resume.joinArrivals()) {
                             defaultKernel.seedJoinArrival(
@@ -783,6 +820,7 @@ public class RecallService {
                 log.error("补偿还原父流程状态失败 parentInstanceId={} childInstanceId={}",
                         comp.parentId(), comp.childId(), compError);
             }
+            // 补偿还原父流程后，再补偿其下游已取消子流程
             compensateCanceledChildren(comp.canceledDownstreamChildren(), commandId);
         }
     }
@@ -791,6 +829,10 @@ public class RecallService {
     // 核心单实例分片内撤回（覆盖同节点 / 跨节点 / 复活）
     // ────────────────────────────────────────────────────────────────
 
+    /**
+     * 方法说明：在实例所属分片内执行撤回核心流程：重新校验状态与下游未被触碰，
+     * 构造还原任务/令牌/变量/关系的原子 ChangeSet 并提交发布。
+     */
     private RecallResult recallInInstanceShard(long instanceId,
                                                ActionRecallRecord record,
                                                long operatorId,
@@ -1017,6 +1059,7 @@ public class RecallService {
     // 不变量校验与回滚细粒度辅助
     // ────────────────────────────────────────────────────────────────
 
+    /** 方法说明：确认目标动作台账当前仍在实例活动记录中，防止重复撤回。 */
     private void ensureRecordStillActive(ActionRecallRecord record) {
         boolean stillActive = recallRecordStore.findActiveByInstanceId(record.instanceId()).stream()
                 .anyMatch(item -> item.id() == record.id());
@@ -1025,6 +1068,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：校验同节点撤回场景下节点未终结、派生任务未被处理且同任务无更晚操作。 */
     private void verifySameNodeDownstreamUntouched(long instanceId,
                                                   ActionRecallRecord record,
                                                   ExecutionToken currentToken,
@@ -1060,10 +1104,12 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：校验跨节点/分叉/终态撤回场景下下游 Token、任务及汇聚到达均未被继续推进。 */
     private void verifyCrossNodeDownstreamUntouched(long instanceId,
                                                     ActionRecallRecord record,
                                                     Map<Long, ExecutionToken> tokenById,
                                                     List<ActionRecallRecord> activeRecords) {
+        // 校验主 Token 或全部分叉子 Token 仍停留在动作后位置与状态
         if (record.forkedTokens().isEmpty()) {
             ExecutionToken token = tokenById.get(record.tokenId());
             if (token == null
@@ -1082,6 +1128,7 @@ public class RecallService {
                 }
             }
         }
+        // 派生任务不得已有后续活动台账、不得终态且必须仍为 PENDING
         Set<Long> actedTaskIds = activeTaskIdsExcluding(activeRecords, record.id());
         Map<Long, NodeState> targetStates = new HashMap<>();
         for (ActionRecallRecord.SpawnedTask spawned : record.spawnedTasks()) {
@@ -1096,6 +1143,7 @@ public class RecallService {
                         + spawned.taskId());
             }
         }
+        // 未派生任务且未分叉时，要求同一 Token 无更晚操作，并确认 Join 到达尚未收敛
         // 跨节点动作若未产生新任务且未派生分支也非终态（且非 SUB_PROCESS_RESUME 等待场景），检查同 Token 上无更晚操作
         if (record.spawnedTasks().isEmpty() && record.forkedTokens().isEmpty()
                 && !record.instanceTerminated() && !"SUB_PROCESS_RESUME".equals(record.action())) {
@@ -1108,6 +1156,7 @@ public class RecallService {
         verifyJoinArrivalsNotCompleted(instanceId, record, tokenById);
     }
 
+    /** 方法说明：确认记录涉及的并行汇聚到达尚未放行，且到达记录在内存或持久层仍存在。 */
     private void verifyJoinArrivalsNotCompleted(long instanceId,
                                                 ActionRecallRecord record,
                                                 Map<Long, ExecutionToken> tokenById) {
@@ -1161,6 +1210,7 @@ public class RecallService {
         return exists;
     }
 
+    /** 方法说明：为记录关联的每个 Join 到达追加移除变更，供撤回提交时清理。 */
     private static void appendJoinArrivalRemovals(long instanceId,
                                                   ActionRecallRecord record,
                                                   ChangeSet changeSet) {
@@ -1173,6 +1223,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：撤回提交后从内核内存集合中移除对应的 Join 到达标记。 */
     private void evictJoinArrivalsInKernel(long instanceId, ActionRecallRecord record) {
         if (record.joinArrivals().isEmpty()) {
             return;
@@ -1184,6 +1235,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：查询节点配置的撤回策略，非会签/比例审批节点默认仅撤回自身任务。 */
     private static RecallStrategy resolveNodeRecallStrategy(CompiledDefinition compiledDef, String nodeDefKey) {
         if (compiledDef == null || compiledDef.graph() == null || nodeDefKey == null) {
             return RecallStrategy.SELF_ONLY;
@@ -1196,6 +1248,7 @@ public class RecallService {
                 .orElse(RecallStrategy.SELF_ONLY);
     }
 
+    /** 方法说明：作废动作派生的下游任务及其所在节点，并记录节点/任务状态变更。 */
     private void voidSpawnedDownstream(long instanceId,
                                        ActionRecallRecord record,
                                        ChangeSet changeSet,
@@ -1260,6 +1313,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：单条动作台账的变量回滚入口，委托给按记录倒序回滚的重载。 */
     private void rollbackFormVariablesIfNotOverwritten(long instanceId,
                                                        ActionRecallRecord record,
                                                        ChangeSet changeSet) {
@@ -1304,6 +1358,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：将主 Token 恢复到动作前节点与目标状态，并取消当时的并行分叉子 Token、移除 Fork 组。 */
     private void restoreTokensToPreActionState(ActionRecallRecord record,
                                                TokenState targetTokenState,
                                                Map<Long, ExecutionToken> tokenById,
@@ -1343,6 +1398,7 @@ public class RecallService {
         updatedTokens.add(restored);
     }
 
+    /** 方法说明：优先从运行时缓存、缺失时回表补全待办任务的审批人映射。 */
     private Map<Long, Long> resolveAssignees(long instanceId, long nodeId, Set<Long> taskIds) {
         if (taskIds.isEmpty()) {
             return Map.of();
@@ -1362,6 +1418,7 @@ public class RecallService {
         return result;
     }
 
+    /** 方法说明：解析实例的父流程实例 ID，优先取实例视图，缺失时查询子流程关系。 */
     private Long resolveParentInstanceId(long instanceId) {
         WorkflowInstanceView view = submitter.resolveInstanceViewForRecall(instanceId);
         if (view != null && view.parentProcessInstanceId() != null) {
@@ -1371,6 +1428,7 @@ public class RecallService {
         return rel == null ? null : rel.getParentInstanceId();
     }
 
+    /** 方法说明：按实例数据加载 Token 对应的编译流程定义，用于查询终态撤回配置。 */
     private CompiledDefinition resolveDefinitionForInstance(long instanceId, long tokenId) {
         List<ExecutionToken> tokens = submitter.loadInstanceTokens(instanceId);
         ExecutionToken target = tokens.stream()
@@ -1444,6 +1502,7 @@ public class RecallService {
         return dbRel;
     }
 
+    /** 方法说明：复制子流程关系实体，避免合并待刷盘变更时污染数据库查询结果。 */
     private static SubProcessRelationEntity copyRelationEntity(SubProcessRelationEntity src) {
         SubProcessRelationEntity copy = new SubProcessRelationEntity();
         copy.setId(src.getId());
@@ -1466,6 +1525,7 @@ public class RecallService {
         return copy;
     }
 
+    /** 方法说明：将未刷盘子流程关系变更叠加到既有关系实体，并统一 REOPENED/COMPENSATED_CREATED 状态语义。 */
     private static SubProcessRelationEntity applyPendingRelationChange(SubProcessRelationEntity existing,
                                                                        SubProcessRelationChange change) {
         SubProcessRelationEntity entity = existing != null ? copyRelationEntity(existing) : new SubProcessRelationEntity();
@@ -1520,10 +1580,12 @@ public class RecallService {
             List<SubProcessRelationEntity> downstreamRelationsBefore,
             List<CanceledChildCompensation> canceledDownstreamChildren) {
 
+        /** 方法说明：构造仅包含回调抑制标记、无父流程回滚内容的补偿上下文。 */
         static ParentRevivalCompensation suppressedOnly(long parentId, long childId, long childTerminalLsn) {
             return suppressedOnly(parentId, childId, childTerminalLsn, null);
         }
 
+        /** 方法说明：构造仅包含回调抑制标记及可恢复原关系状态的补偿上下文。 */
         static ParentRevivalCompensation suppressedOnly(long parentId, long childId, long childTerminalLsn,
                                                         SubProcessRelationEntity previousRelation) {
             return new ParentRevivalCompensation(parentId, childId, childTerminalLsn, true,
@@ -1531,6 +1593,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：按关系定位等待中的父子流程 Token，关系缺失时退化为首个 WAITING Token。 */
     private static ExecutionToken findWaitingSubProcessToken(List<ExecutionToken> tokens,
                                                              SubProcessRelationEntity rel) {
         if (rel != null) {
@@ -1548,6 +1611,7 @@ public class RecallService {
                 .orElse(null);
     }
 
+    /** 方法说明：收集活动台账涉及的 taskId 集合，并排除当前正在撤回的记录。 */
     private static Set<Long> activeTaskIdsExcluding(List<ActionRecallRecord> records, long excludedId) {
         Set<Long> taskIds = new HashSet<>();
         for (ActionRecallRecord rec : records) {
@@ -1558,6 +1622,7 @@ public class RecallService {
         return taskIds;
     }
 
+    /** 方法说明：将 Token 列表按 tokenId 建立有序索引。 */
     private static Map<Long, ExecutionToken> indexById(List<ExecutionToken> tokens) {
         Map<Long, ExecutionToken> map = new LinkedHashMap<>();
         for (ExecutionToken token : tokens) {
@@ -1566,6 +1631,7 @@ public class RecallService {
         return map;
     }
 
+    /** 方法说明：根据原动作类型推断节点关闭前的状态（驳回、跳转或通过）。 */
     private static NodeStatus inferClosedNodeStatus(String action) {
         if ("REJECT".equals(action)) {
             return NodeStatus.REJECTED;
@@ -1576,6 +1642,7 @@ public class RecallService {
         return NodeStatus.APPROVED;
     }
 
+    /** 方法说明：安全解析动作枚举名，未知值返回 null。 */
     private static ActionType parseAction(String raw) {
         try {
             return ActionType.valueOf(raw);
@@ -1584,6 +1651,7 @@ public class RecallService {
         }
     }
 
+    /** 方法说明：拼装撤回审计意见，描述原动作、节点回退、恢复任务、取消子流程与原因，并截断到 500 字符内。 */
     private static String formatRecallAuditOpinion(ActionRecallRecord record, RecallStrategy strategy,
                                                    int restoredCount, int canceledChildrenCount, String reason) {
         String actionLabel = switch (record.action() == null ? "" : record.action()) {
@@ -1617,6 +1685,7 @@ public class RecallService {
         return sb.length() <= 500 ? sb.toString() : sb.substring(0, 497) + "...";
     }
 
+    /** 方法说明：基于既有子流程关系实体构造指定目标状态的关系变更，并容错解析条件与错误策略枚举。 */
     private static SubProcessRelationChange relationWithStatus(SubProcessRelationEntity entity,
                                                               String newStatus,
                                                               LocalDateTime completedAt) {
@@ -1626,6 +1695,7 @@ public class RecallService {
                 condition = SubProcessCompletionCondition.valueOf(entity.getCompletionCondition());
             }
         } catch (IllegalArgumentException ignored) {
+            // 非法/缺失完成条件按默认 ALL 兜底，避免脏数据阻断撤回复活链路
         }
         SubProcessErrorPolicy policy = SubProcessErrorPolicy.WAIT;
         try {
@@ -1633,6 +1703,7 @@ public class RecallService {
                 policy = SubProcessErrorPolicy.valueOf(entity.getOnErrorPolicy());
             }
         } catch (IllegalArgumentException ignored) {
+            // 非法异常策略按默认 WAIT 兜底
         }
         return new SubProcessRelationChange(
                 entity.getId(),

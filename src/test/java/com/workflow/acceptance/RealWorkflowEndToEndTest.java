@@ -100,11 +100,13 @@ class RealWorkflowEndToEndTest {
         return response.getBody();
     }
 
+    /** 方法说明：从统一响应中提取 data 映射。 */
     @SuppressWarnings("unchecked")
     private Map<String, Object> data(Map<String, Object> response) {
         return (Map<String, Object>) response.get("data");
     }
 
+    /** 方法说明：将数值对象转换为 long。 */
     private long number(Object value) {
         return ((Number) value).longValue();
     }

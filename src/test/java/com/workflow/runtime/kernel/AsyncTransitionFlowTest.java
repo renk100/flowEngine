@@ -74,6 +74,7 @@ class AsyncTransitionFlowTest {
     private com.workflow.definition.registry.InMemoryProcessDefinitionRegistry registry;
 
     @BeforeEach
+    /** 方法说明：装配异步流转测试的 ASYNC 定义、Kernel、提交器与内存激活意图表。 */
     void setUp() {
         // 定义：start → approval1 → gateway → approval2 → end（ASYNC）
         definition = asyncChainDefinition();
@@ -368,10 +369,12 @@ class AsyncTransitionFlowTest {
             rows.put(entity.getId(), entity);
         }
 
+        /** 方法说明：批量插入并忽略已存在记录（测试替身返回处理条数）。 */
         @Override public int batchInsertIgnore(List<ActivationIntentEntity> entities) {
             entities.forEach(e -> rows.putIfAbsent(e.getId(), e));
             return entities.size();
         }
+        /** 方法说明：查询实例下待处理或到期的激活意图。 */
         @Override public List<ActivationIntentEntity> selectPendingByInstance(Long instanceId, LocalDateTime now, int limit) {
             return rows.values().stream()
                     .filter(e -> e.getInstanceId().equals(instanceId)
@@ -379,6 +382,7 @@ class AsyncTransitionFlowTest {
                             && !e.getNextRetryAt().isAfter(now))))
                     .limit(limit).toList();
         }
+        /** 方法说明：按 ID CAS 领取激活意图并置为 PROCESSING。 */
         @Override public int claimById(Long id) {
             ActivationIntentEntity row = rows.get(id);
             if (row != null && (row.getStatus() == 0 || row.getStatus() == 3)) {
@@ -387,6 +391,7 @@ class AsyncTransitionFlowTest {
             }
             return 0;
         }
+        /** 方法说明：将激活意图标记为 DONE。 */
         @Override public int markDone(Long id) {
             ActivationIntentEntity row = rows.get(id);
             if (row != null && row.getStatus() == 1) {
@@ -395,6 +400,7 @@ class AsyncTransitionFlowTest {
             }
             return 0;
         }
+        /** 方法说明：将激活意图标记为 ERROR 并记录错误与重试时间。 */
         @Override public int markError(Long id, String error, LocalDateTime nextRetryAt) {
             ActivationIntentEntity row = rows.get(id);
             if (row != null && row.getStatus() == 1) {
@@ -406,6 +412,7 @@ class AsyncTransitionFlowTest {
             }
             return 0;
         }
+        /** 方法说明：将记录标记为失败状态（测试替身）。 */
         @Override public int markFailed(Long id) {
             ActivationIntentEntity row = rows.get(id);
             if (row != null && row.getStatus() == 1) {
@@ -415,6 +422,7 @@ class AsyncTransitionFlowTest {
             }
             return 0;
         }
+        /** 方法说明：查询存在可重试激活意图的实例 ID。 */
         @Override public List<Long> selectRetryableInstanceIds(int limit, LocalDateTime now) {
             return rows.values().stream()
                     .filter(e -> e.getStatus() == 0 || (e.getStatus() == 3 && e.getNextRetryAt() != null
@@ -422,15 +430,18 @@ class AsyncTransitionFlowTest {
                     .map(ActivationIntentEntity::getInstanceId)
                     .distinct().limit(limit).toList();
         }
+        /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
         @Override public ActivationIntentEntity selectById(Long id) {
             return rows.get(id);
         }
+        /** 方法说明：按实例与状态过滤激活意图。 */
         @Override public List<ActivationIntentEntity> selectByFilter(Long instanceId, Integer status, int limit) {
             return rows.values().stream()
                     .filter(e -> (instanceId == null || e.getInstanceId().equals(instanceId))
                             && (status == null || e.getStatus().equals(status)))
                     .limit(limit).toList();
         }
+        /** 方法说明：将 FAILED 激活意图重置为 PENDING 并清空错误信息。 */
         @Override public int resetForRetry(Long id) {
             ActivationIntentEntity row = rows.get(id);
             if (row != null && row.getStatus() == 4) {
@@ -443,6 +454,7 @@ class AsyncTransitionFlowTest {
             return 0;
         }
 
+        /** 方法说明：统计当前 PENDING 状态的激活意图数量。 */
         int pendingCount() {
             return (int) rows.values().stream().filter(e -> e.getStatus() == 0).count();
         }
@@ -491,15 +503,19 @@ class AsyncTransitionFlowTest {
     static final class RecordingCommitter implements DurableCommitter {
         private final List<ChangeSet> committed;
 
+        /** 方法说明：初始化记录型提交器，保存已提交变更集列表引用。 */
         RecordingCommitter(List<ChangeSet> committed) {
             this.committed = committed;
         }
 
+        /** 方法说明：提交变更集并返回完成 Future（测试替身立即完成）。 */
         @Override public CompletableFuture<Long> submit(ChangeSet changeSet) {
             committed.add(changeSet);
             return CompletableFuture.completedFuture(1L);
         }
+        /** 方法说明：返回是否处于背压状态（测试替身恒为 false）。 */
         @Override public boolean isBackpressured() { return false; }
+        /** 方法说明：关闭组件（测试替身为空实现）。 */
         @Override public void close() { }
     }
 }

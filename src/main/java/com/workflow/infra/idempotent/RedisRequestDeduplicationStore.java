@@ -46,10 +46,12 @@ public class RedisRequestDeduplicationStore implements RequestDeduplicationStore
     @Override
     /** 方法说明：抢占本地与 Redis 防重窗口并返回唯一持锁令牌，远端未抢到时精确回滚本地锁。 */
     public String tryAcquireToken(String fingerprint, Duration window) {
+        // 非法指纹或窗口直接放行，避免空键/零窗口占用防重存储
         if (fingerprint == null || fingerprint.isBlank()
                 || window == null || window.isZero() || window.isNegative()) {
             return "bypass";
         }
+        // 先抢占本机窗口做快速拦截，未抢到立即拒绝
         String ownerToken = localFallback.tryAcquireToken(fingerprint, window);
         if (ownerToken == null) {
             return null;
@@ -59,14 +61,17 @@ public class RedisRequestDeduplicationStore implements RequestDeduplicationStore
             return ownerToken;
         }
         try {
+            // 再向 Redis 原子 SET NX PX 抢占跨节点窗口
             Boolean acquired = redisTemplate.opsForValue()
                     .setIfAbsent(KEY_PREFIX + fingerprint, ownerToken, window);
             if (Boolean.TRUE.equals(acquired)) {
                 return ownerToken;
             }
+            // 远端已被其他请求占用时精确回滚本地锁，避免误拦截
             localFallback.release(fingerprint, ownerToken);
             return null;
         } catch (RuntimeException error) {
+            // Redis 异常进入冷却期并放行本次请求，由本地窗口继续承担防抖
             long previousUntil = skipRedisUntilNanos;
             skipRedisUntilNanos = now + REDIS_COOLDOWN_NANOS;
             if (now >= previousUntil) {
@@ -120,6 +125,7 @@ public class RedisRequestDeduplicationStore implements RequestDeduplicationStore
         }
     }
 
+    /** 方法说明：创建比较持有令牌一致后删除键的 Lua 脚本。 */
     private static DefaultRedisScript<Long> createCompareAndDeleteScript() {
         DefaultRedisScript<Long> script = new DefaultRedisScript<>();
         script.setScriptText("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end");

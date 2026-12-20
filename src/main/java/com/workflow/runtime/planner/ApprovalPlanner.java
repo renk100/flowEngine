@@ -38,11 +38,13 @@ public class ApprovalPlanner implements Planner {
         StrategyResult result = strategy.evaluate(state.copy(), batch);
         List<PlannedAction> plannedActions = new ArrayList<>();
 
+        // 逐条把审批/驳回命令折算为任务完成或迟到作废计划动作
         for (Command command : batch) {
             if (command.getAction() != ActionType.APPROVE && command.getAction() != ActionType.REJECT) {
                 throw new IllegalArgumentException(
                         "Approval action does not apply to the current node state: " + command.getAction());
             }
+            // 策略判定为迟到的任务保持不改写审批结果，仅标记作废
             if (result.lateIneffectiveTaskIds().contains(command.getTaskId())) {
                 plannedActions.add(PlannedAction.markTaskLateVoid(command.getTaskId()));
             } else if (command.getAction() == ActionType.APPROVE) {
@@ -51,6 +53,7 @@ public class ApprovalPlanner implements Planner {
                 plannedActions.add(PlannedAction.markTaskDone(command.getTaskId(), TaskStatus.REJECTED));
             }
         }
+        // 节点达到终态时追加节点终态与后续激活动作（驳回走驳回线，通过沿全部无条件线扇出）
         if (result.terminated()) {
             plannedActions.add(PlannedAction.terminateNode(result.terminalStatus()));
             if (compiledDefinition != null) {

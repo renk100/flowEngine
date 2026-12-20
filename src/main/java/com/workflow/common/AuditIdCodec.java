@@ -6,6 +6,7 @@ import java.util.Objects;
 /** 审计记录确定性 ID 编解码器（保证重放幂等且不因 LSN 左移溢出为负数）。 */
 public final class AuditIdCodec {
 
+    /** 方法说明：工具类禁止实例化。 */
     private AuditIdCodec() {
     }
 
@@ -24,6 +25,7 @@ public final class AuditIdCodec {
         return absHash == 0L ? 1L : absHash;
     }
 
+    /** 方法说明：混合 LSN、业务字段与序号生成 64 位哈希，避免高序号与常规 ID 空间冲突。 */
     private static long mixFields(long lsn, Long instanceId, Long nodeId,
                                   Long taskId, String action, Long operatorId, int index) {
         long z = splitMix64(lsn ^ ((long) index * 0x9E3779B97F4A7C15L));
@@ -41,6 +43,7 @@ public final class AuditIdCodec {
         return z;
     }
 
+    /** 方法说明：SplitMix64 混洗函数，将输入扩散为均匀 64 位值。 */
     private static long splitMix64(long x) {
         long z = x + 0x9E3779B97F4A7C15L;
         z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;

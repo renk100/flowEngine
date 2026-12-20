@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ProcessDefinitionControllerTest {
 
+    /** 方法说明：验证控制器部署流程定义后可查询列表与详情，列表项不返回定义 JSON。 */
     @Test
     void controllerDeploysProcessDefinitionAndExposesListAndDetail() {
         var service = new ProcessDefinitionService(
@@ -67,17 +68,24 @@ class ProcessDefinitionControllerTest {
         assertNotNull(detailResponse.data().definitionJson());
     }
 
+    /** 方法说明：验证列表接口仅读取摘要列，不回退全字段查询，且摘要项 definitionJson 为 null。 */
     @Test
     void listAllReadsSummaryColumnsWithoutDefinitionJson() {
         ProcessDefinitionEntity summaryOnly = new ProcessDefinitionEntity(
                 6001L, "expenseFlow", "报销流程", 3, "entry", 7, null, 1,
                 LocalDateTime.now(), LocalDateTime.now());
         ProcessDefinitionRepository stubRepo = new ProcessDefinitionRepository() {
+            /** 方法说明：保存流程定义的桩实现，测试中不执行落库。 */
             @Override public void save(ProcessDefinitionEntity entity) { }
+            /** 方法说明：按主键查询流程定义的桩实现，固定返回空。 */
             @Override public Optional<ProcessDefinitionEntity> findById(Long id) { return Optional.empty(); }
+            /** 方法说明：按 keyName 与版本查询流程定义的桩实现，固定返回空。 */
             @Override public Optional<ProcessDefinitionEntity> findByKeyAndVersion(String keyName, int version) { return Optional.empty(); }
+            /** 方法说明：全字段查询桩实现，调用即失败以证明列表接口不会回退该方法。 */
             @Override public List<ProcessDefinitionEntity> findAll() { throw new AssertionError("listAll 不应回退全字段 findAll"); }
+            /** 方法说明：返回预置摘要记录，验证 listAll 优先读取摘要列。 */
             @Override public List<ProcessDefinitionEntity> findAllSummaries() { return List.of(summaryOnly); }
+            /** 方法说明：返回下一版本号的桩实现，固定返回 1。 */
             @Override public int getNextVersion(String keyName) { return 1; }
         };
         var service = new ProcessDefinitionService(

@@ -4,8 +4,11 @@ package com.workflow.api.controller;
 import com.workflow.api.dto.ApiResponse;
 import com.workflow.api.dto.DeployProcessDefinitionRequest;
 import com.workflow.api.dto.ProcessDefinitionView;
+import com.workflow.api.dto.UpdateDefinitionStatusRequest;
 import com.workflow.definition.service.ProcessDefinitionService;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -24,6 +27,7 @@ import java.util.List;
 public class ProcessDefinitionController {
     private final ProcessDefinitionService service;
 
+    /** 方法说明：注入流程定义服务。 */
     public ProcessDefinitionController(ProcessDefinitionService service) {
         this.service = service;
     }
@@ -56,16 +60,41 @@ public class ProcessDefinitionController {
         }
     }
 
-    /** 方法说明：软删除流程定义版本，保留历史数据但禁止新实例启动。 */
+    /** 方法说明：删除从未创建过流程实例的定义版本；存在历史实例时返回 409 并提示不可删除。 */
     @DeleteMapping("/definitions/{id}")
-    public ApiResponse<Void> delete(@PathVariable Long id) {
+    public ResponseEntity<ApiResponse<Void>> delete(@PathVariable Long id) {
         try {
             service.delete(id);
-            return ApiResponse.ok(null);
+            return ResponseEntity.ok(ApiResponse.ok(null));
         } catch (IllegalArgumentException notFound) {
-            return ApiResponse.error("WF-1404", notFound.getMessage(), false);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(ApiResponse.error("WF-1404", notFound.getMessage(), false));
         } catch (IllegalStateException conflict) {
-            return ApiResponse.error("WF-3204", conflict.getMessage(), false);
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(ApiResponse.error("WF-3204", conflict.getMessage(), false));
+        }
+    }
+
+    /** 方法说明：切换流程定义启用状态；停用后不能发起新实例，已有实例仍可继续流转。 */
+    @PostMapping("/definitions/{id}/status")
+    public ResponseEntity<ApiResponse<ProcessDefinitionView>> updateStatus(
+            @PathVariable Long id,
+            @Valid @RequestBody UpdateDefinitionStatusRequest request) {
+        try {
+            return ResponseEntity.ok(ApiResponse.ok(service.updateStatus(id, request.status())));
+        } catch (IllegalArgumentException invalid) {
+            HttpStatus status = invalid.getMessage() != null
+                    && invalid.getMessage().startsWith("Process definition not found")
+                    ? HttpStatus.NOT_FOUND : HttpStatus.BAD_REQUEST;
+            return ResponseEntity.status(status)
+                    .body(ApiResponse.error(status == HttpStatus.NOT_FOUND ? "WF-1404" : "WF-1001",
+                            invalid.getMessage(), false));
+        } catch (IllegalStateException conflict) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(ApiResponse.error("WF-3204", conflict.getMessage(), false));
+        } catch (com.workflow.definition.compiler.DefinitionCompileException invalidDefinition) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(ApiResponse.error("WF-3001", "流程定义编译校验失败，无法启用：" + invalidDefinition.getMessage(), false));
         }
     }
 }

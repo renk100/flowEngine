@@ -49,6 +49,26 @@ class ProcessDefinitionBootstrapTest {
     }
 
     @Test
+    /** 方法说明：启动引导只预加载启用定义；停用版本由注册中心缓存兜底加载器按需编译，避免无效历史停用定义阻断启动。 */
+    void bootstrapSkipsDisabledDefinitionsForLazyFallbackLoading() {
+        ProcessDefinitionRepository repository = TestDoubles.processDefinitionRepository();
+        ProcessDefinitionRegistry registry = new InMemoryProcessDefinitionRegistry();
+        JsonDefinitionCompiler compiler = new JsonDefinitionCompiler();
+        String json = """
+                {"processDefId":300,"version":1,"startNodeKey":"start",
+                 "nodes":[{"key":"start","type":"START","edges":[{"target":"end"}]},
+                  {"key":"end","type":"END","edges":[]}]}
+                """;
+        repository.save(new ProcessDefinitionEntity(
+                3L, "disabled-flow", "停用流程", 1, json, 0, LocalDateTime.now(), LocalDateTime.now()));
+
+        new ProcessDefinitionBootstrap(repository, registry, compiler)
+                .run(new DefaultApplicationArguments());
+
+        assertTrue(registry.find(3L, 1).isEmpty());
+    }
+
+    @Test
     /** 方法说明：验证 DB 为空时启动引导跳过注册且不抛异常。 */
     void skipsRegistrationWhenDbIsEmpty() {
         ProcessDefinitionRepository repository = TestDoubles.processDefinitionRepository();

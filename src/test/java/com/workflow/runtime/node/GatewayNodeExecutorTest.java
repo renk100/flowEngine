@@ -60,6 +60,7 @@ class GatewayNodeExecutorTest {
         assertEquals(2, result.signals().getFirst().forkTargetNodeKeys().size());
     }
 
+    /** 方法说明：构造带指定网关类型与出边的编译制品。 */
     private static CompiledDefinition definitionWithTargets(String gatewayKey, NodeType type, String... targets) {
         ExecutionGraphNode node = ExecutionGraphNode.gateway(gatewayKey, type);
         ExecutionGraph graph = new ExecutionGraph(1L, 1, Map.of(gatewayKey, node));

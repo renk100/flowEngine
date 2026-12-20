@@ -19,6 +19,7 @@ import java.util.ArrayList;
  */
 public final class RouteTableReader {
 
+    /** 方法说明：工具类私有构造器，禁止实例化。 */
     private RouteTableReader() {
     }
 
@@ -115,6 +116,7 @@ public final class RouteTableReader {
                 .toList();
     }
 
+    /** 方法说明：安全读取节点出边，空结果转为空列表避免调用方空指针。 */
     private static List<Edge> edges(String nodeKey, RouteTable routeTable) {
         List<Edge> edges = routeTable.outgoing(nodeKey);
         return edges != null ? edges : List.of();

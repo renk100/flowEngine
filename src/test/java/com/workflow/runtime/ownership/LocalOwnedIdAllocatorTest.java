@@ -13,11 +13,17 @@ class LocalOwnedIdAllocatorTest {
 
     /** 归属桩：偶数 ID 归本节点（nodeId=0，nodeCount=2），奇数归另一节点。 */
     private static final ShardOwnership EVEN_LOCAL = new ShardOwnership() {
+        /** 方法说明：计算实例所属分片键（分片归属测试桩）。 */
         @Override public int shardOf(long instanceId) { return (int) (instanceId % 4096); }
+        /** 方法说明：计算分片所属节点编号（分片归属测试桩）。 */
         @Override public int ownerNodeOfShard(int shardKey) { return shardKey % 2; }
+        /** 方法说明：判断实例是否归属本节点（分片归属测试桩）。 */
         @Override public boolean isLocalOwner(long instanceId) { return instanceId % 2 == 0; }
+        /** 方法说明：返回分片总数（分片归属测试桩）。 */
         @Override public int shardCount() { return 4096; }
+        /** 方法说明：返回本节点编号（分片归属测试桩）。 */
         @Override public int nodeId() { return 0; }
+        /** 方法说明：返回节点总数（分片归属测试桩）。 */
         @Override public int nodeCount() { return 2; }
     };
 
@@ -26,11 +32,17 @@ class LocalOwnedIdAllocatorTest {
     void passesThroughForSingleNode() {
         AtomicLong raw = new AtomicLong(1L);
         ShardOwnership single = new ShardOwnership() {
+            /** 方法说明：计算实例所属分片键（分片归属测试桩）。 */
             @Override public int shardOf(long instanceId) { return 0; }
+            /** 方法说明：计算分片所属节点编号（分片归属测试桩）。 */
             @Override public int ownerNodeOfShard(int shardKey) { return 0; }
+            /** 方法说明：判断实例是否归属本节点（分片归属测试桩）。 */
             @Override public boolean isLocalOwner(long instanceId) { return true; }
+            /** 方法说明：返回分片总数（分片归属测试桩）。 */
             @Override public int shardCount() { return 4096; }
+            /** 方法说明：返回本节点编号（分片归属测试桩）。 */
             @Override public int nodeId() { return 0; }
+            /** 方法说明：返回节点总数（分片归属测试桩）。 */
             @Override public int nodeCount() { return 1; }
         };
         LocalOwnedIdAllocator allocator = new LocalOwnedIdAllocator(raw::getAndIncrement, single);
@@ -55,11 +67,17 @@ class LocalOwnedIdAllocatorTest {
     /** 方法说明：归属配置异常（永远采不到本地 ID）时快速失败，而不是死循环。 */
     void failsFastWhenNoLocalCandidateExists() {
         ShardOwnership neverLocal = new ShardOwnership() {
+            /** 方法说明：计算实例所属分片键（分片归属测试桩）。 */
             @Override public int shardOf(long instanceId) { return 0; }
+            /** 方法说明：计算分片所属节点编号（分片归属测试桩）。 */
             @Override public int ownerNodeOfShard(int shardKey) { return 0; }
+            /** 方法说明：判断实例是否归属本节点（分片归属测试桩）。 */
             @Override public boolean isLocalOwner(long instanceId) { return false; }
+            /** 方法说明：返回分片总数（分片归属测试桩）。 */
             @Override public int shardCount() { return 4096; }
+            /** 方法说明：返回本节点编号（分片归属测试桩）。 */
             @Override public int nodeId() { return 0; }
+            /** 方法说明：返回节点总数（分片归属测试桩）。 */
             @Override public int nodeCount() { return 2; }
         };
         AtomicLong raw = new AtomicLong(1L);

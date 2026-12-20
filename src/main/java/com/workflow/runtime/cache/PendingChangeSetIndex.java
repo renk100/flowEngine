@@ -16,6 +16,7 @@ import java.util.Optional;
 public final class PendingChangeSetIndex {
     private final List<ChangeSet> changes;
 
+    /** 方法说明：以不可变快照保存待刷盘变更列表。 */
     private PendingChangeSetIndex(List<ChangeSet> changes) {
         this.changes = List.copyOf(changes == null ? List.of() : changes);
     }

@@ -132,6 +132,7 @@ public void markFailed(String commandId, String payloadHash, ApiResponse<?> resp
         return serializeRecord(record.payloadHash(), record.status(), record.response(), objectMapper);
     }
 
+    /** 方法说明：Redis 中保存的幂等记录值对象（载荷哈希、处理状态与响应体）。 */
     private record StoredRecord(String payloadHash, IdempotencyStatus status, ApiResponse<?> response) {
 /** 方法说明：将 Redis 存储结构转换为运行时幂等记录。 */
         private IdempotencyRecord toRecord() {

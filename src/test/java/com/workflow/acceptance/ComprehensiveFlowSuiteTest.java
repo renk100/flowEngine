@@ -99,6 +99,7 @@ class ComprehensiveFlowSuiteTest {
         return last;
     }
 
+    /** 方法说明：按节点 key 计算聚合节点 ID 并查询该节点上的待办任务 ID 列表。 */
     private List<Long> queryTasks(long instanceId, String nodeDefKey) {
         // 节点聚合 ID = |tokenId * 1_000_003 + nodeDefKey.hashCode()|（DefaultWorkflowKernel.nodeIdFor）。
         // task_instance.node_id 与该 ID 一致；current_nodes.node_id 存的是 tokenId，不能直接关联。
@@ -119,6 +120,7 @@ class ComprehensiveFlowSuiteTest {
                 (rs, i) -> rs.getLong(1), instanceId);
     }
 
+    /** 方法说明：轮询等待实例产生任意待办任务并返回首个任务 ID。 */
     private long awaitAnyTask(long instanceId) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 30_000;
         while (System.currentTimeMillis() < deadline) {
@@ -148,6 +150,7 @@ class ComprehensiveFlowSuiteTest {
         return actual;
     }
 
+    /** 方法说明：轮询等待任务状态达到期望值并返回状态码。 */
     private long awaitTaskStatus(long taskId, long expected) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 45_000;
         while (System.currentTimeMillis() < deadline) {
@@ -179,6 +182,7 @@ class ComprehensiveFlowSuiteTest {
         return actual;
     }
 
+    /** 方法说明：轮询等待指定 SQL 计数达到期望下限并返回最终计数。 */
     private long awaitCountAtLeast(String sql, long expected, Object... args) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 45_000;
         while (System.currentTimeMillis() < deadline) {
@@ -193,6 +197,7 @@ class ComprehensiveFlowSuiteTest {
         return count;
     }
 
+    /** 方法说明：查询单个 long 统计值，空结果按 0 返回。 */
     private Long queryLong(String sql, Object... args) {
         try {
             return jdbcTemplate.queryForObject(sql, Long.class, args);
@@ -201,6 +206,7 @@ class ComprehensiveFlowSuiteTest {
         }
     }
 
+    /** 方法说明：查询单个 long 值，空结果返回 null。 */
     private Long queryLongOrNull(String sql, Object... args) {
         try {
             return jdbcTemplate.queryForObject(sql, Long.class, args);
@@ -211,11 +217,13 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- HTTP 命令 ----------
 
+    /** 方法说明：提交审批通过命令（使用可重试 HTTP 调用）。 */
     private Map<String, Object> approve(long taskId, String commandId) throws InterruptedException {
         return postRetryable("/api/v1/tasks/" + taskId + "/approve",
                 Map.of("commandId", commandId, "opinion", "同意"));
     }
 
+    /** 方法说明：提交携带流程变量的审批通过命令。 */
     private Map<String, Object> approve(long taskId, String commandId, Map<String, Object> variables) throws InterruptedException {
         Map<String, Object> body = new java.util.HashMap<>();
         body.put("commandId", commandId);
@@ -224,16 +232,19 @@ class ComprehensiveFlowSuiteTest {
         return postRetryable("/api/v1/tasks/" + taskId + "/approve", body);
     }
 
+    /** 方法说明：提交审批驳回命令。 */
     private Map<String, Object> reject(long taskId, String commandId) throws InterruptedException {
         return postRetryable("/api/v1/tasks/" + taskId + "/reject",
                 Map.of("commandId", commandId, "opinion", "不同意"));
     }
 
+    /** 方法说明：提交任务转办命令。 */
     private Map<String, Object> transfer(long taskId, String commandId, long targetAssigneeId) throws InterruptedException {
         return postRetryable("/api/v1/tasks/" + taskId + "/transfer",
                 Map.of("commandId", commandId, "targetAssigneeId", targetAssigneeId));
     }
 
+    /** 方法说明：提交加签命令并自动生成唯一 commandId。 */
     private Map<String, Object> addSign(long instanceId, long taskId, long targetAssigneeId, String position) throws InterruptedException {
         Map<String, Object> body = new java.util.HashMap<>();
         body.put("commandId", "addsign-" + UUID.randomUUID());
@@ -243,20 +254,24 @@ class ComprehensiveFlowSuiteTest {
         return postRetryable("/api/v1/instances/" + instanceId + "/add-sign", body);
     }
 
+    /** 方法说明：提交退回指定节点的命令。 */
     private Map<String, Object> rejectToNode(long taskId, String commandId, String targetNodeDefKey) throws InterruptedException {
         return postRetryable("/api/v1/tasks/" + taskId + "/reject-to-node",
                 Map.of("commandId", commandId, "targetNodeDefKey", targetNodeDefKey));
     }
 
+    /** 方法说明：提交跳转到指定节点的命令。 */
     private Map<String, Object> jumpToNode(long taskId, String commandId, String targetNodeDefKey) throws InterruptedException {
         return postRetryable("/api/v1/tasks/" + taskId + "/jump-to-node",
                 Map.of("commandId", commandId, "targetNodeDefKey", targetNodeDefKey));
     }
 
+    /** 方法说明：提交实例撤回命令。 */
     private Map<String, Object> withdraw(long instanceId, String commandId) throws InterruptedException {
         return postRetryable("/api/v1/instances/" + instanceId + "/withdraw", Map.of("commandId", commandId));
     }
 
+    /** 方法说明：直接发送 JSON POST 请求并返回响应体（不做成功断言）。 */
     private Map<String, Object> post(String path, Map<String, Object> body) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -283,37 +298,44 @@ class ComprehensiveFlowSuiteTest {
         return response;
     }
 
+    /** 方法说明：发送 HTTP GET 请求并返回响应体。 */
     private Map<String, Object> get(String path) {
         var response = restTemplate.getForEntity("http://localhost:" + port + path, Map.class);
         assertNotNull(response.getBody(), path + " -> " + response);
         return response.getBody();
     }
 
+    /** 方法说明：从统一响应结构中提取 data 映射。 */
     @SuppressWarnings("unchecked")
     private Map<String, Object> data(Map<String, Object> response) {
         return (Map<String, Object>) response.get("data");
     }
 
+    /** 方法说明：将响应中的数值对象转换为 long。 */
     private long number(Object value) {
         return ((Number) value).longValue();
     }
 
+    /** 方法说明：断言统一响应 success=true。 */
     private void assertSuccess(Map<String, Object> response, String step) {
         assertTrue(Boolean.TRUE.equals(response.get("success")),
                 step + " should succeed but got: " + response);
     }
 
+    /** 方法说明：断言统一响应失败且错误码匹配。 */
     private void assertError(Map<String, Object> response, String errorCode, String step) {
         assertFalse(Boolean.TRUE.equals(response.get("success")), step + " should fail but got: " + response);
         assertEquals(errorCode, response.get("errorCode"), step + " error code");
     }
 
+    /** 方法说明：生成带场景前缀的唯一幂等命令 ID。 */
     private String commandId(String scenario) {
         return "suite-" + scenario + "-" + UUID.randomUUID();
     }
 
     // ---------- U 组：定义管理 ----------
 
+    /** 方法说明：U-01 部署全节点类型流程定义，验证详情查询与定义列表接口可用。 */
     @Test
     @org.junit.jupiter.api.Order(1)
     void u01DeploysFullGraphDefinition() throws Exception {
@@ -324,6 +346,7 @@ class ComprehensiveFlowSuiteTest {
         assertSuccess(list, "U-01 list definitions");
     }
 
+    /** 方法说明：U-03 部署无 loopGuard 的自环定义，预期被编译校验拒绝并返回 WF-3001。 */
     @Test
     @org.junit.jupiter.api.Order(2)
     void u03RejectsSelfLoopWithoutGuard() {
@@ -333,6 +356,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(response, "WF-3001", "U-03 self-loop without loopGuard");
     }
 
+    /** 方法说明：U-05 删除已部署定义后验证删除成功，且查询不存在的定义返回 WF-1404。 */
     @Test
     @org.junit.jupiter.api.Order(3)
     void u05DeletesDefinitionAndReturnsNotFound() {
@@ -348,6 +372,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- I 组：实例与查询 ----------
 
+    /** 方法说明：I-01 发起会签流程并验证实例详情、状态、当前节点、变量、记录与待办查询。 */
     @Test
     @org.junit.jupiter.api.Order(10)
     void i01StartsInstanceAndQueriesViews() throws Exception {
@@ -375,6 +400,7 @@ class ComprehensiveFlowSuiteTest {
         assertEquals(3, ((List<?>) tasks.get("data")).size());
     }
 
+    /** 方法说明：I-03 发起时缺少 startedBy，预期参数校验失败返回 WF-1001。 */
     @Test
     @org.junit.jupiter.api.Order(11)
     void i03RejectsInvalidStartRequest() {
@@ -386,6 +412,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(response, "WF-1001", "I-03 missing startedBy");
     }
 
+    /** 方法说明：I-04 使用不存在的流程定义发起实例，预期返回 WF-1404。 */
     @Test
     @org.junit.jupiter.api.Order(12)
     void i04ReturnsNotFoundForUnknownDefinition() {
@@ -394,6 +421,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(response, "WF-1404", "I-04 unknown definition");
     }
 
+    /** 方法说明：I-06 发起会签流程后按处理人与状态查询待办任务列表。 */
     @Test
     @org.junit.jupiter.api.Order(13)
     void i06ListsTasksByAssignee() throws Exception {
@@ -407,6 +435,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- A 组：审批命令 ----------
 
+    /** 方法说明：A-01 三人会签全部通过后节点完成、实例完成，并产生审计记录。 */
     @Test
     @org.junit.jupiter.api.Order(20)
     void a01CountersignCompletesAfterAllThreeApprovals() throws Exception {
@@ -422,6 +451,7 @@ class ComprehensiveFlowSuiteTest {
         assertTrue(awaitCountAtLeast("SELECT COUNT(*) FROM audit_log WHERE instance_id = ?", 3, instanceId) >= 3);
     }
 
+    /** 方法说明：A-02 三人会签中任意一人驳回后节点驳回，剩余任务作废，实例按驳回路径完成。 */
     @Test
     @org.junit.jupiter.api.Order(21)
     void a02CountersignRejectsOnSingleRejection() throws Exception {
@@ -436,6 +466,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-03 两人或签中首人通过即完成节点与实例，并作废其余待办。 */
     @Test
     @org.junit.jupiter.api.Order(22)
     void a03OrSignCompletesOnFirstApproval() throws Exception {
@@ -447,6 +478,7 @@ class ComprehensiveFlowSuiteTest {
         awaitTaskStatus(tasks.get(1), 4);
     }
 
+    /** 方法说明：A-04 两人或签必须全部驳回才判定节点驳回，首人驳回时流程继续等待。 */
     @Test
     @org.junit.jupiter.api.Order(23)
     void a04OrSignRejectsOnlyWhenAllReject() throws Exception {
@@ -460,6 +492,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-05 比例签阈值 0.67 需三人全部通过（3/3）才达到阈值并完成流程。 */
     @Test
     @org.junit.jupiter.api.Order(24)
     void a05PercentageCompletesWhenRatioReachesThreshold() throws Exception {
@@ -475,6 +508,7 @@ class ComprehensiveFlowSuiteTest {
         awaitTaskStatus(tasks.get(0), 1);
     }
 
+    /** 方法说明：A-06 比例签阈值 0.5 在前两人通过（2/3）达到阈值后完成流程。 */
     @Test
     @org.junit.jupiter.api.Order(25)
     void a06PercentageHoldsUntilRatioReachedThenCompletes() throws Exception {
@@ -487,6 +521,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-07 比例签三人审批完毕但通过比例低于阈值时节点驳回。 */
     @Test
     @org.junit.jupiter.api.Order(26)
     void a07PercentageRejectsWhenAllDoneBelowThreshold() throws Exception {
@@ -500,6 +535,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-08 转办将原任务置为转办态并生成新处理人的替代任务。 */
     @Test
     @org.junit.jupiter.api.Order(27)
     void a08TransferMovesTaskToNewAssignee() throws Exception {
@@ -512,6 +548,7 @@ class ComprehensiveFlowSuiteTest {
                 "A-08 replacement task");
     }
 
+    /** 方法说明：A-09 会签后加签生成参与任务，必须等待加签任务审批后才完成节点。 */
     @Test
     @org.junit.jupiter.api.Order(28)
     void a09AddSignAfterCreatesParticipatingTask() throws Exception {
@@ -533,6 +570,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-10 会签前加签未处理时会签驳回必须等待加签任务，流程保持运行。 */
     @Test
     @org.junit.jupiter.api.Order(29)
     void a10AddSignBeforeGatesCountersignRejection() throws Exception {
@@ -547,6 +585,7 @@ class ComprehensiveFlowSuiteTest {
         assertTrue(after.size() >= 3, "A-10 pending tasks include add-sign, size=" + after.size());
     }
 
+    /** 方法说明：A-11 实例完成后再次审批已终态任务，预期返回 WF-3202。 */
     @Test
     @org.junit.jupiter.api.Order(30)
     void a11RepeatedApprovalOnTerminalNodeRejected() throws Exception {
@@ -560,6 +599,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(late, "WF-3202", "A-11 approve on terminal instance");
     }
 
+    /** 方法说明：A-12 实例终态后继续提交审批命令，预期返回 WF-3202。 */
     @Test
     @org.junit.jupiter.api.Order(31)
     void a12CommandOnTerminalInstanceRejected() throws Exception {
@@ -572,6 +612,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(late, "WF-3202", "A-12 command on terminal instance");
     }
 
+    /** 方法说明：A-13 使用相同 commandId 重放已成功审批，应返回缓存结果且不新增审计记录。 */
     @Test
     @org.junit.jupiter.api.Order(32)
     void a13IdempotentReplayReturnsCachedResult() throws Exception {
@@ -588,6 +629,7 @@ class ComprehensiveFlowSuiteTest {
                 "A-13 replay must not create new audit");
     }
 
+    /** 方法说明：A-14 相同 commandId 携带不同请求载荷，预期幂等校验失败返回 WF-1051。 */
     @Test
     @org.junit.jupiter.api.Order(33)
     void a14SameCommandIdDifferentPayloadRejected() throws Exception {
@@ -601,6 +643,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(different, "WF-1051", "A-14 same commandId different payload");
     }
 
+    /** 方法说明：A-15 并行多活动节点下未指定节点目标直接撤回，预期因目标歧义返回 WF-3101。 */
     @Test
     @org.junit.jupiter.api.Order(34)
     void a15AmbiguousTargetWithoutNodeId() throws Exception {
@@ -613,6 +656,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(response, "WF-3101", "A-15 ambiguous target");
     }
 
+    /** 方法说明：A-16 审批不存在的任务 ID，预期返回 WF-1001。 */
     @Test
     @org.junit.jupiter.api.Order(35)
     void a16ApproveUnknownTaskFails() throws Exception {
@@ -620,6 +664,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(response, "WF-1001", "A-16 unknown task");
     }
 
+    /** 方法说明：A-17 审批通过时携带流程变量，验证变量持久化到表单变量表。 */
     @Test
     @org.junit.jupiter.api.Order(36)
     void a17ApproveCarriesVariablesToStore() throws Exception {
@@ -635,6 +680,7 @@ class ComprehensiveFlowSuiteTest {
         assertEquals("200", value, "A-17 variable persisted");
     }
 
+    /** 方法说明：A-18 审批请求缺少 commandId，预期参数校验失败返回 WF-1001。 */
     @Test
     @org.junit.jupiter.api.Order(37)
     void a18ApproveWithoutCommandIdRejected() throws Exception {
@@ -648,6 +694,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- B 组：网关分支 ----------
 
+    /** 方法说明：B-01 排他网关在 amount=200 时仅命中 amount>100 分支，另一分支不产生任务。 */
     @Test
     @org.junit.jupiter.api.Order(40)
     void b01ExclusiveGatewaySelectsSingleBranch() throws Exception {
@@ -660,6 +707,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：B-02 排他网关无分支条件命中时保持挂起，不产生任务且实例保持运行。 */
     @Test
     @org.junit.jupiter.api.Order(41)
     void b02ExclusiveGatewayHoldsWhenNoBranchMatches() throws Exception {
@@ -676,6 +724,7 @@ class ComprehensiveFlowSuiteTest {
         assertTrue(!nodes.isEmpty(), "B-02 gateway node remains current");
     }
 
+    /** 方法说明：B-03 包容网关 amount=50 同时命中两个分支并并行推进至完成。 */
     @Test
     @org.junit.jupiter.api.Order(42)
     void b03InclusiveGatewayForksToMultipleBranches() throws Exception {
@@ -690,6 +739,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：B-04 包容网关 amount=95 仅命中一个分支并退化单分支完成。 */
     @Test
     @org.junit.jupiter.api.Order(43)
     void b04InclusiveGatewayDegradesToSingleBranch() throws Exception {
@@ -702,6 +752,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：B-05 并行网关分叉两条分支，各自生成独立待办且当前节点均可见。 */
     @Test
     @org.junit.jupiter.api.Order(44)
     void b05ParallelGatewayForksTwoBranches() throws Exception {
@@ -720,6 +771,7 @@ class ComprehensiveFlowSuiteTest {
                 "B-05 bB active, views=" + nodeViews);
     }
 
+    /** 方法说明：B-06 并行两分支审批完成后 Join 汇聚并清理到达记录，实例完成。 */
     @Test
     @org.junit.jupiter.api.Order(45)
     void b06ParallelGatewayJoinsAndCompletes() throws Exception {
@@ -738,6 +790,7 @@ class ComprehensiveFlowSuiteTest {
                 "B-06 join arrivals drained");
     }
 
+    /** 方法说明：B-07 启动变量未命中网关时挂起，审批携带新变量后重新评估网关并推进分支。 */
     @Test
     @org.junit.jupiter.api.Order(46)
     void b07ApprovalVariablesReassessPendingGateway() throws Exception {
@@ -755,6 +808,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- C 组：回签/跳转/撤回/自连 ----------
 
+    /** 方法说明：C-01 审批节点退回前置节点 ap1 后重新激活审批并再次流转完成。 */
     @Test
     @org.junit.jupiter.api.Order(50)
     void c01RejectToNodeReactivatesEarlierNode() throws Exception {
@@ -775,6 +829,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：C-02 跳转到 END 节点后实例直接完成，原待办任务被作废。 */
     @Test
     @org.junit.jupiter.api.Order(51)
     void c02JumpToNodeSkipsToTarget() throws Exception {
@@ -786,6 +841,7 @@ class ComprehensiveFlowSuiteTest {
         awaitTaskStatus(ap1.get(0), 4);
     }
 
+    /** 方法说明：C-03 撤回取消实例并作废任务，撤回后不能再审批。 */
     @Test
     @org.junit.jupiter.api.Order(52)
     void c03WithdrawCancelsInstance() throws Exception {
@@ -800,6 +856,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(late, "WF-3202", "C-03 approve after withdraw");
     }
 
+    /** 方法说明：C-04 带 loopGuard 的自连审批在变量满足退出条件后完成循环。 */
     @Test
     @org.junit.jupiter.api.Order(53)
     void c04SelfLoopReactivatesUntilConditionMet() throws Exception {
@@ -816,6 +873,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：C-05 并行分支内回签自身重新激活该分支，与另一分支汇聚后完成。 */
     @Test
     @org.junit.jupiter.api.Order(54)
     void c05RejectBackOnParallelBranchCompletes() throws Exception {
@@ -836,6 +894,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：C-06 撤回后实例状态查询展示为 TERMINATED，数据库编码为取消态。 */
     @Test
     @org.junit.jupiter.api.Order(55)
     void c06WithdrawnInstanceStatusIsCanceled() throws Exception {
@@ -851,6 +910,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- S 组：子流程与多实例 ----------
 
+    /** 方法说明：S-01 子流程内审批完成后联动完成父流程，并持久化子流程 Token。 */
     @Test
     @org.junit.jupiter.api.Order(60)
     void s01SubProcessCompletesAndCompletesParent() throws Exception {
@@ -867,6 +927,7 @@ class ComprehensiveFlowSuiteTest {
                 "S-01 sub token persisted");
     }
 
+    /** 方法说明：S-02 多实例并行运行两个子目标，全部审批完成后实例结束。 */
     @Test
     @org.junit.jupiter.api.Order(61)
     void s02MultiInstanceRunsTwoTargetsInParallel() throws Exception {
@@ -883,6 +944,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：S-03 嵌套子流程逐层审批完成后联动父流程结束。 */
     @Test
     @org.junit.jupiter.api.Order(62)
     void s03NestedSubProcessCompletes() throws Exception {
@@ -897,6 +959,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：S-04 多实例子目标内嵌会签，全部审批完成后验证审计数量。 */
     @Test
     @org.junit.jupiter.api.Order(63)
     void s04MultiInstanceWithCountersign() throws Exception {
@@ -915,6 +978,7 @@ class ComprehensiveFlowSuiteTest {
                 "S-04 four approvals audited");
     }
 
+    /** 方法说明：S-05 并行分支中一侧为子流程一侧为审批，全部完成后父实例结束。 */
     @Test
     @org.junit.jupiter.api.Order(64)
     void s05SubProcessInParallelBranch() throws Exception {
@@ -931,6 +995,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- X 组：组合场景 ----------
 
+    /** 方法说明：X-01 并行分支各执行三人会签，全部通过并汇聚后完成实例。 */
     @Test
     @org.junit.jupiter.api.Order(70)
     void x01ParallelWithCountersignBranches() throws Exception {
@@ -949,6 +1014,7 @@ class ComprehensiveFlowSuiteTest {
                 "X-01 six approvals audited");
     }
 
+    /** 方法说明：X-02 并行分支各执行两人或签，各取首位通过后汇聚完成。 */
     @Test
     @org.junit.jupiter.api.Order(71)
     void x02ParallelWithOrSignBranches() throws Exception {
@@ -961,6 +1027,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：X-03 并行分支回签至前置审批后整段重走，并处理旧分支遗留任务后完成。 */
     @Test
     @org.junit.jupiter.api.Order(72)
     void x03RejectBackParallelReexecutesSegment() throws Exception {
@@ -989,6 +1056,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：X-04 排他分支命中内嵌子流程，仅子流程分支推进并完成实例。 */
     @Test
     @org.junit.jupiter.api.Order(73)
     void x04ExclusiveBranchEmbedsSubProcess() throws Exception {
@@ -1001,6 +1069,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：X-05 包容网关双分支各自会签后汇聚并完成实例。 */
     @Test
     @org.junit.jupiter.api.Order(74)
     void x05InclusiveBranchesCountersignThenJoin() throws Exception {
@@ -1017,6 +1086,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：X-06 长混合链路端到端：会签、排他、并行、回签重走与汇聚最终完成。 */
     @Test
     @org.junit.jupiter.api.Order(75)
     void x06LongMixedChainEndToEnd() throws Exception {
@@ -1047,6 +1117,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- E 组：异常处理与一致性 ----------
 
+    /** 方法说明：E-01 并发审批同一任务仅允许一个请求生效，审计记录只产生一条。 */
     @Test
     @org.junit.jupiter.api.Order(80)
     void e01ConcurrentApprovalsOnSameTaskExactlyOneEffective() throws Exception {
@@ -1094,6 +1165,7 @@ class ComprehensiveFlowSuiteTest {
                 "E-01 exactly one audit for the task");
     }
 
+    /** 方法说明：E-02 顺序审批命令保持 FIFO 顺序，任务版本递增且流转 LSN 有序。 */
     @Test
     @org.junit.jupiter.api.Order(81)
     void e02SequentialCommandsPreserveFifoOrder() throws Exception {
@@ -1117,6 +1189,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- A 组补充：操作边界 ----------
 
+    /** 方法说明：A-19 转办后由新处理人审批替代任务，配合原会签同事完成后流程继续。 */
     @Test
     @org.junit.jupiter.api.Order(38)
     void a19TransferFlowContinuesAfterNewAssigneeApproves() throws Exception {
@@ -1132,6 +1205,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-20 已转办的源任务即使被审批也不驱动节点状态，节点继续等待同事任务。 */
     @Test
     @org.junit.jupiter.api.Order(39)
     void a20TransferredSourceTaskDoesNotDriveNode() throws Exception {
@@ -1147,6 +1221,7 @@ class ComprehensiveFlowSuiteTest {
                 "A-20 peer task stays pending after source approve");
     }
 
+    /** 方法说明：A-21 加签任务被驳回时直接终止所在节点并按驳回结果结束流程。 */
     @Test
     @org.junit.jupiter.api.Order(40)
     void a21AddSignTaskRejectionTerminatesNode() throws Exception {
@@ -1162,6 +1237,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-22 加签任务转办后由新处理人完成，结合原会签任务使节点完成。 */
     @Test
     @org.junit.jupiter.api.Order(41)
     void a22AddSignTaskTransferCombination() throws Exception {
@@ -1180,6 +1256,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：A-23 加签可指定任意处理人（仅校验操作人权限），任务成功生成。 */
     @Test
     @org.junit.jupiter.api.Order(42)
     void a23AddSignToNonWhitelistedAssigneeRejected() throws Exception {
@@ -1191,6 +1268,7 @@ class ComprehensiveFlowSuiteTest {
         awaitCountAtLeast("SELECT COUNT(*) FROM task_instance WHERE instance_id = ? AND assignee_id = 777", 1, instanceId);
     }
 
+    /** 方法说明：A-24 转办可指定任意处理人（仅校验操作人权限），替代任务成功生成。 */
     @Test
     @org.junit.jupiter.api.Order(43)
     void a24TransferToNonWhitelistedAssigneeRejected() throws Exception {
@@ -1202,6 +1280,7 @@ class ComprehensiveFlowSuiteTest {
         awaitCountAtLeast("SELECT COUNT(*) FROM task_instance WHERE instance_id = ? AND assignee_id = 777", 1, instanceId);
     }
 
+    /** 方法说明：A-25 或签全部驳回实例结束后再次审批原任务，预期返回 WF-3202。 */
     @Test
     @org.junit.jupiter.api.Order(44)
     void a25RejectThenApproveSameTaskRejected() throws Exception {
@@ -1215,6 +1294,7 @@ class ComprehensiveFlowSuiteTest {
         assertError(late, "WF-3202", "A-25 approve after terminal instance");
     }
 
+    /** 方法说明：A-26 会签前加签场景下，原会签任务全部通过后仍需等待加签任务审批才完成。 */
     @Test
     @org.junit.jupiter.api.Order(45)
     void a26AddSignBeforeGateCompletesAfterAddSignResolved() throws Exception {
@@ -1233,6 +1313,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- C 组补充：回签/跳转/撤回边界 ----------
 
+    /** 方法说明：C-07 跳转到不存在的目标节点应返回失败响应。 */
     @Test
     @org.junit.jupiter.api.Order(56)
     void c07JumpToUnknownNodeRejected() throws Exception {
@@ -1243,6 +1324,7 @@ class ComprehensiveFlowSuiteTest {
         assertFalse(Boolean.TRUE.equals(response.get("success")), "C-07 jump to unknown node must fail: " + response);
     }
 
+    /** 方法说明：C-08 退回到不存在的目标节点应返回失败响应。 */
     @Test
     @org.junit.jupiter.api.Order(57)
     void c08RejectToUnknownNodeRejected() throws Exception {
@@ -1253,6 +1335,7 @@ class ComprehensiveFlowSuiteTest {
         assertFalse(Boolean.TRUE.equals(response.get("success")), "C-08 reject-to unknown node must fail: " + response);
     }
 
+    /** 方法说明：C-09 相同 commandId 重复撤回应幂等返回缓存成功结果，实例保持取消态。 */
     @Test
     @org.junit.jupiter.api.Order(58)
     void c09WithdrawIdempotentReplay() throws Exception {
@@ -1268,6 +1351,7 @@ class ComprehensiveFlowSuiteTest {
                 "C-09 instance stays CANCELED after replay");
     }
 
+    /** 方法说明：C-10 撤回后的实例继续转办或驳回任务均应返回 WF-3202。 */
     @Test
     @org.junit.jupiter.api.Order(59)
     void c10WithdrawnInstanceRejectsTransferAndReject() throws Exception {
@@ -1284,6 +1368,7 @@ class ComprehensiveFlowSuiteTest {
 
     // ---------- T 组：节点超时与自动节点 ----------
 
+    /** 方法说明：T-01 节点超时 1 秒自动审批（AUTO_APPROVE）推进流程并完成实例。 */
     @Test
     @org.junit.jupiter.api.Order(90)
     void t01TimeoutAutoApproveAdvancesFlow() throws Exception {
@@ -1296,6 +1381,7 @@ class ComprehensiveFlowSuiteTest {
         assertEquals(1L, awaitTaskStatus(tasks.get(1), 1), "T-01 auto-approved peer");
     }
 
+    /** 方法说明：T-02 节点超时自动驳回（AUTO_REJECT）终止节点并按驳回路径完成实例。 */
     @Test
     @org.junit.jupiter.api.Order(91)
     void t02TimeoutAutoRejectTerminatesNode() throws Exception {
@@ -1306,6 +1392,7 @@ class ComprehensiveFlowSuiteTest {
         awaitInstanceStatus(instanceId, 1);
     }
 
+    /** 方法说明：T-03 节点超时仅通知（NOTIFY）保持任务待办与实例运行，仅发出超时通知事件。 */
     @Test
     @org.junit.jupiter.api.Order(92)
     void t03TimeoutNotifyKeepsTaskPending() throws Exception {
@@ -1324,6 +1411,7 @@ class ComprehensiveFlowSuiteTest {
                 "T-03 timeout notification event emitted, count=" + notificationEvents);
     }
 
+    /** 方法说明：T-04 无处理器的 SERVICE_TASK 节点按 fail-closed 策略发起失败。 */
     @Test
     @org.junit.jupiter.api.Order(93)
     void t04ServiceTaskFailsClosed() {

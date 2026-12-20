@@ -40,6 +40,7 @@ import java.util.function.LongSupplier;
 import com.workflow.resolver.CommandResolver;
 import com.workflow.changeset.SubProcessLaunchChange;
 import com.workflow.common.VariableCodec;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -87,6 +88,8 @@ public class SubProcessCoordinator implements AutoCloseable {
     /** 子流程退回/跳转到主流程：子实例终态事件携带、恢复命令透传的"父流程目标节点 key"。
      *  存在时父 Token 直接移动到该节点（显式控制流，不受完成条件影响）。 */
     public static final String EXTRA_PARENT_RETURN_TARGET = "parentTargetNodeKey";
+    /** 内部级联取消标记：父流程因 ANY/M_OF_N 放行而自动取消兄弟子流程时，抑制多余的 SUB_PROCESS_COMPLETED 回调。 */
+    public static final String EXTRA_SUPPRESS_COMPLETION_EVENT = "suppressSubProcessCompletionEvent";
 
     private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {
     };
@@ -109,6 +112,8 @@ public class SubProcessCoordinator implements AutoCloseable {
     private final int maxDepth;
     private final ObjectMapper objectMapper;
     private final ScheduledExecutorService resumeRetryScheduler;
+    /** 独立异步守护线程池：达标放行后级联取消剩余兄弟子流程，避免在父流程分片 Worker 内同步 resolve 引发同分片自死锁。 */
+    private final java.util.concurrent.ExecutorService siblingCancelExecutor;
     private WorkflowInstanceService workflowInstanceService;
     private CommandResolver commandResolver;
     /** 分片归属（可选注入）：多节点部署时恢复扫描只处理本节点归属的父实例，
@@ -171,6 +176,16 @@ public class SubProcessCoordinator implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        this.siblingCancelExecutor = Executors.newFixedThreadPool(2, new java.util.concurrent.ThreadFactory() {
+            private final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+            /** 方法说明：创建带递增序号命名的守护线程用于异步取消兄弟子流程。 */
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "subprocess-sibling-cancel-" + seq.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            }
+        });
     }
 
     /** 方法说明：优雅关闭恢复重试调度器（应用停机时调用；daemon 线程不阻塞 JVM，但显式关闭更干净）。 */
@@ -178,6 +193,7 @@ public class SubProcessCoordinator implements AutoCloseable {
     public void close() {
         resumeRetryScheduler.shutdownNow();
         log.info("子流程恢复重试调度器已关闭");
+        siblingCancelExecutor.shutdownNow();
     }
 
     /** 方法说明：注入流程实例服务，用于启动子流程实例（setter 注入打破循环依赖）。 */
@@ -242,6 +258,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         suppressedCompletionLsn.asMap().remove(childInstanceId, completedLsn);
     }
 
+    /** 方法说明：综合复活标记、抑制 LSN、未刷盘撤回关系、已取消子实例与撤回台账判断旧完成回调是否应丢弃。 */
     private boolean isCompletionSuppressed(Long parentInstanceId, Long childInstanceId, Long triggerLsn,
                                            String childStatus, String parentReturnTarget) {
         if (revivedChildrenPendingCompletion.getIfPresent(childInstanceId) != null) {
@@ -311,6 +328,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         return effective;
     }
 
+    /** 方法说明：按内存节点状态、未刷盘实例状态变更、数据库实例视图顺序判断子实例当前是否为 CANCELED。 */
     private boolean isChildCurrentlyCanceled(Long childInstanceId) {
         if (childInstanceId == null) {
             return false;
@@ -352,6 +370,7 @@ public class SubProcessCoordinator implements AutoCloseable {
             ChangeSet changeSet, ExecutionToken parentToken, WorkflowInstanceView parentView,
             Map<String, Object> parentVariables) {
         List<StartSubProcessRequest> pending = new ArrayList<>();
+        // 汇总父 Token、本次变更快照与启动意图，按 tokenId 定位触发分支
         Map<Long, ExecutionToken> tokenById = new LinkedHashMap<>();
         if (parentToken != null) {
             tokenById.put(parentToken.tokenId(), parentToken);
@@ -362,6 +381,7 @@ public class SubProcessCoordinator implements AutoCloseable {
             }
         }
         Set<Long> waitingTokenIds = new LinkedHashSet<>();
+        // 逐个启动意图解析目标定义、校验嵌套深度并预生成子实例 ID
         for (SubProcessLaunchChange launch : changeSet.getSubProcessLaunches()) {
             ExecutionToken targetToken = resolveLaunchToken(launch, tokenById, parentToken);
             if (targetToken == null) {
@@ -380,8 +400,10 @@ public class SubProcessCoordinator implements AutoCloseable {
                 throw new IllegalStateException(
                         "子流程节点未配置独立实例模式 nodeKey=" + launch.nodeDefKey());
             }
+            // 动态解析器优先，未配置时使用静态 keys
             List<String> keys = resolveKeys(config, launch.nodeDefKey(), parentView, parentVariables);
             int childDepth = parentView.subProcessDepth() + 1;
+            // 深度超限在写入 WAL 前拒绝，避免产生孤儿挂起
             if (childDepth > maxDepth) {
                 throw new IllegalArgumentException("子流程嵌套深度超过上限 maxDepth=" + maxDepth
                         + " nodeKey=" + launch.nodeDefKey());
@@ -408,6 +430,7 @@ public class SubProcessCoordinator implements AutoCloseable {
                         targetNodeId,
                         launch.nodeDefKey(), childDepth));
             }
+            // 仅当本次确实产生子实例时，才将该分支 Token 置为 WAITING
             if (!keys.isEmpty()) {
                 waitingTokenIds.add(targetTokenId);
             }
@@ -537,12 +560,30 @@ public class SubProcessCoordinator implements AutoCloseable {
 
     // ==================== 完成回调 ====================
 
-    /** 恢复决策：条件是否满足、父流程去向、待持久化的关系终态与变量回写。 */
+    /** 恢复决策：条件是否满足、父流程去向、待持久化的关系终态、变量回写，以及需级联取消的剩余兄弟子流程。 */
     public record ResumeDecision(
             SubProcessRelationChange terminalRelation,
             String moveTo,
             boolean terminateParent,
-            Map<String, Object> writebackVariables) {
+            Map<String, Object> writebackVariables,
+            List<SubProcessRelationChange> canceledSiblingRelations,
+            List<Long> siblingChildIdsToCancel) {
+
+        /** 方法说明：规范化可空的待取消兄弟关系与子实例列表为不可变列表。 */
+        public ResumeDecision {
+            canceledSiblingRelations = canceledSiblingRelations == null ? List.of() : List.copyOf(canceledSiblingRelations);
+            siblingChildIdsToCancel = siblingChildIdsToCancel == null ? List.of() : List.copyOf(siblingChildIdsToCancel);
+        }
+
+        /** 兼容 4 参构造器（无待取消兄弟子流程）。 */
+        public ResumeDecision(SubProcessRelationChange terminalRelation,
+                              String moveTo,
+                              boolean terminateParent,
+                              Map<String, Object> writebackVariables) {
+            this(terminalRelation, moveTo, terminateParent, writebackVariables, List.of(), List.of());
+        }
+
+        /** 方法说明：判断本次恢复决策是否仅更新关系终态、父流程仍需继续等待其他子流程。 */
         public boolean keepWaiting() {
             return terminalRelation != null && (moveTo == null || moveTo.isBlank()) && !terminateParent;
         }
@@ -605,9 +646,11 @@ public class SubProcessCoordinator implements AutoCloseable {
             return new ResumeDecision(null, "", false, Map.of());
         }
         String effectiveStatus = resolveEffectiveRelationStatus(relation.getParentInstanceId(), relation);
-        if ("RECALLED".equalsIgnoreCase(effectiveStatus)) {
-            log.debug("子流程关系已被标记为 RECALLED，忽略完成恢复命令 childInstanceId={} parentInstanceId={}",
-                    childInstanceId, relation.getParentInstanceId());
+        // 关系已进入任何终态都说明该子流程的恢复已处理完毕（或已被取消/撤回）：
+        // 此时重复投递的完成事件必须直接忽略，否则会把已完成的关系再次计入条件判定并重复推动父流程。
+        if (isTerminalRelationStatus(effectiveStatus)) {
+            log.debug("子流程关系已处于终态 {}，忽略重复/过期恢复命令 childInstanceId={} parentInstanceId={}",
+                    effectiveStatus, childInstanceId, relation.getParentInstanceId());
             return new ResumeDecision(null, "", false, Map.of());
         }
         LocalDateTime now = LocalDateTime.now();
@@ -622,31 +665,167 @@ public class SubProcessCoordinator implements AutoCloseable {
                 parseStringList(relation.getWritebackVariablesJson()),
                 normalizeChildStatus(childStatus), now, now);
 
-        // 当前关系状态基线 + 本次终态合并后判定（已撤回 RECALLED 的历史子流程不再计入本次汇聚配额）
+        // 当前关系状态基线 + 本次终态合并后判定（已撤回 RECALLED 或已取消 CANCELED 的子流程不再计入本次汇聚配额）
+        List<SubProcessRelationEntity> siblings = relationMapper.findByParentNode(
+                relation.getParentInstanceId(), relation.getParentNodeId());
         Map<Long, String> statuses = new HashMap<>();
-        relationMapper.findByParentNode(relation.getParentInstanceId(), relation.getParentNodeId())
-                .forEach(row -> {
-                    String rowStatus = resolveEffectiveRelationStatus(relation.getParentInstanceId(), row);
-                    if (!"RECALLED".equalsIgnoreCase(rowStatus)) {
-                        statuses.put(row.getChildInstanceId(), rowStatus);
-                    }
-                });
+        siblings.forEach(row -> {
+            String rowStatus = resolveEffectiveRelationStatus(relation.getParentInstanceId(), row);
+            if (!"RECALLED".equalsIgnoreCase(rowStatus) && !"CANCELED".equalsIgnoreCase(rowStatus)) {
+                statuses.put(row.getChildInstanceId(), rowStatus);
+            }
+        });
         statuses.put(terminal.childInstanceId(), terminal.status());
 
         // 显式退回/跳转到主流程：优先于异常策略（如 TERMINATE_PARENT）和完成条件，控制权交回父流程目标节点
         if (!parentReturnTarget.isBlank()) {
             Map<String, Object> writeback = resolveWriteback(terminal, parentView);
-            return new ResumeDecision(terminal, parentReturnTarget, false, writeback);
+            List<SubProcessRelationChange> canceledRels = List.of();
+            List<Long> cancelIds = List.of();
+            if (resolveCancelRemainingOnComplete(parentView, relation.getParentNodeDefKey())) {
+                canceledRels = buildCanceledSiblingChanges(siblings, relation.getParentInstanceId(), childInstanceId, now);
+                cancelIds = canceledRels.stream().map(SubProcessRelationChange::childInstanceId).toList();
+            }
+            return new ResumeDecision(terminal, parentReturnTarget, false, writeback, canceledRels, cancelIds);
         }
         boolean terminateParent = evaluate(terminal, statuses);
         if (terminateParent) {
-            return new ResumeDecision(terminal, "", true, Map.of());
+            List<SubProcessRelationChange> canceledRels = buildCanceledSiblingChanges(
+                    siblings, relation.getParentInstanceId(), childInstanceId, now);
+            List<Long> cancelIds = canceledRels.stream().map(SubProcessRelationChange::childInstanceId).toList();
+            return new ResumeDecision(terminal, "", true, Map.of(), canceledRels, cancelIds);
         }
         String moveTo = evaluateConditionSatisfied(terminal, statuses)
                 ? resolveNextNode(parentView, relation.getParentNodeDefKey())
                 : "";
         Map<String, Object> writeback = resolveWriteback(terminal, parentView);
-        return new ResumeDecision(terminal, moveTo, false, writeback);
+        List<SubProcessRelationChange> canceledRels = List.of();
+        List<Long> cancelIds = List.of();
+        if (!moveTo.isBlank() && resolveCancelRemainingOnComplete(parentView, relation.getParentNodeDefKey())) {
+            canceledRels = buildCanceledSiblingChanges(siblings, relation.getParentInstanceId(), childInstanceId, now);
+            cancelIds = canceledRels.stream().map(SubProcessRelationChange::childInstanceId).toList();
+        }
+        return new ResumeDecision(terminal, moveTo, false, writeback, canceledRels, cancelIds);
+    }
+
+    /** 方法说明：判断父子流程关系是否已收口（完成/终止/失败/取消/撤回），终态关系不再响应完成回调。 */
+    private static boolean isTerminalRelationStatus(String status) {
+        return "COMPLETED".equalsIgnoreCase(status)
+                || "TERMINATED".equalsIgnoreCase(status)
+                || "FAILED".equalsIgnoreCase(status)
+                || "RECALLED".equalsIgnoreCase(status)
+                || "CANCELED".equalsIgnoreCase(status);
+    }
+
+    /** 方法说明：收集同一父子流程节点下除当前完成子实例外仍在途（CREATED）的兄弟关系并标记为 CANCELED。 */
+    private List<SubProcessRelationChange> buildCanceledSiblingChanges(List<SubProcessRelationEntity> siblings,
+                                                                       Long parentInstanceId,
+                                                                       Long completedChildId,
+                                                                       LocalDateTime now) {
+        List<SubProcessRelationChange> canceled = new ArrayList<>();
+        for (SubProcessRelationEntity row : siblings) {
+            if (row == null || row.getChildInstanceId() == null
+                    || Objects.equals(row.getChildInstanceId(), completedChildId)) {
+                continue;
+            }
+            String st = resolveEffectiveRelationStatus(parentInstanceId, row);
+            if ("CREATED".equalsIgnoreCase(st)) {
+                canceled.add(new SubProcessRelationChange(
+                        row.getId(), row.getParentInstanceId(), row.getParentTokenId(),
+                        row.getParentNodeId(), row.getParentNodeDefKey(), row.getChildInstanceId(),
+                        row.getChildProcessDefId(), row.getChildProcessDefVersion() == null ? 0 : row.getChildProcessDefVersion(),
+                        row.getChildProcessKey(),
+                        parseCondition(row.getCompletionCondition()),
+                        row.getRequiredCount() == null ? 1 : row.getRequiredCount(),
+                        parsePolicy(row.getOnErrorPolicy()),
+                        parseStringList(row.getWritebackVariablesJson()),
+                        "CANCELED", row.getCreatedAt(), now));
+            }
+        }
+        return canceled;
+    }
+
+    /** 方法说明：读取父流程子流程节点的 cancelRemainingOnComplete 开关，缺省为 true。 */
+    private boolean resolveCancelRemainingOnComplete(WorkflowInstanceView parentView, String parentNodeKey) {
+        CompiledDefinition definition = resolveDefinition(parentView);
+        if (definition == null || parentNodeKey == null || parentNodeKey.isBlank()) {
+            return true;
+        }
+        return definition.graph().node(parentNodeKey)
+                .map(com.workflow.definition.model.ExecutionGraphNode::subProcessConfig)
+                .map(SubProcessNodeConfig::cancelRemainingOnComplete)
+                .orElse(true);
+    }
+
+    /**
+     * 方法说明：父流程 WAL 确认放行后，在独立后台线程异步递归取消剩余未完成兄弟子流程（及嵌套孙子流程）。
+     * <p>绝不在父流程分片 Worker 内同步 resolve 子命令，避免父子实例同分片自死锁。</p>
+     */
+    public void cancelSiblingChildren(List<Long> childInstanceIds, long parentInstanceId, String reason) {
+        if (childInstanceIds == null || childInstanceIds.isEmpty() || commandResolver == null) {
+            return;
+        }
+        List<Long> roots = List.copyOf(childInstanceIds);
+        String finalReason = (reason == null || reason.isBlank())
+                ? "主流程子流程节点已达标放行，系统自动取消剩余未完成子流程" : reason;
+        siblingCancelExecutor.execute(() -> {
+            List<Long> allTargets = collectRunningSubTree(roots);
+            for (Long childId : allTargets) {
+                try {
+                    Command cmd = new Command();
+                    cmd.setCommandId("sub-cancel-" + parentInstanceId + "-" + childId);
+                    cmd.setInstanceId(childId);
+                    cmd.setAction(ActionType.WITHDRAW);
+                    cmd.setOperatorId(0L);
+                    cmd.setOpinion(finalReason);
+                    cmd.getExtra().put(EXTRA_SUPPRESS_COMPLETION_EVENT, Boolean.TRUE);
+                    commandResolver.resolve(cmd);
+                    log.info("自动取消剩余兄弟子流程完成 parentInstanceId={} childInstanceId={}",
+                            parentInstanceId, childId);
+                } catch (com.workflow.runtime.kernel.WorkflowInstanceTerminalException alreadyDone) {
+                    log.debug("剩余子流程已进入终态，跳过自动取消 parentInstanceId={} childInstanceId={}",
+                            parentInstanceId, childId);
+                } catch (Exception error) {
+                    log.warn("自动取消剩余兄弟子流程失败 parentInstanceId={} childInstanceId={} error={}",
+                            parentInstanceId, childId, error.getMessage());
+                }
+            }
+        });
+    }
+
+    /** BFS 递归收集待取消子实例及其名下仍在途（CREATED）的嵌套孙子流程实例 ID（先子后孙无影响，各自独立终态化）。 */
+    private List<Long> collectRunningSubTree(List<Long> seedChildIds) {
+        List<Long> ordered = new ArrayList<>();
+        Set<Long> visited = new HashSet<>();
+        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
+        for (Long id : seedChildIds) {
+            if (id != null && id > 0 && visited.add(id)) {
+                queue.add(id);
+                ordered.add(id);
+            }
+        }
+        while (!queue.isEmpty() && ordered.size() < 200) {
+            Long current = queue.poll();
+            if (relationMapper == null) {
+                continue;
+            }
+            List<SubProcessRelationEntity> nested = relationMapper.findByParentInstance(current);
+            if (nested == null) {
+                continue;
+            }
+            for (SubProcessRelationEntity row : nested) {
+                Long grandChildId = row.getChildInstanceId();
+                if (grandChildId == null || grandChildId <= 0) {
+                    continue;
+                }
+                String st = resolveEffectiveRelationStatus(current, row);
+                if ("CREATED".equalsIgnoreCase(st) && visited.add(grandChildId)) {
+                    queue.add(grandChildId);
+                    ordered.add(grandChildId);
+                }
+            }
+        }
+        return ordered;
     }
 
     /** 方法说明：异常策略判定——任一子流程 TERMINATED/FAILED 且策略为 TERMINATE_PARENT 时终止父流程。 */
@@ -746,6 +925,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         if (instanceId == null || changeSet == null) {
             return;
         }
+        // 优先查内存子实例缓存；未命中回源实例视图或父子关系表
         boolean hasParentTarget = parentTargetNodeKey != null && !parentTargetNodeKey.isBlank();
         if (!hasParentTarget && childInstances.getIfPresent(instanceId) == null) {
             if (nonChildInstances.getIfPresent(instanceId) != null) {
@@ -773,6 +953,7 @@ public class SubProcessCoordinator implements AutoCloseable {
             }
             return;
         }
+        // 已知为子流程或携带父目标时，再次解析父链路并发出终态事件
         WorkflowInstanceView instance = instanceRepository == null
                 ? null : instanceRepository.findById(instanceId).orElse(null);
         if (instance != null && instance.parentProcessInstanceId() != null && instance.parentActivityId() != null) {
@@ -782,6 +963,7 @@ public class SubProcessCoordinator implements AutoCloseable {
                     instance.parentProcessInstanceId(), instance.parentActivityId(), parentTargetNodeKey);
             return;
         }
+        // 显式父目标或缓存命中子流程但实例行未就绪时，回源关系表兜底
         if (hasParentTarget || childInstances.getIfPresent(instanceId) != null) {
             SubProcessRelationEntity relation = relationMapper == null
                     ? null : relationMapper.findByChildInstance(instanceId);
@@ -837,6 +1019,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         int started = 0;
         int skippedForeign = 0;
         long afterId = 0L;
+        // 第一轮：按键集分页补启动关系已落库但子实例未创建的孤儿
         for (int page = 0; page < MAX_RECONCILE_PAGES; page++) {
             List<SubProcessRelationEntity> orphans =
                     relationMapper.findOrphanCreatedAfterId(afterId, RECONCILE_PAGE_SIZE);
@@ -845,6 +1028,7 @@ public class SubProcessCoordinator implements AutoCloseable {
             }
             afterId = orphans.getLast().getId();
             for (SubProcessRelationEntity orphan : orphans) {
+                // 仅父实例归属本节点时补启动，防止多节点重复创建子实例
                 if (!isLocalParent(orphan.getParentInstanceId())) {
                     skippedForeign++;
                     continue;
@@ -861,6 +1045,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         int resumed = 0;
         int skippedForeignResume = 0;
         afterId = 0L;
+        // 第二轮：扫描子实例已终态但父子关系仍为 CREATED 的挂起记录并补投恢复
         for (int page = 0; page < MAX_RECONCILE_PAGES; page++) {
             List<SubProcessRelationEntity> stuck =
                     relationMapper.findCreatedWithTerminalChildAfterId(afterId, RECONCILE_PAGE_SIZE);
@@ -992,6 +1177,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         return registry.find(view.processDefId(), view.definitionVersion()).orElse(null);
     }
 
+    /** 方法说明：解析子流程完成条件枚举，空值或非法值记录告警并按 ALL 兜底。 */
     private SubProcessCompletionCondition parseCondition(String raw) {
         try {
             return SubProcessCompletionCondition.valueOf(raw);
@@ -1002,6 +1188,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         }
     }
 
+    /** 方法说明：解析子流程异常策略枚举，空值或非法值记录告警并按 WAIT 兜底。 */
     private SubProcessErrorPolicy parsePolicy(String raw) {
         try {
             return SubProcessErrorPolicy.valueOf(raw);
@@ -1012,6 +1199,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         }
     }
 
+    /** 方法说明：反序列化 JSON 字符串数组配置，空值或解析失败按空列表处理。 */
     private List<String> parseStringList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -1024,6 +1212,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         }
     }
 
+    /** 方法说明：将子流程终态规范化为 TERMINATED/FAILED/COMPLETED，其余状态视为 COMPLETED。 */
     private String normalizeChildStatus(String raw) {
         if ("TERMINATED".equalsIgnoreCase(raw) || "FAILED".equalsIgnoreCase(raw)) {
             return raw.toUpperCase(Locale.ROOT);
@@ -1031,6 +1220,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         return "COMPLETED";
     }
 
+    /** 方法说明：将 extra 中的数字或数字字符串安全转换为 Long，非数字返回 null。 */
     private Long asLong(Object value) {
         if (value instanceof Number number) {
             return number.longValue();

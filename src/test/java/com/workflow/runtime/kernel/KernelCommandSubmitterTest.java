@@ -33,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class KernelCommandSubmitterTest {
 
     @Test
+    /** 方法说明：提交命令经 Kernel 执行后持久化 Token 快照并写入 L1 缓存。 */
     void submitterExecutesCommandThroughKernelAndUpdatesCacheAndRepository() {
         var nodeExecutor = new ApprovalNodeExecutor(
                 new ApprovalPlanner(Map.of(SignStrategyType.COUNTERSIGN, new CountersignStrategy())),
@@ -41,6 +42,7 @@ class KernelCommandSubmitterTest {
         var kernel = new DefaultWorkflowKernel(nodeExecutor);
         var repository = TestDoubles.executionTokenRepository();
         var cache = new L1ExecutionTokenCache(100);
+        // 装配真实 Kernel、内存 Token 仓库与 L1 缓存
         var submitter = new KernelCommandSubmitter(kernel, repository, cache);
 
         Command command = new Command();
@@ -49,6 +51,7 @@ class KernelCommandSubmitterTest {
         command.setTaskId(11L);
         command.setAction(ActionType.APPROVE);
 
+        // 提交命令后应持久化 Token 快照并回填缓存
         boolean submitted = submitter.submit(command);
 
         assertTrue(submitted);
@@ -181,15 +184,21 @@ class KernelCommandSubmitterTest {
         private final java.util.List<Long> cleared =
                 java.util.Collections.synchronizedList(new java.util.ArrayList<>());
 
+        /** 方法说明：按任务 ID 查询路由信息（测试替身）。 */
         @Override public java.util.Optional<com.workflow.resolver.RouteInfo> getTaskRoute(Long taskId) {
             return java.util.Optional.empty();
         }
+        /** 方法说明：缓存任务路由信息（测试替身）。 */
         @Override public void putTaskRoute(Long taskId, com.workflow.resolver.RouteInfo routeInfo) { }
+        /** 方法说明：查询实例活动节点列表（测试替身）。 */
         @Override public java.util.List<Long> getActiveNodes(Long instanceId) { return java.util.List.of(); }
+        /** 方法说明：登记实例活动节点（测试替身）。 */
         @Override public void putActiveNode(Long instanceId, Long nodeId) { }
+        /** 方法说明：移除实例活动节点（测试替身）。 */
         @Override public void removeActiveNode(Long instanceId, Long nodeId) {
             removed.add(instanceId + ":" + nodeId);
         }
+        /** 方法说明：清空实例活动节点（测试替身）。 */
         @Override public void clearActiveNodes(Long instanceId) { cleared.add(instanceId); }
     }
 
@@ -230,9 +239,13 @@ class KernelCommandSubmitterTest {
                 1001L, 200L, 1, 9001L, "RUNNING", 90001L,
                 Map.of("amount", 100), LocalDateTime.now(), null));
         var formVariableMapper = new com.workflow.persistence.mapper.FormVariableMapper() {
+            /** 方法说明：按实例与变量 key 删除表单变量（测试替身）。 */
             @Override public int deleteByInstanceAndKey(Long instanceId, String varKey) { return 0; }
+            /** 方法说明：新增或更新记录（测试替身返回影响行数）。 */
             @Override public int upsert(com.workflow.persistence.entity.FormVariableEntity entity) { return 1; }
+            /** 方法说明：批量新增或更新记录（测试替身返回处理条数）。 */
             @Override public int batchUpsert(java.util.List<com.workflow.persistence.entity.FormVariableEntity> entities) { return entities.size(); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public java.util.List<com.workflow.persistence.entity.FormVariableEntity> selectByInstanceId(Long instanceId) {
                 var e = new com.workflow.persistence.entity.FormVariableEntity();
                 e.setInstanceId(instanceId);
@@ -274,9 +287,13 @@ class KernelCommandSubmitterTest {
                 Map.of("amount", 12000), LocalDateTime.now(), null));
         java.util.concurrent.atomic.AtomicInteger queryCount = new java.util.concurrent.atomic.AtomicInteger();
         var formVariableMapper = new com.workflow.persistence.mapper.FormVariableMapper() {
+            /** 方法说明：按实例与变量 key 删除表单变量（测试替身）。 */
             @Override public int deleteByInstanceAndKey(Long instanceId, String varKey) { return 0; }
+            /** 方法说明：新增或更新记录（测试替身返回影响行数）。 */
             @Override public int upsert(com.workflow.persistence.entity.FormVariableEntity entity) { return 1; }
+            /** 方法说明：批量新增或更新记录（测试替身返回处理条数）。 */
             @Override public int batchUpsert(java.util.List<com.workflow.persistence.entity.FormVariableEntity> entities) { return entities.size(); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public java.util.List<com.workflow.persistence.entity.FormVariableEntity> selectByInstanceId(Long instanceId) {
                 queryCount.incrementAndGet();
                 return List.of();
@@ -367,9 +384,13 @@ class KernelCommandSubmitterTest {
 
         java.util.concurrent.atomic.AtomicInteger tokenListQueries = new java.util.concurrent.atomic.AtomicInteger();
         var tokenRepo = new com.workflow.runtime.token.ExecutionTokenRepository() {
+            /** 方法说明：保存记录到内存仓库（测试替身）。 */
             @Override public void save(Long instanceId, long lsn, ExecutionToken token) { baseTokenRepo.save(instanceId, lsn, token); }
+            /** 方法说明：仅当 LSN 更新时保存 Token 快照（测试替身）。 */
             @Override public boolean saveIfNewer(Long instanceId, long lsn, ExecutionToken token) { return baseTokenRepo.saveIfNewer(instanceId, lsn, token); }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public java.util.Optional<com.workflow.runtime.token.StoredExecutionToken> findById(Long tokenId) { return baseTokenRepo.findById(tokenId); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public java.util.List<com.workflow.runtime.token.StoredExecutionToken> findByInstanceId(Long instanceId) {
                 tokenListQueries.incrementAndGet();
                 return baseTokenRepo.findByInstanceId(instanceId);
@@ -390,14 +411,20 @@ class KernelCommandSubmitterTest {
 
         java.util.concurrent.atomic.AtomicInteger instanceQueries = new java.util.concurrent.atomic.AtomicInteger();
         var instanceRepo = new com.workflow.instance.WorkflowInstanceRepository() {
+            /** 方法说明：保存流程实例视图到内存仓库（测试替身）。 */
             @Override public void saveInstance(com.workflow.instance.WorkflowInstanceView instance) { }
+            /** 方法说明：保存实例当前节点（测试替身）。 */
             @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView currentNode) { }
+            /** 方法说明：追加实例流转记录（测试替身写入内存列表）。 */
             @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public java.util.Optional<com.workflow.instance.WorkflowInstanceView> findById(Long id) {
                 instanceQueries.incrementAndGet();
                 return java.util.Optional.empty();
             }
+            /** 方法说明：查询实例当前节点列表（测试替身）。 */
             @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+            /** 方法说明：按实例 ID 查询流转记录（测试替身）。 */
             @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
         };
 

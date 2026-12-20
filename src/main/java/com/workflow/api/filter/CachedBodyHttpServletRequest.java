@@ -84,25 +84,30 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
         private final InputStream delegate;
         private boolean finished;
 
+        /** 方法说明：包装底层输入流以支持可重放读取。 */
         private CachedServletInputStream(InputStream delegate) {
             this.delegate = delegate;
         }
 
+        /** 方法说明：返回输入流是否已读取完毕。 */
         @Override
         public boolean isFinished() {
             return finished;
         }
 
+        /** 方法说明：同步可重放流始终可读。 */
         @Override
         public boolean isReady() {
             return true;
         }
 
+        /** 方法说明：不支持异步读取监听器。 */
         @Override
         public void setReadListener(ReadListener readListener) {
             throw new UnsupportedOperationException("Async ReadListener is not supported");
         }
 
+        /** 方法说明：读取单个字节，流结束时标记已完成。 */
         @Override
         public int read() throws IOException {
             int b = delegate.read();
@@ -112,6 +117,7 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
             return b;
         }
 
+        /** 方法说明：批量读取字节，流结束时标记已完成。 */
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
             int count = delegate.read(b, off, len);

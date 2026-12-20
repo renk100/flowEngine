@@ -54,6 +54,7 @@ public class SubProcessCompletionListener implements EventListener {
 
     /** 方法说明：从事件载荷构造父流程恢复命令并提交（实例/节点路由齐全，按父实例分片）。 */
     private void submitResume(DispatchedEvent event) {
+        // 事件载荷必须包含父实例、父节点与子实例 ID，否则记录告警并跳过
         Object parentInstanceId = event.payload().get("parentInstanceId");
         Object parentNodeId = event.payload().get("parentNodeId");
         Object childInstanceId = event.payload().get("childInstanceId");

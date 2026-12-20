@@ -12,10 +12,17 @@ import json, uuid, http.client as _httpmod, time, pymysql, threading, queue, os,
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 
-BASE = os.environ.get("WF_BASE", "http://127.0.0.1:8090").replace("http://", "")
-DB = dict(host=os.environ.get("WF_DB_HOST", "127.0.0.1"), user="root",
-          password=os.environ.get("WF_DB_PASSWORD", "root"),
-          database=os.environ.get("WF_DB_NAME", "flow_engine"), connect_timeout=10, autocommit=True)
+BASE_URL = (os.environ.get("WF_BASE") or os.environ.get("WORKFLOW_BASE_URL")
+            or "http://127.0.0.1:8080").rstrip("/")
+if "://" not in BASE_URL:
+    BASE_URL = "http://" + BASE_URL
+BASE = BASE_URL.split("://", 1)[1]
+DB = dict(host=os.environ.get("WF_DB_HOST") or os.environ.get("WORKFLOW_DB_HOST", "127.0.0.1"),
+          port=int(os.environ.get("WF_DB_PORT") or os.environ.get("WORKFLOW_DB_PORT", "3306")),
+          user=os.environ.get("WF_DB_USER") or os.environ.get("WORKFLOW_DB_USERNAME", "root"),
+          password=os.environ.get("WF_DB_PASSWORD") or os.environ.get("WORKFLOW_DB_PASSWORD", "root"),
+          database=os.environ.get("WF_DB_NAME") or os.environ.get("WORKFLOW_DB_NAME", "flow_engine"),
+          connect_timeout=10, autocommit=True)
 WAL_DIR = os.environ.get("WF_WAL_DIR", "/tmp/wal-perf")
 RESULT_DIR = os.environ.get("WF_RESULT_DIR", os.path.join(os.path.dirname(__file__), "results"))
 _local = threading.local()
@@ -74,13 +81,26 @@ def dbq(sql, args=None):
     cur = c.cursor(); cur.execute(sql, args); return cur.fetchall()
 
 def reset_db():
+    """清空压测业务表（仅供隔离压测库）：必须显式设置 WF_ALLOW_RESET_DB=1 且库名含 test/perf/isolated。"""
+    db_name = str(DB.get("database") or "")
+    lowered = db_name.lower()
+    if os.environ.get("WF_ALLOW_RESET_DB") != "1":
+        raise RuntimeError(
+            "reset_db 已禁用：禁止 TRUNCATE 共享库；仅在隔离压测库并显式设置 WF_ALLOW_RESET_DB=1 时允许")
+    if not any(tag in lowered for tag in ("test", "perf", "isolated")):
+        raise RuntimeError(
+            f"reset_db 拒绝操作非隔离库 database={db_name}（库名需包含 test/perf/isolated）")
     c = pymysql.connect(**DB); cur = c.cursor()
     cur.execute("SET FOREIGN_KEY_CHECKS=0")
-    for t in ["audit_log", "current_nodes", "dead_letter", "event_outbox", "execution_token",
-              "form_variable", "instance_flag", "join_arrival", "node_aggregate",
-              "node_transition_log", "pending_change", "process_instance",
-              "scheduled_job", "task_instance", "task_relation", "sub_process_relation"]:
+    for t in ["action_recall_record", "activation_intent", "audit_log", "current_nodes",
+              "dead_letter", "event_outbox", "execution_runtime", "execution_token",
+              "fork_group_state", "form_variable", "instance_flag", "join_arrival",
+              "node_aggregate", "node_designation", "node_heartbeat", "node_transition_log",
+              "pending_change", "process_instance", "return_route_state", "runtime_snapshot",
+              "scheduled_job", "shard_flush_offset", "sub_process_relation", "task_instance",
+              "task_relation"]:
         cur.execute(f"TRUNCATE {t}")
+    cur.execute("SET FOREIGN_KEY_CHECKS=1")
     c.close()
 
 # ---------------------------------------------------------------- 统计
@@ -222,7 +242,8 @@ def start_instances(defid, n, concurrency=64, stop_flag=None):
         if stop_flag and stop_flag.is_set(): return
         _, st, success, _ = post("/api/v1/instances/start",
                                  {"processDefId": defid, "definitionVersion": 1,
-                                  "startedBy": 0, "variables": {"seq": "p" + str(time.time_ns())}})
+                                  "startedBy": 0, "variables": {"seq": "p" + uuid.uuid4().hex},
+                                  "businessKey": "perf-" + uuid.uuid4().hex})
         if st == 200 and success: ok[0] += 1
     with ThreadPoolExecutor(max_workers=concurrency) as ex:
         list(ex.map(one, range(n)))
@@ -244,18 +265,29 @@ def wait_tasks(min_count, timeout=180):
 
 def claim_via_feed(since_id, claimed, claim_lock, work, dedupe_by, stop):
     """从内存待办源增量认领任务（零落库延迟）。"""
-    conn = get_conn()
+    if stop.is_set():
+        return since_id
+    conn = http()
     conn.request("GET", f"/api/v1/tasks/pending-feed?sinceId={since_id}&limit=20000")
-    items = json.loads(conn.getresponse().read().decode()).get("data", {}).get("tasks", [])
+    response = conn.getresponse()
+    body = json.loads(response.read().decode())
+    if response.status != 200 or body.get("success") is False:
+        return since_id
+    items = (body.get("data") or {}).get("tasks", [])
     for t in items:
+        if stop.is_set():
+            break
         tid, iid = t["taskId"], t["instanceId"]
         since_id = max(since_id, tid)
         key = iid if dedupe_by == "instance" else tid
         with claim_lock:
-            if key in claimed: continue
+            if key in claimed:
+                continue
             claimed.add(key)
-        try: work.put_nowait((tid, iid))
-        except queue.Full: break
+        try:
+            work.put_nowait((tid, iid))
+        except queue.Full:
+            break
     return since_id
 
 def fire_commands(label, op_path_fn, payload_fn, duration_s=None, total=None,
@@ -279,7 +311,8 @@ def fire_commands(label, op_path_fn, payload_fn, duration_s=None, total=None,
             try:
                 _, st, ok, _ = post("/api/v1/instances/start",
                                     {"processDefId": defid, "definitionVersion": 1, "startedBy": 0,
-                                     "variables": {"seq": label + str(time.time_ns())}})
+                                     "variables": {"seq": label + uuid.uuid4().hex},
+                                     "businessKey": "perf-" + uuid.uuid4().hex})
                 if st == 200 and ok: started[0] += 1
             except Exception: pass
             time.sleep(max(0.0, nxt - time.perf_counter()))
@@ -360,7 +393,7 @@ class ResourceSampler:
         # DB 连接
         try:
             self.samples["db_conns"].append(
-                dbq("SELECT COUNT(*) FROM information_schema.processlist WHERE db='flow_engine'")[0][0])
+                dbq("SELECT COUNT(*) FROM information_schema.processlist WHERE db=%s", (DB["database"],))[0][0])
         except Exception:
             self.samples["db_conns"].append(0)
         # WAL 目录大小
@@ -415,6 +448,9 @@ def drain_backlog(timeout=120):
         time.sleep(1)
     return False
 
-def server_pid(port=8090):
+def server_pid(port=None):
+    """返回监听指定端口的进程 PID；缺省端口从 BASE_URL 解析。"""
+    if port is None:
+        port = int(BASE.split(":")[1]) if ":" in BASE else 80
     out = subprocess.run(["lsof", "-ti", f":{port}", "-sTCP:LISTEN"], capture_output=True, text=True)
     return out.stdout.strip()

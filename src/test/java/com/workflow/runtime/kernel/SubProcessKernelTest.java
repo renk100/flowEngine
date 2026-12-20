@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SubProcessKernelTest {
 
     @Test
+    /** 方法说明：子流程节点执行器输出移动到子流程起始节点的调度信号。 */
     void subProcessNodeExecutorEmitsMoveToStartNodeSignal() {
         var executor = new SubProcessNodeExecutor("subStartNode");
         ExecutionToken root = ExecutionToken.root(1001L, "subProcessTask");
@@ -57,6 +58,7 @@ class SubProcessKernelTest {
     }
 
     @Test
+    /** 方法说明：多实例节点执行器为每个实例目标输出可调度的并行 Fork 信号。 */
     void multiInstanceNodeExecutorEmitsForkSignalForParallelTokens() {
         var executor = new MultiInstanceNodeExecutor(List.of("item1", "item2", "item3"));
         ExecutionToken root = ExecutionToken.root(1001L, "multiInstanceTask");

@@ -23,6 +23,8 @@ import com.workflow.common.Constants;
 import com.workflow.common.enums.ActionType;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
+import com.workflow.definition.repository.ProcessDefinitionRepository;
+import com.workflow.persistence.entity.ProcessDefinitionEntity;
 import com.workflow.runtime.cache.PendingChangeStore;
 import com.workflow.runtime.cache.ExecutionTokenCache;
 import com.workflow.runtime.token.ExecutionTokenRepository;
@@ -139,6 +141,8 @@ public class WorkflowInstanceService {
     private SubProcessRelationMapper subProcessRelationMapper;
     private EngineMetrics metrics = new EngineMetrics();
     private IdempotencyStore idempotencyStore;
+    /** 流程定义仓库（可选）：发起前校验启用状态，停用或已删除版本禁止创建新实例。 */
+    private ProcessDefinitionRepository processDefinitionRepository;
     /** 业务幂等键本地热点缓存：同节点重复按相同 businessKey 发起时毫秒级返回已创建实例。 */
     private final Cache<String, WorkflowInstanceView> businessKeyInstanceCache = Caffeine.newBuilder()
             .maximumSize(100_000)
@@ -368,6 +372,13 @@ public class WorkflowInstanceService {
     }
 
     /**
+     * 方法说明：绑定流程定义仓库，供发起实例前校验定义启用状态。
+     */
+    public void setProcessDefinitionRepository(ProcessDefinitionRepository processDefinitionRepository) {
+        this.processDefinitionRepository = processDefinitionRepository;
+    }
+
+    /**
      * 方法说明：绑定父子流程关系 Mapper，供运行控台父子关联查询。
      */
     public void setSubProcessRelationMapper(SubProcessRelationMapper mapper) {
@@ -577,6 +588,7 @@ public class WorkflowInstanceService {
         return null;
     }
 
+    /** 方法说明：从幂等成功记录中还原实例视图，失败时回退按 businessKey 查询最新实例。 */
     private WorkflowInstanceView extractInstanceView(IdempotencyRecord record, String businessKey) {
         if (record.response() != null && record.response().data() != null) {
             Object raw = record.response().data();
@@ -592,6 +604,7 @@ public class WorkflowInstanceService {
         return findExistingByBusinessKey(businessKey);
     }
 
+    /** 方法说明：尽力固化 businessKey 幂等成功结果，写入异常仅记录告警不阻塞主流程。 */
     private void markBusinessKeySucceededSafely(String storeKey, String businessKey, WorkflowInstanceView view) {
         if (idempotencyStore == null) {
             return;
@@ -604,6 +617,7 @@ public class WorkflowInstanceService {
         }
     }
 
+    /** 方法说明：尽力释放 businessKey 幂等锁，删除异常仅记录告警。 */
     private void deleteBusinessKeyLockSafely(String storeKey, String businessKey) {
         if (idempotencyStore == null) {
             return;
@@ -615,6 +629,7 @@ public class WorkflowInstanceService {
         }
     }
 
+    /** 方法说明：沿异常原因链判断是否由存储乐观冲突/唯一键冲突引起。 */
     private static boolean isBusinessKeyConflict(Throwable error) {
         for (Throwable current = error; current != null; current = current.getCause()) {
             if (current instanceof MyBatisStorageSink.OptimisticConflictException) {
@@ -642,6 +657,7 @@ public class WorkflowInstanceService {
         int purgedTasks = 0;
         int purgedTokens = 0;
         if (rejectedId != null) {
+            // 标记墓碑并汇总待清理任务/Token，随后逐层清理缓存、路由、待办流与状态容器
             if (writeBuffer != null && !writeBuffer.isTombstoned(rejectedId)) {
                 writeBuffer.markTombstoned(
                         rejectedId, businessKey, conflict.ownerInstanceId(), conflict.getMessage());
@@ -685,6 +701,7 @@ public class WorkflowInstanceService {
             purgedTasks = taskIdsToClean.size();
             purgedTokens = tokenIdsToClean.size();
         }
+        // 修正本机 businessKey 映射：回查 DB 胜出实例并固化幂等成功结果，否则释放幂等锁
         if (businessKey != null && !businessKey.isBlank()) {
             businessKeyInstanceCache.invalidate(businessKey);
             Optional<WorkflowInstanceView> winner = repository.findByBusinessKey(businessKey);
@@ -700,6 +717,7 @@ public class WorkflowInstanceService {
                 businessKey, conflict.ownerInstanceId(), rejectedId, purgedTasks, purgedTokens);
     }
 
+    /** 方法说明：将未刷盘启动变更转换为实例视图。 */
     private static WorkflowInstanceView toInstanceView(InstanceStartChange start) {
         return new WorkflowInstanceView(
                 start.instanceId(), start.processDefId(), start.definitionVersion(),
@@ -708,6 +726,7 @@ public class WorkflowInstanceService {
                 start.parentActivityId(), start.subProcessDepth(), start.businessKey());
     }
 
+    /** 方法说明：启动新实例，需要时提交到实例分片 Worker 串行执行，否则在当前线程直接启动。 */
     private WorkflowInstanceView startNewInstance(StartWorkflowRequest request) {
         long instanceId = instanceIdGenerator.getAsLong();
         if (shouldUseShardWorkerForStart()) {
@@ -767,6 +786,9 @@ public class WorkflowInstanceService {
         final long requestStartedNanos = System.nanoTime();
         final LocalDateTime now = LocalDateTime.now();
 
+        // 启动前校验流程定义启用状态：停用/已删除版本只能查看历史，不能创建新实例
+        ensureDefinitionEnabled(request.processDefId(), request.definitionVersion());
+
         // ==================== 阶段 1：查图纸（解析不可变流程定义） ====================
         CompiledDefinition compiled = resolveCompiledDefinition(request);
         String startNodeKey = compiled.startNodeKey();
@@ -809,6 +831,26 @@ public class WorkflowInstanceService {
                 () -> triggerAsyncContinuationIfPresent(instanceId, plan.changeSet()));
 
         return plan.instanceView();
+    }
+
+    /**
+     * 方法说明：校验目标流程定义版本处于启用状态；仅 status=1 允许发起新实例。
+     * <p>未注入定义仓库或仓库中无该行时交由后续编译制品解析统一处理，兼容轻量单测。</p>
+     */
+    private void ensureDefinitionEnabled(Long processDefId, int definitionVersion) {
+        ProcessDefinitionRepository definitionRepository = this.processDefinitionRepository;
+        if (definitionRepository == null || processDefId == null) {
+            return;
+        }
+        ProcessDefinitionEntity entity = definitionRepository.findById(processDefId)
+                .filter(found -> found.getVersion() == definitionVersion)
+                .orElse(null);
+        if (entity == null || entity.getStatus() == 1) {
+            return;
+        }
+        String reason = entity.getStatus() == 2 ? "已删除" : "已停用";
+        throw new ProcessDefinitionDisabledException(
+                "流程定义" + reason + "，不能发起流程：" + entity.getName() + " v" + entity.getVersion());
     }
 
     /**
@@ -1200,7 +1242,7 @@ public class WorkflowInstanceService {
 
             // 同步登记到对应审批人的内存待办 Feed 流，让 GET /tasks/pending-feed 立即能查到
             if (pendingTaskFeed != null) {
-                pendingTaskFeed.register(task.id(), instanceId, task.assigneeId());
+                pendingTaskFeed.register(task.id(), instanceId, task.nodeId(), task.assigneeId());
             }
         }
     }
@@ -1497,6 +1539,7 @@ public class WorkflowInstanceService {
         if (prePending.isEmpty() && postPending.isEmpty() && nodeStateContainerManager == null) {
             return dbRows;
         }
+        // 合并数据库基线、前后快照中的未刷盘启动实例，并叠加有效状态
         Map<Long, WorkflowInstanceView> merged = new LinkedHashMap<>();
         for (WorkflowInstanceView row : dbRows) {
             if (row != null && row.instanceId() != null) {
@@ -1533,6 +1576,7 @@ public class WorkflowInstanceService {
                 .toList();
     }
 
+    /** 方法说明：将未刷盘启动变更中属于指定流程定义且未在数据库结果中的实例补入查询结果。 */
     private void mergePendingStartedInstances(Map<Long, WorkflowInstanceView> merged,
                                               Long processDefId,
                                               Map<Long, List<ChangeSet>> pendingMap) {
@@ -1559,6 +1603,7 @@ public class WorkflowInstanceService {
         }
     }
 
+    /** 方法说明：按未刷盘后快照、内存 Holder、前快照顺序解析实例当前有效状态。 */
     private String resolveEffectiveInstanceStatus(Long instanceId,
                                                   String baselineStatus,
                                                   List<ChangeSet> preChanges,
@@ -1595,6 +1640,7 @@ public class WorkflowInstanceService {
         return baselineStatus;
     }
 
+    /** 方法说明：判断实例状态字符串是否属于终态。 */
     private static boolean isTerminalInstanceStatus(String status) {
         if (status == null) {
             return false;
@@ -1613,6 +1659,7 @@ public class WorkflowInstanceService {
         if (processDefId == null) {
             throw new IllegalArgumentException("processDefId is required");
         }
+        // 展平多目标节点轨迹并按 (from,to) 聚合访问次数
         List<DefinitionTrajectoryView.EdgeVisit> rawEdges =
                 repository.findTrajectoryEdges(processDefId, TRAJECTORY_INSTANCE_LIMIT);
         record EdgeKey(String from, String to) {
@@ -1644,6 +1691,7 @@ public class WorkflowInstanceService {
         if (summary == null) {
             summary = DefinitionTrajectoryView.Summary.empty();
         }
+        // 汇总到达节点访问次数并按次数降序、节点 key 升序输出
         Map<String, Long> visits = new HashMap<>();
         for (DefinitionTrajectoryView.EdgeVisit edge : edges) {
             if (edge.toNodeDefKey() != null) {
@@ -1691,7 +1739,12 @@ public class WorkflowInstanceService {
                             entity.getOnErrorPolicy(),
                             parseWriteback(entity.getWritebackVariablesJson()),
                             entity.getCreatedAt(),
-                            entity.getCompletedAt()));
+                            entity.getCompletedAt(),
+                            "INSTANCE",
+                            null,
+                            null,
+                            null,
+                            entity.getParentNodeDefKey()));
                 }
             });
         }
@@ -1712,7 +1765,12 @@ public class WorkflowInstanceService {
                         rel.onErrorPolicy() == null ? null : rel.onErrorPolicy().name(),
                         rel.writebackVariables(),
                         rel.createdAt(),
-                        rel.completedAt()));
+                        rel.completedAt(),
+                        "INSTANCE",
+                        null,
+                        null,
+                        null,
+                        rel.parentNodeDefKey()));
             }
         }
         links.addAll(instanceLinks.values());

@@ -76,6 +76,7 @@ class DefaultCommandResolverTest {
         }
 
         @Override
+        /** 方法说明：计数型任务路由仓库桩：查询活动节点行返回空列表。 */
         public java.util.List<com.workflow.persistence.mapper.TaskInstanceMapper.ActiveNodeRow> selectActiveNodeRows(Long instanceId) {
             return java.util.List.of();
         }

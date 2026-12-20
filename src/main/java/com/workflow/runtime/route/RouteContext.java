@@ -5,6 +5,7 @@ import com.workflow.definition.model.ExecutionGraphNode;
 import com.workflow.definition.model.RouteTable;
 import com.workflow.runtime.model.ForkGroupInfo;
 
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -36,11 +37,26 @@ public record RouteContext(
         RouteTable routeTable,
         ForkGroupInfo forkGroup,
         ForkGroupInfo.JoinMode joinMode,
-        int joinRequiredCount) {
+        int joinRequiredCount,
+        Map<String, List<String>> gatewayDesignations) {
 
-    /** 方法说明：复制变量帧，保证上下文不可变。 */
+    /** 兼容 8 参构造函数：无网关分支动态指派。 */
+    public RouteContext(
+            long instanceId,
+            String nodeKey,
+            ExecutionGraphNode nodeDef,
+            Map<String, Object> variables,
+            RouteTable routeTable,
+            ForkGroupInfo forkGroup,
+            ForkGroupInfo.JoinMode joinMode,
+            int joinRequiredCount) {
+        this(instanceId, nodeKey, nodeDef, variables, routeTable, forkGroup, joinMode, joinRequiredCount, Map.of());
+    }
+
+    /** 方法说明：复制变量帧与网关指派映射，保证上下文不可变。 */
     public RouteContext {
         variables = variables == null ? Map.of() : Map.copyOf(variables);
+        gatewayDesignations = gatewayDesignations == null ? Map.of() : Map.copyOf(gatewayDesignations);
         if (joinRequiredCount < 0) {
             throw new IllegalArgumentException("joinRequiredCount cannot be negative");
         }

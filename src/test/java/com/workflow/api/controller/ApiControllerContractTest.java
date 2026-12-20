@@ -61,6 +61,7 @@ class ApiControllerContractTest {
     private final JacksonJsonHttpMessageConverter jsonConverter =
             new JacksonJsonHttpMessageConverter(objectMapper);
 
+    /** 方法说明：验证流程定义部署、列表、详情与删除端点返回约定载荷。 */
     @Test
     void processDefinitionEndpointsExposeExpectedPayloads() throws Exception {
         ProcessDefinitionService service = mock(ProcessDefinitionService.class);
@@ -97,6 +98,60 @@ class ApiControllerContractTest {
                 .andExpect(jsonPath("$.success").value(true));
     }
 
+    @Test
+    /** 方法说明：启用状态切换返回最新定义视图；删除已创建过实例的定义返回 409 WF-3204 提示不可删除。 */
+    void processDefinitionStatusToggleAndDeleteProtectionContract() throws Exception {
+        ProcessDefinitionService service = mock(ProcessDefinitionService.class);
+        ProcessDefinitionView disabled = new ProcessDefinitionView(
+                11L, "demo", "演示流程", 3, "start", 2, "{\"nodes\":[]}", 0, LocalDateTime.now());
+        when(service.updateStatus(11L, 0)).thenReturn(disabled);
+        org.mockito.Mockito.doThrow(new IllegalStateException(
+                "该流程定义已创建过流程实例，不能删除；只能删除从未创建过流程实例的版本 demo v2"))
+                .when(service).delete(12L);
+        MockMvc mvc = standalone(new ProcessDefinitionController(service));
+
+        mvc.perform(post("/api/v1/definitions/11/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":0}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.id").value(11))
+                .andExpect(jsonPath("$.data.status").value(0));
+
+        mvc.perform(post("/api/v1/definitions/11/status")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":2}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("WF-1001"));
+
+        mvc.perform(delete("/api/v1/definitions/12"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("WF-3204"))
+                .andExpect(jsonPath("$.errorMessage").value(org.hamcrest.Matchers.containsString("不能删除")));
+    }
+
+    @Test
+    /** 方法说明：停用流程定义后发起实例返回 409 WF-3205，而不是 500 内部错误。 */
+    void disabledDefinitionStartReturnsConflict() throws Exception {
+        WorkflowInstanceService service = mock(WorkflowInstanceService.class);
+        InstanceQueryService instanceQueryService = mock(InstanceQueryService.class);
+        when(service.start(any())).thenThrow(new com.workflow.instance.ProcessDefinitionDisabledException(
+                "流程定义已停用，不能发起流程：演示流程 v1"));
+        MockMvc mvc = standalone(new WorkflowInstanceController(service, instanceQueryService));
+
+        mvc.perform(post("/api/v1/instances/start")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"processDefId":11,"definitionVersion":1,"startedBy":88,"variables":{}}"""))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("WF-3205"))
+                .andExpect(jsonPath("$.errorMessage").value(org.hamcrest.Matchers.containsString("已停用")));
+    }
+
+    /** 方法说明：验证实例启动、详情、状态、当前节点、变量、记录、列表、轨迹、子流程与父实例端点返回约定载荷。 */
     @Test
     void workflowInstanceEndpointsExposeExpectedPayloads() throws Exception {
         WorkflowInstanceService service = mock(WorkflowInstanceService.class);
@@ -184,6 +239,7 @@ class ApiControllerContractTest {
                 .andExpect(jsonPath("$.data.instanceId").value(99));
     }
 
+    /** 方法说明：验证审批、驳回、转办、加签、退回节点、跳转节点与撤回端点构造的命令字段与动作正确。 */
     @Test
     void approvalEndpointsBuildExpectedCommands() throws Exception {
         CommandResolver resolver = mock(CommandResolver.class);
@@ -268,6 +324,7 @@ class ApiControllerContractTest {
         org.junit.jupiter.api.Assertions.assertEquals(101L, commands.get(6).getInstanceId());
     }
 
+    /** 方法说明：验证任务撤回确认结果、操作人身份校验、幂等隔离及不允许撤回映射为 409 WF-3204。 */
     @Test
     void recallTaskEndpointReturnsConfirmResultAndMapsRecallNotAllowedTo409() throws Exception {
         CommandResolver resolver = mock(CommandResolver.class);
@@ -357,6 +414,7 @@ class ApiControllerContractTest {
         org.junit.jupiter.api.Assertions.assertEquals(88L, cmdCaptor.getValue().getOperatorId());
     }
 
+    /** 方法说明：验证加签缺少 taskId 返回 WF-1001，且校验失败不占用 commandId。 */
     @Test
     void addSignRequiresTaskId() throws Exception {
         CommandResolver resolver = mock(CommandResolver.class);
@@ -384,6 +442,7 @@ class ApiControllerContractTest {
         verify(resolver).resolve(any());
     }
 
+    /** 方法说明：验证实例任务、pending-feed、任务列表/详情与按流程查询任务端点返回约定载荷。 */
     @Test
     void taskQueryEndpointsExposeExpectedPayloads() throws Exception {
         TaskInstanceMapper mapper = mock(TaskInstanceMapper.class);
@@ -934,10 +993,63 @@ class ApiControllerContractTest {
         org.junit.jupiter.api.Assertions.assertEquals(101L, pendingStore.getAll(901L).getFirst().getLsn());
     }
 
+    @Test
+    /** 方法说明：静态资源不存在（如 Chrome DevTools 探测请求）应安静返回 404 WF-1404 与友好提示，不返回 500。 */
+    void resourceNotFoundReturnsFriendly404() {
+        var handler = new WorkflowExceptionHandler();
+        var ex = new org.springframework.web.servlet.resource.NoResourceFoundException(
+                org.springframework.http.HttpMethod.GET,
+                ".well-known/appspecific/com.chrome.devtools.json",
+                "/.well-known/appspecific/com.chrome.devtools.json");
+        var resp = handler.resourceNotFound(ex);
+        org.junit.jupiter.api.Assertions.assertEquals(org.springframework.http.HttpStatus.NOT_FOUND, resp.getStatusCode());
+        org.junit.jupiter.api.Assertions.assertNotNull(resp.getBody());
+        org.junit.jupiter.api.Assertions.assertFalse(resp.getBody().success());
+        org.junit.jupiter.api.Assertions.assertEquals("WF-1404", resp.getBody().errorCode());
+        org.junit.jupiter.api.Assertions.assertFalse(resp.getBody().retryable());
+        org.junit.jupiter.api.Assertions.assertTrue(resp.getBody().errorMessage().contains("请求的资源不存在"));
+        org.junit.jupiter.api.Assertions.assertTrue(resp.getBody().errorMessage().contains("com.chrome.devtools.json"));
+    }
+
+    @Test
+    /** 方法说明：GET /api/v1/tasks 支持按 taskId 精确查询，命中返回单条，未命中或状态不匹配返回空列表。 */
+    void tasksEndpointSupportsExactTaskIdSearch() throws Exception {
+        TaskInstanceMapper mapper = mock(TaskInstanceMapper.class);
+        TaskInstanceEntity found = task(5001L, 101L, 7001L, 88L, 0, 1L);
+        when(mapper.selectById(5001L)).thenReturn(found);
+        when(mapper.selectById(9999L)).thenReturn(null);
+
+        MockMvc mvc = standalone(new TaskQueryController(mapper));
+
+        mvc.perform(get("/api/v1/tasks").param("taskId", "5001"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].id").value(5001))
+                .andExpect(jsonPath("$.data[0].instanceId").value(101));
+
+        mvc.perform(get("/api/v1/tasks").param("taskId", "5001").param("status", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.length()").value(0));
+
+        mvc.perform(get("/api/v1/tasks").param("taskId", "9999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.length()").value(0));
+
+        mvc.perform(get("/api/v1/tasks").param("taskId", "not-a-number"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.errorCode").value("WF-1001"));
+    }
+
+    /** 方法说明：构建启用幂等切面且默认严格操作人校验的独立 MockMvc。 */
     private MockMvc standaloneApproval(ApprovalController controller) {
         return standaloneApproval(controller, false);
     }
 
+    /** 方法说明：构建挂载幂等切面并按需启用请求体操作人兜底的独立 MockMvc。 */
     private MockMvc standaloneApproval(ApprovalController controller, boolean allowBodyOperatorFallback) {
         AspectJProxyFactory proxyFactory = new AspectJProxyFactory(controller);
         proxyFactory.addAspect(new IdempotentCommandAspect(
@@ -945,10 +1057,12 @@ class ApiControllerContractTest {
         return standalone(proxyFactory.getProxy(), allowBodyOperatorFallback);
     }
 
+    /** 方法说明：构建使用统一异常映射与默认严格操作人解析的独立 MockMvc。 */
     private MockMvc standalone(Object controller) {
         return standalone(controller, false);
     }
 
+    /** 方法说明：构建使用统一异常映射、操作人解析与 JSON 转换器的独立 MockMvc。 */
     private MockMvc standalone(Object controller, boolean allowBodyOperatorFallback) {
         OperatorIdentityResolver operatorResolver =
                 new OperatorIdentityResolver(allowBodyOperatorFallback);
@@ -960,6 +1074,7 @@ class ApiControllerContractTest {
                 .build();
     }
 
+    /** 方法说明：构造指定字段的 TaskInstanceEntity 测试数据。 */
     private static TaskInstanceEntity task(Long id, Long instanceId, Long nodeId,
                                            Long assigneeId, Integer status, Long version) {
         TaskInstanceEntity entity = new TaskInstanceEntity();

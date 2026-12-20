@@ -445,7 +445,23 @@ function renderInspector() {
   hosts.inspector.querySelectorAll('[data-select-process]').forEach((el) => el.addEventListener('click', () => selectProcess()));
   hosts.inspector.querySelectorAll('[data-select-node]').forEach((el) => el.addEventListener('click', () => { if (node) selectNode(node.key); }));
   hosts.inspector.querySelectorAll('[data-select-edge]').forEach((el) => el.addEventListener('click', () => { if (edge) selectEdge(edge.id); }));
-  hosts.inspector.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', () => handleInspectorAction(el.dataset.action)));
+  hosts.inspector.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', () => handleInspectorAction(el.dataset.action, el)));
+  hosts.inspector.querySelectorAll('[data-add-sub-key]').forEach((el) => el.addEventListener('click', () => {
+    commitActiveInspectorField();
+    const targetNode = selected?.type === 'node' ? doc.nodes.find((n) => n.key === selected.id) : null;
+    const subKey = el.dataset.addSubKey;
+    if (!targetNode || !subKey) return;
+    pushHistory();
+    const list = Array.isArray(targetNode.subProcessKeys) ? [...targetNode.subProcessKeys] : [];
+    const idx = list.indexOf(subKey);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(subKey);
+    targetNode.subProcessKeys = list;
+    dirty = true;
+    syncDirtyUi();
+    renderCanvas();
+    renderInspector();
+  }));
   hosts.inspector.querySelectorAll('[data-prop]').forEach((el) => {
     el.addEventListener('input', onInspectorInput);
     el.addEventListener('change', onInspectorChange);
@@ -543,6 +559,103 @@ function renderApprovalFields(node) {
         <label class="check-row span-2"><input type="checkbox" data-prop="timeout.notify" ${timeout.notify ? 'checked' : ''}><span>超时额外产生通知事件</span></label>
       </div>` : '<p class="hint">未启用时审批节点不会生成定时任务。</p>'}
     </div>
+  </div>
+  ${renderReturnPolicyFields(node)}
+  ${renderDesignationFields(node)}`;
+}
+
+function renderReturnPolicyFields(node) {
+  const rp = node.returnPolicy || { mode: 'SEQUENTIAL', fixedTargetNodeKey: '', allowedTargetNodeKeys: [], assigneeMode: 'CONFIGURED_ASSIGNEES' };
+  const isFixed = Boolean(rp.fixedTargetNodeKey);
+  const returnCandidates = doc.nodes.filter((n) => n.key !== node.key && (n.type === 'APPROVAL' || n.type === 'START'));
+  const allowedSet = new Set(Array.isArray(rp.allowedTargetNodeKeys) ? rp.allowedTargetNodeKeys : []);
+  return `<div class="inspector-section sub"><h4>退回策略</h4>
+    <div class="form-grid">
+      <label class="field span-2"><span>退回流向模式</span><select data-prop="returnPolicy.mode">
+        <option value="SEQUENTIAL" ${rp.mode === 'SEQUENTIAL' || !rp.mode ? 'selected' : ''}>SEQUENTIAL · 退回后顺序执行</option>
+        <option value="DIRECT_RETURN" ${rp.mode === 'DIRECT_RETURN' ? 'selected' : ''}>DIRECT_RETURN · 退回后直送回本节点</option>
+        <option value="USER_SELECT" ${rp.mode === 'USER_SELECT' ? 'selected' : ''}>USER_SELECT · 由退回人手动选择</option>
+      </select></label>
+      <label class="field span-2"><span>退回目标模式</span><select data-prop="returnPolicy.targetMode">
+        <option value="MANUAL" ${!isFixed ? 'selected' : ''}>用户手动选择（仅限历史已流转节点 + 开始节点）</option>
+        <option value="FIXED" ${isFixed ? 'selected' : ''}>固定退回节点</option>
+      </select></label>
+      ${isFixed ? `<label class="field span-2"><span>固定退回目标</span><select data-prop="returnPolicy.fixedTargetNodeKey">
+        ${returnCandidates.map((n) => `<option value="${esc(n.key)}" ${rp.fixedTargetNodeKey === n.key ? 'selected' : ''}>${esc(n.name || n.key)}（${esc(n.key)} · ${n.type === 'START' ? '开始' : '审批'}）</option>`).join('') || '<option value="">无可选目标</option>'}
+      </select></label>` : `<label class="field span-2"><span>允许退回范围白名单 <em>可选，多选</em></span>
+        <select data-prop="returnPolicy.allowedTargetNodeKeys" multiple size="${Math.min(5, Math.max(2, returnCandidates.length))}">
+          ${returnCandidates.map((n) => `<option value="${esc(n.key)}" ${allowedSet.has(n.key) ? 'selected' : ''}>${esc(n.name || n.key)}（${esc(n.key)} · ${n.type === 'START' ? '开始' : '审批'}）</option>`).join('')}
+        </select>
+        <small>留空表示允许退回至所有已流转过的历史审批节点或开始节点。</small>
+      </label>`}
+      <label class="field span-2"><span>退回目标审批人策略</span><select data-prop="returnPolicy.assigneeMode">
+        <option value="CONFIGURED_ASSIGNEES" ${rp.assigneeMode !== 'HISTORICAL_APPROVERS' ? 'selected' : ''}>CONFIGURED_ASSIGNEES · 按节点配置审批人</option>
+        <option value="HISTORICAL_APPROVERS" ${rp.assigneeMode === 'HISTORICAL_APPROVERS' ? 'selected' : ''}>HISTORICAL_APPROVERS · 仅原实际审批通过人</option>
+      </select></label>
+    </div>
+  </div>`;
+}
+
+function renderDesignationFields(node) {
+  const rules = Array.isArray(node.designations) ? node.designations : [];
+  const approvalTargets = doc.nodes.filter((n) => n.key !== node.key && n.type === 'APPROVAL');
+  const gatewayTargets = doc.nodes.filter((n) => n.key !== node.key && (n.type === 'EXCLUSIVE_GATEWAY' || n.type === 'INCLUSIVE_GATEWAY'));
+  const nodeByKey = new Map(doc.nodes.map((n) => [n.key, n]));
+  return `<div class="inspector-section sub">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+      <h4 style="margin:0;">后续动态指派</h4>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn ghost small" data-action="add-designation-assignee">+ 指派审批人</button>
+        <button type="button" class="btn ghost small" data-action="add-designation-gateway">+ 指派网关分支</button>
+      </div>
+    </div>
+    ${rules.length ? `<div class="form-grid" style="margin-bottom:10px;">
+      <label class="field span-2"><span>指派弹窗时机（多人节点适用）</span><select data-prop="designationTriggerMode">
+        <option value="LAST_APPROVER_ONLY" ${node.designationTriggerMode !== 'EVERY_APPROVER' ? 'selected' : ''}>LAST_APPROVER_ONLY · 仅最后完成节点审批人弹窗</option>
+        <option value="EVERY_APPROVER" ${node.designationTriggerMode === 'EVERY_APPROVER' ? 'selected' : ''}>EVERY_APPROVER · 每人审批均可指派，最新为准</option>
+      </select></label>
+    </div>` : '<p class="hint">可分别添加「审批人指派」（目标为审批节点）或「网关分支指派」（目标为排他/包容网关，优先级高于条件表达式）。</p>'}
+    ${rules.map((rule, idx) => {
+      const targetNode = nodeByKey.get(rule.targetNodeKey);
+      const isGw = rule.type === 'GATEWAY_BRANCH'
+        || (!rule.type && targetNode && (targetNode.type === 'EXCLUSIVE_GATEWAY' || targetNode.type === 'INCLUSIVE_GATEWAY'));
+      const ruleType = isGw ? 'GATEWAY_BRANCH' : 'ASSIGNEE';
+      const isExclusive = targetNode?.type === 'EXCLUSIVE_GATEWAY';
+      const usedByOthers = new Set(rules.filter((_, i) => i !== idx).map((r) => r.targetNodeKey).filter(Boolean));
+      const pool = isGw ? gatewayTargets : approvalTargets;
+      const canSwitchToAssignee = approvalTargets.some((n) => !usedByOthers.has(n.key));
+      const canSwitchToGateway = gatewayTargets.some((n) => !usedByOthers.has(n.key));
+      const gwBranches = isGw && targetNode
+        ? doc.edges.filter((e) => e.source === targetNode.key && e.trigger !== 'REJECT')
+        : [];
+      return `<div class="timeout-box" style="margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <strong style="font-size:12px;">${isGw ? '网关分支指派' : '审批人指派'} #${idx + 1}</strong>
+          <button type="button" class="btn danger small" data-action="remove-designation" data-idx="${idx}">删除</button>
+        </div>
+        <div class="form-grid">
+          <label class="field span-2"><span>指派类型</span><select data-prop="designation.${idx}.type">
+            <option value="ASSIGNEE" ${ruleType === 'ASSIGNEE' ? 'selected' : ''} ${ruleType !== 'ASSIGNEE' && !canSwitchToAssignee ? 'disabled' : ''}>审批人指派（目标为审批节点）${!approvalTargets.length ? ' · 无节点' : (!canSwitchToAssignee && ruleType !== 'ASSIGNEE' ? ' · 均已配置' : '')}</option>
+            <option value="GATEWAY_BRANCH" ${ruleType === 'GATEWAY_BRANCH' ? 'selected' : ''} ${ruleType !== 'GATEWAY_BRANCH' && !canSwitchToGateway ? 'disabled' : ''}>网关分支指派（目标为排他/包容网关）${!gatewayTargets.length ? ' · 无条件网关' : (!canSwitchToGateway && ruleType !== 'GATEWAY_BRANCH' ? ' · 均已配置' : '')}</option>
+          </select></label>
+          <label class="field span-2"><span>目标节点</span><select data-prop="designation.${idx}.targetNodeKey">
+            ${pool.map((n) => {
+              const taken = usedByOthers.has(n.key);
+              const typeLabel = n.type === 'APPROVAL' ? '审批' : (n.type === 'EXCLUSIVE_GATEWAY' ? '排他网关' : '包容网关');
+              return `<option value="${esc(n.key)}" ${rule.targetNodeKey === n.key ? 'selected' : ''} ${taken ? 'disabled' : ''}>${esc(n.name || n.key)}（${esc(n.key)} · ${typeLabel}${taken ? ' · 已配置' : ''}）</option>`;
+            }).join('')}
+          </select></label>
+          <label class="check-row"><input type="checkbox" data-prop="designation.${idx}.required" ${rule.required ? 'checked' : ''}><span>必填</span></label>
+          <label class="check-row"><input type="checkbox" data-prop="designation.${idx}.multiple" ${rule.multiple ? 'checked' : ''} ${isExclusive ? 'disabled' : ''}><span>${isExclusive ? '排他仅单选' : '允许多选'}</span></label>
+          ${!isGw ? `<label class="field span-2"><span>候选审批人 ID <em>可选，逗号分隔</em></span><input data-prop="designation.${idx}.candidateAssigneeIds" value="${esc((rule.candidateAssigneeIds || []).join(', '))}" placeholder="留空不限，例如 201, 202"></label>` : `<div class="field span-2"><span>可选分支预览</span><p class="hint" style="margin:2px 0 0;">${gwBranches.length ? gwBranches.map((e) => {
+            const dest = nodeByKey.get(e.target);
+            const label = esc(dest?.name || e.target);
+            const cond = e.condition ? `<code>${esc(e.condition)}</code>` : '默认分支';
+            return `${label}（${cond}）`;
+          }).join('；') : '该网关暂未连出分支，请先在画布中连接分支节点'}</p></div>`}
+        </div>
+      </div>`;
+    }).join('')}
   </div>`;
 }
 
@@ -555,10 +668,22 @@ function renderSubprocessFields(node) {
       <option value="resolver" ${mode === 'resolver' ? 'selected' : ''}>动态解析器 · SPI bean</option>
     </select></label>
     ${mode === 'inline' ? `<label class="field"><span>子流程起始节点 Key</span><input data-prop="subProcessStartNodeKey" value="${esc(node.subProcessStartNodeKey || '')}" placeholder="例如 subStart"></label>` : ''}
-    ${mode === 'instance' ? `<label class="field"><span>子流程 Key（每行一个，可并行）</span><textarea data-prop="subProcessKeysText" rows="4">${esc((node.subProcessKeys || []).join('\n'))}</textarea>
+    ${mode === 'instance' ? (() => {
+      const selectedKeys = new Set(node.subProcessKeys || []);
+      const uniqueDefs = [];
+      const seenKeys = new Set();
+      for (const d of (state.defs || [])) {
+        if (Number(d.status) === 0 || !d.keyName || seenKeys.has(d.keyName)) continue;
+        seenKeys.add(d.keyName);
+        uniqueDefs.push(d);
+      }
+      return `<label class="field"><span>子流程 Key（每行一个，可并行）</span><textarea data-prop="subProcessKeysText" rows="4">${esc((node.subProcessKeys || []).join('\n'))}</textarea>
       <small>可从已发布流程中选择；自引用会递归启动，受最大深度限制。</small></label>
-      <div class="chip-row">${(state.defs || []).filter((d) => Number(d.status) !== 0).slice(0, 12).map((d) =>
-        `<button class="chip-button" data-add-sub-key="${esc(d.keyName)}">+ ${esc(d.keyName)}</button>`).join('')}</div>` : ''}
+      <div class="chip-row">${uniqueDefs.map((d) => {
+        const active = selectedKeys.has(d.keyName);
+        return `<button type="button" class="chip-button${active ? ' active' : ''}" data-add-sub-key="${esc(d.keyName)}" title="${esc(d.name || d.keyName)}">${active ? '✓' : '+'} ${esc(d.keyName)}</button>`;
+      }).join('')}</div>`;
+    })() : ''}
     ${mode === 'resolver' ? `<label class="field"><span>解析器 Bean 名</span><input data-prop="subProcessResolver" value="${esc(node.subProcessResolver || '')}" placeholder="例如 orderSubProcessResolver"></label>` : ''}
     ${mode !== 'inline' ? `<div class="form-grid">
       <label class="field"><span>完成条件</span><select data-prop="completionCondition">
@@ -573,6 +698,7 @@ function renderSubprocessFields(node) {
         <option value="TERMINATE_PARENT" ${node.onErrorPolicy === 'TERMINATE_PARENT' ? 'selected' : ''}>TERMINATE_PARENT · 终止父流程</option>
       </select></label>
       <label class="field span-2"><span>回写变量（每行一个）</span><textarea data-prop="writebackVariablesText" rows="3">${esc((node.writebackVariables || []).join('\n'))}</textarea></label>
+      <label class="check-row span-2"><input type="checkbox" data-prop="cancelRemainingOnComplete" ${node.cancelRemainingOnComplete !== false ? 'checked' : ''}><span>达标放行后自动取消剩余未完成子流程（ANY / M_OF_N 生效）</span></label>
     </div>` : ''}
   </div>`;
 }
@@ -718,6 +844,13 @@ function applyInspectorField(target, { rerender = true } = {}) {
     const old = node.key;
     doc.nodes.forEach((n) => {
       n.edges?.forEach((e) => { if (e.target === old) e.target = raw; });
+      if (n.returnPolicy?.fixedTargetNodeKey === old) n.returnPolicy.fixedTargetNodeKey = raw;
+      if (Array.isArray(n.returnPolicy?.allowedTargetNodeKeys)) {
+        n.returnPolicy.allowedTargetNodeKeys = n.returnPolicy.allowedTargetNodeKeys.map((k) => k === old ? raw : k);
+      }
+      if (Array.isArray(n.designations)) {
+        n.designations.forEach((d) => { if (d.targetNodeKey === old) d.targetNodeKey = raw; });
+      }
     });
     doc.edges.forEach((e) => { if (e.source === old) e.source = raw; if (e.target === old) e.target = raw; });
     node.key = raw;
@@ -730,10 +863,83 @@ function applyInspectorField(target, { rerender = true } = {}) {
       if (node.type === 'APPROVAL') {
         node.strategy = node.strategy || 'OR_SIGN';
         node.assignees = node.assignees?.length ? node.assignees : [88];
+        node.returnPolicy = node.returnPolicy || {
+          mode: 'SEQUENTIAL', fixedTargetNodeKey: '', allowedTargetNodeKeys: [], assigneeMode: 'CONFIGURED_ASSIGNEES',
+        };
+        node.designationTriggerMode = node.designationTriggerMode || 'LAST_APPROVER_ONLY';
+        node.designations = Array.isArray(node.designations) ? node.designations : [];
       }
-      if (node.type !== 'APPROVAL') node.timeout = null;
+      if (node.type !== 'APPROVAL') {
+        node.timeout = null;
+      }
     } else if (prop === 'assignees') {
       node.assignees = target.value.split(/[,\s]+/).map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v > 0);
+    } else if (prop.startsWith('returnPolicy.')) {
+      if (!node.returnPolicy) {
+        node.returnPolicy = { mode: 'SEQUENTIAL', fixedTargetNodeKey: '', allowedTargetNodeKeys: [], assigneeMode: 'CONFIGURED_ASSIGNEES' };
+      }
+      const key = prop.split('.')[1];
+      if (key === 'targetMode') {
+        if (target.value === 'MANUAL') {
+          node.returnPolicy.fixedTargetNodeKey = '';
+        } else {
+          const fallback = doc.nodes.find((n) => n.key !== node.key && (n.type === 'APPROVAL' || n.type === 'START'));
+          node.returnPolicy.fixedTargetNodeKey = node.returnPolicy.fixedTargetNodeKey || fallback?.key || '';
+        }
+      } else if (key === 'allowedTargetNodeKeys') {
+        const selectedKeys = Array.from(target.selectedOptions || []).map((o) => o.value).filter(Boolean);
+        node.returnPolicy.allowedTargetNodeKeys = selectedKeys;
+      } else {
+        node.returnPolicy[key] = target.value;
+      }
+    } else if (prop.startsWith('designation.')) {
+      const [, idxStr, field] = prop.split('.');
+      const idx = Number(idxStr);
+      const rule = node.designations?.[idx];
+      if (rule) {
+        const usedByOthers = new Set(
+          (node.designations || []).filter((_, i) => i !== idx).map((r) => r.targetNodeKey).filter(Boolean),
+        );
+        if (field === 'type') {
+          const nextType = target.value === 'GATEWAY_BRANCH' ? 'GATEWAY_BRANCH' : 'ASSIGNEE';
+          const candidates = doc.nodes.filter((n) => n.key !== node.key && (nextType === 'GATEWAY_BRANCH'
+            ? (n.type === 'EXCLUSIVE_GATEWAY' || n.type === 'INCLUSIVE_GATEWAY')
+            : n.type === 'APPROVAL'));
+          const pick = candidates.find((n) => !usedByOthers.has(n.key));
+          if (!pick) {
+            toast(nextType === 'GATEWAY_BRANCH'
+              ? (candidates.length ? '全部排他/包容网关均已配置分支指派规则' : '画布中暂无排他网关或包容网关，请先添加条件网关并连出分支')
+              : (candidates.length ? '全部审批节点均已配置指派规则' : '画布中没有其他可指派的审批节点'), 'error');
+            if (rerender) renderInspector();
+            return;
+          }
+          rule.type = nextType;
+          rule.targetNodeKey = pick.key;
+          if (nextType === 'GATEWAY_BRANCH') {
+            rule.candidateAssigneeIds = [];
+            if (pick.type === 'EXCLUSIVE_GATEWAY') rule.multiple = false;
+          }
+        } else if (field === 'targetNodeKey') {
+          if (usedByOthers.has(target.value)) {
+            toast('该目标节点已配置指派规则，请勿重复选择', 'error');
+            if (rerender) renderInspector();
+            return;
+          }
+          rule.targetNodeKey = target.value;
+          const targetNode = doc.nodes.find((n) => n.key === target.value);
+          if (targetNode && (targetNode.type === 'EXCLUSIVE_GATEWAY' || targetNode.type === 'INCLUSIVE_GATEWAY')) {
+            rule.type = 'GATEWAY_BRANCH';
+            if (targetNode.type === 'EXCLUSIVE_GATEWAY') rule.multiple = false;
+            rule.candidateAssigneeIds = [];
+          } else {
+            rule.type = 'ASSIGNEE';
+          }
+        } else if (field === 'required' || field === 'multiple') {
+          rule[field] = Boolean(target.checked);
+        } else if (field === 'candidateAssigneeIds') {
+          rule.candidateAssigneeIds = target.value.split(/[,\s]+/).map((v) => Number(v.trim())).filter((v) => Number.isFinite(v) && v > 0);
+        }
+      }
     } else if (prop === 'subProcessKeysText') {
       node.subProcessKeys = target.value.split('\n').map((v) => v.trim()).filter(Boolean);
     } else if (prop === 'writebackVariablesText') {
@@ -754,6 +960,8 @@ function applyInspectorField(target, { rerender = true } = {}) {
       if (key === 'notify') node.timeout.notify = target.checked;
       else if (key === 'afterSeconds') node.timeout.afterSeconds = Number(target.value);
       else node.timeout[key] = target.value;
+    } else if (prop === 'cancelRemainingOnComplete') {
+      node.cancelRemainingOnComplete = Boolean(target.checked);
     } else if (['percentageThreshold', 'loopGuard', 'defaultChainDepth', 'requiredCount'].includes(prop)) {
       node[prop] = Number(target.value);
     } else {
@@ -770,13 +978,50 @@ function applyInspectorField(target, { rerender = true } = {}) {
   }
 }
 
-function handleInspectorAction(action) {
+function handleInspectorAction(action, el) {
   commitActiveInspectorField();
   if (action === 'delete-node') deleteSelection();
   else if (action === 'delete-edge') deleteSelection();
   else if (action === 'duplicate-node') duplicateNode();
   else if (action === 'validate') validateAndShow();
   else if (action === 'json') showJson();
+  else if (action === 'add-designation-assignee' || action === 'add-designation-gateway') {
+    const node = doc.nodes.find((n) => n.key === selected?.id);
+    if (!node) return;
+    const isGwAction = action === 'add-designation-gateway';
+    const candidates = doc.nodes.filter((n) => n.key !== node.key && (isGwAction
+      ? (n.type === 'EXCLUSIVE_GATEWAY' || n.type === 'INCLUSIVE_GATEWAY')
+      : n.type === 'APPROVAL'));
+    if (!candidates.length) {
+      toast(isGwAction
+        ? '画布中暂无排他网关或包容网关，请先添加条件网关并连出分支'
+        : '画布中没有其他可指派的审批节点', 'error');
+      return;
+    }
+    const existingTargets = new Set((node.designations || []).map((d) => d.targetNodeKey));
+    const pick = candidates.find((n) => !existingTargets.has(n.key));
+    if (!pick) {
+      toast(isGwAction ? '全部排他/包容网关均已配置分支指派规则' : '全部审批节点均已配置指派规则', 'error');
+      return;
+    }
+    pushHistory();
+    node.designations = Array.isArray(node.designations) ? node.designations : [];
+    node.designations.push({
+      targetNodeKey: pick.key,
+      type: isGwAction ? 'GATEWAY_BRANCH' : 'ASSIGNEE',
+      required: false,
+      multiple: false,
+      candidateAssigneeIds: [],
+    });
+    dirty = true; syncDirtyUi(); renderInspector();
+  } else if (action === 'remove-designation') {
+    const node = doc.nodes.find((n) => n.key === selected?.id);
+    const idx = Number(el?.dataset?.idx);
+    if (!node || !Array.isArray(node.designations) || !Number.isFinite(idx)) return;
+    pushHistory();
+    node.designations.splice(idx, 1);
+    dirty = true; syncDirtyUi(); renderInspector();
+  }
 }
 
 /* ============================ 画布交互 ============================ */
@@ -961,7 +1206,10 @@ function addNode(type, x, y) {
   const node = {
     key, name: meta.label, type, x: Math.round(point.x), y: Math.round(point.y),
     strategy: 'OR_SIGN', recallStrategy: 'SELF_ONLY', assignees: type === 'APPROVAL' ? [88] : [], percentageThreshold: 1,
-    defaultChainDepth: 8, loopGuard: 0, subProcessKeys: [], writebackVariables: [],
+    returnPolicy: { mode: 'SEQUENTIAL', fixedTargetNodeKey: '', allowedTargetNodeKeys: [], assigneeMode: 'CONFIGURED_ASSIGNEES' },
+    designationTriggerMode: 'LAST_APPROVER_ONLY',
+    designations: [],
+    defaultChainDepth: 8, loopGuard: 0, subProcessKeys: [], cancelRemainingOnComplete: true, writebackVariables: [],
     multiInstanceTargets: [], edges: [],
   };
   doc.nodes.push(node);
@@ -1257,6 +1505,30 @@ function buildDefinitionJson() {
           notify: Boolean(node.timeout.notify),
         };
       }
+      if (node.returnPolicy) {
+        const rp = {
+          mode: node.returnPolicy.mode || 'SEQUENTIAL',
+          assigneeMode: node.returnPolicy.assigneeMode || 'CONFIGURED_ASSIGNEES',
+        };
+        if (node.returnPolicy.fixedTargetNodeKey) {
+          rp.fixedTargetNodeKey = node.returnPolicy.fixedTargetNodeKey;
+        } else if (Array.isArray(node.returnPolicy.allowedTargetNodeKeys) && node.returnPolicy.allowedTargetNodeKeys.length) {
+          rp.allowedTargetNodeKeys = [...node.returnPolicy.allowedTargetNodeKeys];
+        }
+        out.returnPolicy = rp;
+      }
+      if (Array.isArray(node.designations) && node.designations.length) {
+        out.designationTriggerMode = node.designationTriggerMode || 'LAST_APPROVER_ONLY';
+        out.designations = node.designations.filter((d) => d && d.targetNodeKey).map((d) => ({
+          targetNodeKey: d.targetNodeKey,
+          type: d.type || 'ASSIGNEE',
+          required: Boolean(d.required),
+          multiple: Boolean(d.multiple),
+          ...(d.type === 'ASSIGNEE' && Array.isArray(d.candidateAssigneeIds) && d.candidateAssigneeIds.length
+            ? { candidateAssigneeIds: d.candidateAssigneeIds.map(Number).filter((v) => Number.isFinite(v) && v > 0) }
+            : {}),
+        }));
+      }
     }
     if (Number(node.loopGuard) > 0) out.loopGuard = Number(node.loopGuard);
     if (Number(node.defaultChainDepth) > 0) out.defaultChainDepth = Number(node.defaultChainDepth);
@@ -1271,6 +1543,7 @@ function buildDefinitionJson() {
         out.requiredCount = Number(node.requiredCount || 1);
         out.writebackVariables = [...(node.writebackVariables || [])];
         out.onErrorPolicy = node.onErrorPolicy || 'WAIT';
+        out.cancelRemainingOnComplete = node.cancelRemainingOnComplete !== false;
       }
       if (mode === 'resolver') {
         out.subProcessResolver = node.subProcessResolver;
@@ -1278,6 +1551,7 @@ function buildDefinitionJson() {
         out.requiredCount = Number(node.requiredCount || 1);
         out.writebackVariables = [...(node.writebackVariables || [])];
         out.onErrorPolicy = node.onErrorPolicy || 'WAIT';
+        out.cancelRemainingOnComplete = node.cancelRemainingOnComplete !== false;
       }
     }
     if (node.type === 'MULTI_INSTANCE') out.multiInstanceTargets = [...(node.multiInstanceTargets || [])];

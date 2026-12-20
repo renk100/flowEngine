@@ -5,12 +5,27 @@ import tools.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.api.dto.ApiResponse;
+import com.workflow.api.dto.Command;
+import com.workflow.api.dto.TaskActionContextView;
+import com.workflow.api.dto.TaskActionContextView.DesignationRuleView;
+import com.workflow.api.dto.TaskActionContextView.GatewayBranchOption;
+import com.workflow.api.dto.TaskActionContextView.ReturnPolicyView;
+import com.workflow.api.dto.TaskActionContextView.ReturnTargetOption;
 import com.workflow.api.dto.TaskView;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.NewTask;
 import com.workflow.changeset.NodeStatusChange;
 import com.workflow.changeset.TaskStatusChange;
+import com.workflow.common.enums.ActionType;
+import com.workflow.common.enums.DesignationType;
+import com.workflow.common.enums.NodeStatus;
+import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.PlannedActionType;
 import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.Edge;
+import com.workflow.definition.model.ExecutionGraphNode;
+import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
 import com.workflow.definition.repository.ProcessDefinitionRepository;
 import com.workflow.persistence.entity.ProcessInstanceEntity;
@@ -18,9 +33,16 @@ import com.workflow.persistence.entity.TaskInstanceEntity;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.TaskInstanceMapper;
 import com.workflow.persistence.mapper.WorkflowInstanceMapper;
+import com.workflow.runtime.action.PlannedAction;
+import com.workflow.runtime.cache.NodeStateContainerManager;
 import com.workflow.runtime.cache.PendingChangeSetIndex;
 import com.workflow.runtime.cache.PendingTaskFeed;
 import com.workflow.runtime.cache.PendingChangeStore;
+import com.workflow.runtime.kernel.RuntimeOverrideLoader;
+import com.workflow.runtime.node.RouteTableReader;
+import com.workflow.runtime.node.RuntimeExecutionOverrides.ActiveReturnRoute;
+import com.workflow.runtime.planner.Planner;
+import com.workflow.runtime.state.NodeState;
 import com.workflow.runtime.token.ExecutionTokenRepository;
 import com.workflow.runtime.token.StoredExecutionToken;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -72,18 +94,34 @@ public class TaskQueryController {
     /** 流程定义仓库 + JSON 解析器：解析"设计图节点名称"（编译产物不含 name，需回读定义 JSON）。 */
     private ProcessDefinitionRepository definitionRepository;
     private ObjectMapper objectMapper;
+    private RuntimeOverrideLoader runtimeOverrideLoader;
+    private NodeStateContainerManager nodeStateContainerManager;
+    private Planner planner;
     /** 实例 → (processDefId, definitionVersion) 引用（避免逐任务回读实例行）。 */
     private final Cache<Long, InstanceDefRef> instanceDefCache = Caffeine.newBuilder()
             .maximumSize(100_000).expireAfterWrite(Duration.ofMinutes(30)).build();
-    /** processDefId → 流程定义元数据（Key/名称/版本/节点展示名表）；定义不可变，可安全缓存。 */
+    /** processDefId → 流程定义元数据（Key/名称/版本/节点展示名表/网关条件文本）；定义不可变，可安全缓存。 */
     private final Cache<Long, DefinitionMeta> definitionMetaCache = Caffeine.newBuilder()
             .maximumSize(10_000).expireAfterWrite(Duration.ofMinutes(30)).build();
 
+    /** 方法说明：实例定义引用（流程定义 ID 与版本）。 */
     private record InstanceDefRef(long processDefId, int definitionVersion) {
     }
 
+    /** 方法说明：流程定义元数据缓存：ID、key、名称、版本、节点名称与网关分支条件。 */
     private record DefinitionMeta(long processDefId, String keyName, String name, int version,
-                                  Map<String, String> nodeNames) {
+                                  Map<String, String> nodeNames,
+                                  Map<String, Map<String, String>> gatewayBranchConditions) {
+    }
+
+    /** 方法说明：注入任务操作上下文查询依赖（可选），支撑退回策略与动态指派弹框。 */
+    @Autowired(required = false)
+    public void setActionContextDependencies(RuntimeOverrideLoader runtimeOverrideLoader,
+                                             NodeStateContainerManager nodeStateContainerManager,
+                                             Planner planner) {
+        this.runtimeOverrideLoader = runtimeOverrideLoader;
+        this.nodeStateContainerManager = nodeStateContainerManager;
+        this.planner = planner;
     }
 
     /** 方法说明：注入子流程关系 Mapper（可选）——支持 /instances/{id}/tasks 聚合子流程任务。 */
@@ -168,6 +206,7 @@ public class TaskQueryController {
         visited.add(instanceId);
         ArrayDeque<Long> frontier = new ArrayDeque<>();
         frontier.add(instanceId);
+        // 广度优先合并 DB 与未落库子流程关系，visited 防环且最多收集 100 个后代实例
         while (!frontier.isEmpty() && descendants.size() < 100) {
             Long current = frontier.poll();
             if (subProcessRelationMapper != null) {
@@ -247,6 +286,7 @@ public class TaskQueryController {
                 result.add(task);
                 continue;
             }
+            // 按实例收集读库前快照与当前未刷盘变更，仅复制可能受影响的实体避免修改调用方对象
             List<ChangeSet> pre = safePre.getOrDefault(instId, List.of());
             List<ChangeSet> post = postByInstance.computeIfAbsent(instId, pendingChangeStore::getAll);
             if (pre.isEmpty() && post.isEmpty()) {
@@ -303,6 +343,7 @@ public class TaskQueryController {
                 for (NewTask nt : cs.getNewTasks()) {
                     freshTaskIds.add(nt.id());
                 }
+                // 仅在目标版本不高于变更期望版本时前进，防止旧快照回滚已更新的数据库状态
                 for (TaskStatusChange change : cs.getTaskChanges()) {
                     TaskInstanceEntity target = byTaskId.get(change.taskId());
                     if (target == null) {
@@ -315,6 +356,7 @@ public class TaskQueryController {
                         target.setFinishedAt(change.newStatus() == 0 ? null : LocalDateTime.now());
                     }
                 }
+                // 节点进入非 PENDING 状态时，将同节点未终结且不在新任务中的待办作废
                 for (NodeStatusChange nc : cs.getNodeStatusChanges()) {
                     if (nc.newStatus() == null || nc.newStatus().code == 0) {
                         continue;
@@ -333,6 +375,7 @@ public class TaskQueryController {
                         }
                     }
                 }
+                // 实例进入终态时，将未终结且不在新任务中的待办统一作废
                 if (cs.getInstanceStatusChange() != null && cs.getInstanceStatusChange().newStatus() != null) {
                     String statusUpper = cs.getInstanceStatusChange().newStatus().toUpperCase(Locale.ROOT);
                     if (TERMINAL_INSTANCE_STATUSES.contains(statusUpper)) {
@@ -350,6 +393,7 @@ public class TaskQueryController {
         return result;
     }
 
+    /** 方法说明：复制任务实体，避免在内存覆盖待办状态时修改原对象。 */
     private static TaskInstanceEntity copyTask(TaskInstanceEntity src) {
         TaskInstanceEntity copy = new TaskInstanceEntity();
         copy.setId(src.getId());
@@ -364,10 +408,12 @@ public class TaskQueryController {
         return copy;
     }
 
+    /** 方法说明：按任务 ID 在内存待办源或快照变更中查找尚未落库的待处理任务。 */
     private TaskInstanceEntity findPendingTaskById(Long taskId, Map<Long, List<ChangeSet>> prePending) {
         if (taskId == null) {
             return null;
         }
+        // 优先从内存待办源定位任务，并尝试用未落库变更中的新任务补齐完整字段
         if (pendingTaskFeed != null && pendingChangeStore != null) {
             for (PendingTaskFeed.FeedTask item : pendingTaskFeed.entries()) {
                 if (!Objects.equals(item.taskId(), taskId)) {
@@ -385,6 +431,7 @@ public class TaskQueryController {
                 return PendingTaskFeed.toEntity(item);
             }
         }
+        // 内存待办源未命中时回退到调用方预拍的在途变更快照
         if (prePending != null && !prePending.isEmpty()) {
             for (var entry : prePending.entrySet()) {
                 Long instId = entry.getKey();
@@ -463,15 +510,263 @@ public class TaskQueryController {
         return ApiResponse.ok(toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId())));
     }
 
+    /**
+     * 方法说明：获取指定任务的操作上下文——驱动前端动态渲染：
+     * - 退回至开始节点专属模式（仅允许重新提交与终止流程）
+     * - 退回目标下拉列表（固定目标 / 历史已流转审批节点 + 开始节点，并按白名单过滤）
+     * - 动态指派规则列表（触发时机、审批是否将完成节点、当前生效指派回显、网关出边分支选项）
+     */
+    @GetMapping("/tasks/{taskId}/action-context")
+    public ApiResponse<TaskActionContextView> getTaskActionContext(@PathVariable Long taskId) {
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
+        TaskInstanceEntity task = mapper.selectById(taskId);
+        if (task == null) {
+            task = findPendingTaskById(taskId, prePending);
+        }
+        if (task == null) {
+            return ApiResponse.error("WF-1404", "task not found: " + taskId, false);
+        }
+        Long instanceId = task.getInstanceId();
+        warmNodeKeyCache(List.of(task));
+        String nodeDefKey = nodeKeyFor(instanceId, task.getNodeId());
+        InstanceDefRef defRef = resolveInstanceDef(instanceId);
+        CompiledDefinition compiledDef = (defRef != null && processDefinitionRegistry != null)
+                ? processDefinitionRegistry.find(defRef.processDefId(), defRef.definitionVersion()).orElse(null)
+                : null;
+        DefinitionMeta meta = defRef == null ? null : resolveDefinitionMeta(defRef.processDefId());
+        Map<String, String> nodeNames = meta == null ? Map.of() : meta.nodeNames();
+        Map<String, Map<String, String>> gwConds = meta == null ? Map.of() : meta.gatewayBranchConditions();
+
+        // 反解当前任务对应节点定义与类型，供退回策略与动态指派计算使用
+        ExecutionGraphNode nodeDef = (compiledDef != null && nodeDefKey != null && compiledDef.graph() != null)
+                ? compiledDef.graph().node(nodeDefKey).orElse(null)
+                : null;
+        String nodeType = nodeDef == null ? "APPROVAL" : nodeDef.nodeType().name();
+        boolean isStartReturnTask = nodeDef != null && nodeDef.nodeType() == NodeType.START;
+
+        // 退回至开始节点的任务需反查活跃退回路由，还原退回模式与来源节点
+        long tokenId = resolveTokenIdForNode(instanceId, task.getNodeId(), nodeDefKey);
+        String startReturnMode = null;
+        String startReturnFromNodeKey = null;
+        String startReturnFromNodeName = null;
+        if (isStartReturnTask && runtimeOverrideLoader != null && tokenId > 0L) {
+            List<ActiveReturnRoute> activeRoutes = runtimeOverrideLoader.loadActiveReturnRoutes(instanceId, tokenId);
+            for (int i = activeRoutes.size() - 1; i >= 0; i--) {
+                ActiveReturnRoute route = activeRoutes.get(i);
+                if (nodeDefKey.equals(route.returnToNodeKey())) {
+                    startReturnMode = route.returnMode().name();
+                    startReturnFromNodeKey = route.returnFromNodeKey();
+                    startReturnFromNodeName = nodeNames.getOrDefault(startReturnFromNodeKey, startReturnFromNodeKey);
+                    break;
+                }
+            }
+        }
+
+        // 计算退回策略与可选目标：固定目标优先，否则从历史已流转节点中筛选审批/开始节点
+        ReturnPolicyConfig policy = nodeDef == null ? ReturnPolicyConfig.defaultPolicy() : nodeDef.returnPolicy();
+        String fixedKey = policy.fixedTargetNodeKey();
+        ReturnPolicyView policyView = new ReturnPolicyView(
+                policy.mode().name(),
+                fixedKey,
+                fixedKey == null ? null : nodeNames.getOrDefault(fixedKey, fixedKey),
+                policy.assigneeMode().name());
+
+        List<ReturnTargetOption> returnTargets = new ArrayList<>();
+        if (!isStartReturnTask && compiledDef != null && compiledDef.graph() != null) {
+            if (fixedKey != null) {
+                ExecutionGraphNode fixedNode = compiledDef.graph().node(fixedKey).orElse(null);
+                boolean fixedIsStart = fixedKey.equals(compiledDef.startNodeKey())
+                        || (fixedNode != null && fixedNode.nodeType() == NodeType.START);
+                returnTargets.add(new ReturnTargetOption(
+                        fixedKey,
+                        nodeNames.getOrDefault(fixedKey, fixedIsStart ? "开始" : fixedKey),
+                        fixedNode == null ? (fixedIsStart ? "START" : "APPROVAL") : fixedNode.nodeType().name(),
+                        fixedIsStart));
+            } else {
+                Set<String> visited = runtimeOverrideLoader != null
+                        ? runtimeOverrideLoader.loadVisitedNodeKeys(instanceId, compiledDef)
+                        : compiledDef.graph().nodes().keySet();
+                Set<String> whitelist = policy.allowedTargetNodeKeys().isEmpty()
+                        ? null : new HashSet<>(policy.allowedTargetNodeKeys());
+                for (String key : visited) {
+                    if (key == null || key.equals(nodeDefKey)) {
+                        continue;
+                    }
+                    if (whitelist != null && !whitelist.contains(key)) {
+                        continue;
+                    }
+                    ExecutionGraphNode candidate = compiledDef.graph().node(key).orElse(null);
+                    if (candidate == null) {
+                        continue;
+                    }
+                    if (candidate.nodeType() != NodeType.APPROVAL && candidate.nodeType() != NodeType.START) {
+                        continue;
+                    }
+                    boolean isStart = candidate.nodeType() == NodeType.START || key.equals(compiledDef.startNodeKey());
+                    returnTargets.add(new ReturnTargetOption(
+                            key,
+                            nodeNames.getOrDefault(key, isStart ? "开始" : key),
+                            candidate.nodeType().name(),
+                            isStart));
+                }
+            }
+        }
+
+        // 预判审批通过后是否完成节点，并读取当前生效的动态指派用于前端回显
+        boolean willComplete = computeWillCompleteOnApprove(instanceId, task, nodeDef, compiledDef);
+        Map<String, List<String>> latestDesignations = runtimeOverrideLoader == null
+                ? Map.of() : runtimeOverrideLoader.loadLatestDesignations(instanceId);
+
+        // 组装动态指派规则视图；网关分支规则附带可选目标出边及条件文本
+        List<DesignationRuleView> designationRuleViews = new ArrayList<>();
+        if (!isStartReturnTask && nodeDef != null && nodeDef.designations() != null) {
+            for (DesignationRuleConfig rule : nodeDef.designations()) {
+                String targetKey = rule.targetNodeKey();
+                List<GatewayBranchOption> branches = new ArrayList<>();
+                if (rule.type() == DesignationType.GATEWAY_BRANCH && compiledDef != null) {
+                    Map<String, String> condByTarget = gwConds.getOrDefault(targetKey, Map.of());
+                    for (Edge edge : RouteTableReader.outgoing(targetKey, compiledDef.routeTable())) {
+                        String tKey = edge.targetNodeKey();
+                        branches.add(new GatewayBranchOption(
+                                tKey,
+                                nodeNames.getOrDefault(tKey, tKey),
+                                condByTarget.getOrDefault(tKey, "")));
+                    }
+                }
+                designationRuleViews.add(new DesignationRuleView(
+                        targetKey,
+                        nodeNames.getOrDefault(targetKey, targetKey),
+                        rule.type().name(),
+                        rule.required(),
+                        rule.multiple(),
+                        rule.candidateAssigneeIds(),
+                        branches,
+                        latestDesignations.getOrDefault(targetKey, List.of())));
+            }
+        }
+
+        String triggerMode = nodeDef == null ? "LAST_APPROVER_ONLY" : nodeDef.designationTriggerMode().name();
+        return ApiResponse.ok(new TaskActionContextView(
+                taskId,
+                instanceId,
+                nodeDefKey,
+                nodeType,
+                isStartReturnTask,
+                startReturnMode,
+                startReturnFromNodeKey,
+                startReturnFromNodeName,
+                policyView,
+                returnTargets,
+                triggerMode,
+                willComplete,
+                designationRuleViews));
+    }
+
+    /** 方法说明：根据节点 ID 与节点 Key 反查对应的执行令牌 ID，无法匹配或异常时返回 0。 */
+    private long resolveTokenIdForNode(Long instanceId, Long nodeId, String nodeDefKey) {
+        if (instanceId == null || nodeId == null || nodeDefKey == null || executionTokenRepository == null) {
+            return 0L;
+        }
+        try {
+            List<StoredExecutionToken> tokens = executionTokenRepository.findByInstanceId(instanceId);
+            for (StoredExecutionToken stored : tokens) {
+                if (stored.token() != null
+                        && NodeIdCodec.nodeIdFor(stored.token().tokenId(), nodeDefKey) == nodeId) {
+                    return stored.token().tokenId();
+                }
+            }
+        } catch (Exception ignored) {
+            // 降级返回 0
+        }
+        return 0L;
+    }
+
+    /** 方法说明：预判当前任务审批通过后是否会完成节点，供前端动态指派触发时机展示。 */
+    private boolean computeWillCompleteOnApprove(Long instanceId,
+                                                 TaskInstanceEntity task,
+                                                 ExecutionGraphNode nodeDef,
+                                                 CompiledDefinition compiledDef) {
+        if (nodeDef == null || nodeDef.nodeType() != NodeType.APPROVAL) {
+            return false;
+        }
+        if (planner == null || nodeStateContainerManager == null) {
+            return true;
+        }
+        try {
+            // 优先读取内存节点快照，缺失时从存储水合；无法获取时按会完成节点保守处理
+            NodeState snapshot = nodeStateContainerManager.get(instanceId, task.getNodeId()).orElse(null);
+            if (snapshot == null) {
+                snapshot = nodeStateContainerManager.getOrHydrate(instanceId, task.getNodeId(), nodeDef.nodeDefKey());
+            }
+            if (snapshot == null || !snapshot.hasTask(task.getId())) {
+                return true;
+            }
+            // 用当前任务构造一次合成审批命令，通过 Planner 判断是否产生 APPROVED 终态
+            Command synthetic = new Command();
+            synthetic.setAction(ActionType.APPROVE);
+            synthetic.setTaskId(task.getId());
+            synthetic.setInstanceId(instanceId);
+            synthetic.setNodeId(task.getNodeId());
+            synthetic.setOperatorId(task.getAssigneeId());
+            List<PlannedAction> planned = planner.plan(snapshot, List.of(synthetic), nodeDef, compiledDef);
+            return planned.stream().anyMatch(a ->
+                    a.type() == PlannedActionType.TERMINATE_NODE && a.nodeStatus() == NodeStatus.APPROVED);
+        } catch (Exception error) {
+            // 预判失败时保守返回 true，避免误判影响前端提交入口
+            log.debug("预判节点审批是否完成失败 taskId={} error={}", task.getId(), error.getMessage());
+            return true;
+        }
+    }
+
+    /** 兼容旧 5 参 Java 调用方：默认不按任务 ID 精确过滤。 */
+    public ApiResponse<List<TaskView>> listByAssignee(Long assigneeId,
+                                                      Integer status,
+                                                      Long beforeId,
+                                                      Long processDefId,
+                                                      int limit) {
+        return listByAssignee(assigneeId, status, beforeId, processDefId, null, limit);
+    }
+
+    /** 方法说明：按处理人、状态、流程定义等条件查询任务列表，支持键集游标翻页与未落库变更叠加。 */
     @GetMapping("/tasks")
     public ApiResponse<List<TaskView>> listByAssignee(@RequestParam(required = false) Long assigneeId,
                                                       @RequestParam(required = false) Integer status,
                                                       @RequestParam(required = false) Long beforeId,
                                                       @RequestParam(required = false) Long processDefId,
+                                                      @RequestParam(required = false) Long taskId,
                                                       @RequestParam(defaultValue = "100") int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 500));
         // 读库前先快照 PendingChangeStore：消除“SELECT 读到旧 status=0 → WriteBuffer 刷盘并 evict → overlay 读空”的 TOCTOU 窗口
         Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
+        // 零号分支：按 taskId 精确检索单任务（优先 DB，未命中回查 WAL 未刷盘窗口）
+        if (taskId != null) {
+            TaskInstanceEntity found = mapper.selectById(taskId);
+            if (found == null) {
+                found = findPendingTaskById(taskId, prePending);
+            }
+            if (found == null) {
+                return ApiResponse.ok(List.of());
+            }
+            TaskInstanceEntity overlaid = overlayPendingStatuses(List.of(found), prePending).getFirst();
+            if (assigneeId != null && !Objects.equals(overlaid.getAssigneeId(), assigneeId)) {
+                return ApiResponse.ok(List.of());
+            }
+            if (status != null && !Objects.equals(overlaid.getStatus(), status)) {
+                return ApiResponse.ok(List.of());
+            }
+            warmNodeKeyCache(List.of(overlaid));
+            if (processDefId != null) {
+                Long actualDefId = overlaid.getProcessDefId();
+                if (actualDefId == null && overlaid.getInstanceId() != null) {
+                    InstanceDefRef defRef = resolveInstanceDef(overlaid.getInstanceId());
+                    actualDefId = defRef == null ? null : defRef.processDefId();
+                }
+                if (!Objects.equals(actualDefId, processDefId)) {
+                    return ApiResponse.ok(List.of());
+                }
+            }
+            return ApiResponse.ok(List.of(toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId()))));
+        }
         // ① DB 基线：已落库任务（含历史），覆盖索引 + id 游标（beforeId）稳定翻页。
         // 按流程过滤走 process_instance JOIN；该路径不叠加 pending-feed（缺少实例级过滤依据），
         // 控台会提示 WAL 刷盘窗口内的任务可能在刷新后出现。
@@ -523,6 +818,7 @@ public class TaskQueryController {
         if (missing.isEmpty()) {
             return;
         }
+        // 批量读取缺失实例与执行令牌，避免逐任务回源产生 N+1
         Map<Long, ProcessInstanceEntity> instances = workflowInstanceMapper == null
                 ? Map.of()
                 : workflowInstanceMapper.findInstancesByIds(missing).stream()
@@ -626,6 +922,7 @@ public class TaskQueryController {
         if (!wantPending) {
             return;
         }
+        List<PendingTaskFeed.FeedTask> candidates = new ArrayList<>();
         for (PendingTaskFeed.FeedTask item : feed.entries()) {
             if (known.contains(item.taskId())) {
                 continue;
@@ -634,14 +931,21 @@ public class TaskQueryController {
             if (beforeId != null && item.taskId() >= beforeId) {
                 continue;
             }
-            if (assigneeId != null) {
-                // 内存登记里分配人为 null（早期注册/兼容路径）时不猜测归属，直接跳过；
-                // 必须用值比较（Long 包装类型 == / != 是引用比较，超出 JVM 缓存范围会误判）
-                if (!Objects.equals(item.assigneeId(), assigneeId)) {
-                    continue;
-                }
+            if (assigneeId != null && !Objects.equals(item.assigneeId(), assigneeId)) {
+                continue;
             }
-            // 优先从 pendingChangeStore 补充真实 nodeId，保证刷盘窗口内 /tasks 也能反解节点名称
+            candidates.add(item);
+            if (candidates.size() > limit * 4) {
+                break;
+            }
+        }
+        if (candidates.isEmpty()) {
+            return;
+        }
+        // 识别哪些候选确实存在于 PendingChangeStore 的未刷盘新任务中，并收集其完整实体
+        Map<Long, TaskInstanceEntity> pendingEntities = new HashMap<>();
+        List<Long> dbCheckIds = new ArrayList<>();
+        for (PendingTaskFeed.FeedTask item : candidates) {
             TaskInstanceEntity pendingEntity = null;
             if (pendingChangeStore != null && item.instanceId() > 0) {
                 for (var cs : pendingChangeStore.getAll(item.instanceId())) {
@@ -656,6 +960,34 @@ public class TaskQueryController {
                     }
                 }
             }
+            if (pendingEntity != null) {
+                pendingEntities.put(item.taskId(), pendingEntity);
+            } else {
+                dbCheckIds.add(item.taskId());
+            }
+        }
+        // 双保险自愈：对不在 PendingChangeStore 中的候选，批量回查 DB 状态；
+        // 若 DB 中已非 PENDING（如已被或签/比例签/终态作废并刷盘），跳过并立即从 PendingTaskFeed 摘除
+        Set<Long> nonPendingInDb = new HashSet<>();
+        if (!dbCheckIds.isEmpty() && mapper != null) {
+            List<TaskInstanceEntity> dbRows = mapper.selectByIds(dbCheckIds);
+            if (dbRows != null) {
+                for (TaskInstanceEntity dbRow : dbRows) {
+                    if (dbRow != null && dbRow.getId() != null && !Objects.equals(0, dbRow.getStatus())) {
+                        nonPendingInDb.add(dbRow.getId());
+                        feed.complete(dbRow.getId());
+                        // 记录僵尸待办自愈摘除日志，便于排查刷盘窗口或节点终态残留问题
+                        log.debug("PendingTaskFeed 自愈摘除已终态任务 taskId={} instanceId={} dbStatus={}",
+                                dbRow.getId(), dbRow.getInstanceId(), dbRow.getStatus());
+                    }
+                }
+            }
+        }
+        for (PendingTaskFeed.FeedTask item : candidates) {
+            if (nonPendingInDb.contains(item.taskId())) {
+                continue;
+            }
+            TaskInstanceEntity pendingEntity = pendingEntities.get(item.taskId());
             dbBaseline.add(pendingEntity != null ? pendingEntity : PendingTaskFeed.toEntity(item));
             if (dbBaseline.size() > limit * 4) {
                 break;
@@ -740,6 +1072,7 @@ public class TaskQueryController {
         if (cached != null) {
             return cached;
         }
+        // 缓存未命中时依次回源流程实例表与未落库启动变更，解析成功才写缓存
         InstanceDefRef resolved = null;
         if (workflowInstanceMapper != null) {
             resolved = workflowInstanceMapper.findInstanceById(instanceId)
@@ -785,6 +1118,8 @@ public class TaskQueryController {
             return definitionRepository.findById(processDefId)
                     .map(entity -> {
                         Map<String, String> names = new HashMap<>();
+                        Map<String, Map<String, String>> gwConds = new HashMap<>();
+                        // 回读定义 JSON 提取节点名称与网关出边条件，解析失败时保留已读取部分
                         if (objectMapper != null && entity.getDefinitionJson() != null) {
                             try {
                                 var root = objectMapper.readTree(entity.getDefinitionJson());
@@ -793,6 +1128,19 @@ public class TaskQueryController {
                                     String name = node.path("name").asString(null);
                                     if (key != null && name != null && !name.isBlank()) {
                                         names.put(key, name);
+                                    }
+                                    if (key != null && node.has("edges") && node.path("edges").isArray()) {
+                                        Map<String, String> conds = new HashMap<>();
+                                        node.path("edges").forEach(edge -> {
+                                            String target = edge.path("target").asString(null);
+                                            String cond = edge.path("condition").asString(null);
+                                            if (target != null && cond != null && !cond.isBlank()) {
+                                                conds.put(target, cond);
+                                            }
+                                        });
+                                        if (!conds.isEmpty()) {
+                                            gwConds.put(key, Map.copyOf(conds));
+                                        }
                                     }
                                 });
                             } catch (Exception parseError) {
@@ -804,7 +1152,8 @@ public class TaskQueryController {
                                 entity.getKeyName(),
                                 entity.getName(),
                                 entity.getVersion(),
-                                Map.copyOf(names));
+                                Map.copyOf(names),
+                                Map.copyOf(gwConds));
                     })
                     .orElse(null);
         } catch (RuntimeException error) {

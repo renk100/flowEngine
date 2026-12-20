@@ -19,6 +19,7 @@ public class ParallelRouteStrategy implements RouteStrategy, RouteStrategyResolv
         return NAME;
     }
 
+    /** 方法说明：为并行网关返回全部出线目标的 fork 决策，无出线时兜底移动到结束节点。 */
     @Override
     public RouteDecision resolve(RouteContext ctx) {
         // 取节点的全部出线目标（并行网关不分条件，全走）。

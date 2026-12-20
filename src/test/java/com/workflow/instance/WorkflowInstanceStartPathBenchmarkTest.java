@@ -115,17 +115,20 @@ class WorkflowInstanceStartPathBenchmarkTest {
                 new ChangeSet(), List.of());
     }
 
+    /** 方法说明：压测结果快照：完成实例数、耗时纳秒与吞吐。 */
     private record Result(int completed, long elapsedNanos, double throughput) {
     }
 
     private static final class BenchmarkWalRepository implements WalRepository {
         private final AtomicLong lsn = new AtomicLong();
 
+        /** 方法说明：为每个 ChangeSet 生成递增 LSN 并返回，模拟 WAL 批量追加。 */
         @Override
         public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
             return batch.stream().map(ignored -> lsn.incrementAndGet()).toList();
         }
 
+        /** 方法说明：返回未刷盘 WAL 记录的空列表替身。 */
         @Override
         public List<WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
             return List.of();
@@ -133,16 +136,19 @@ class WorkflowInstanceStartPathBenchmarkTest {
     }
 
     private static final class NoopStorageSink implements StorageSink {
+        /** 方法说明：入口 A/B 只测 Worker/WAL 调度成本，存储写入为空实现。 */
         @Override
         public void write(int shardKey, List<ChangeSet> batch) {
             // 入口 A/B 只测 Worker/WAL 调度成本，不引入数据库等待。
         }
 
+        /** 方法说明：基准不应产生死信，调用即抛出断言错误。 */
         @Override
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             throw new AssertionError("benchmark must not dead-letter data");
         }
 
+        /** 方法说明：返回分片检查点占位值 0。 */
         @Override
         public long lastCheckpoint(int shardKey) {
             return 0L;

@@ -927,7 +927,6 @@ shardKey ──▶ SerialShard（FIFO 队列 + 一个 CAS 标志）
 | 8 | [状态机](diagrams/08-state-machine.html) | lifecycle | 实例/节点/终态出口 |
 | 9 | [发布定义](diagrams/09-deploy.html) | sequence | 编译流水线 + 注册 |
 
-每张图目录下同时有 `*.visual-check.*.light.png` / `*.dark.png` 截图，便于在 GitHub 直接预览。
 HTML 为单文件自包含，双击即可打开；支持缩放、拖动、明暗主题、搜索和聚焦。
 
 ---

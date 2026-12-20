@@ -135,6 +135,42 @@ class RecoveryOrchestratorTest {
     }
 
     @Test
+    /** 方法说明：恢复重建嵌套 fork 组时必须同时恢复外层父 Token 与网关节点 key：
+     *  WAL 未落库 Token 快照优先，缺失快照时回查 execution_token 仓库兜底。 */
+    void recoverSeedsNestedForkGroupMetaFromWalAndTokenRepository() {
+        WalRepository wal = TestDoubles.walRepository();
+        ChangeSet changeSet = new ChangeSet();
+        changeSet.setInstanceId(101L);
+        changeSet.addTokenSnapshot(new ExecutionToken(
+                1001L, 1500L, List.of(1002L, 1003L), "inclusive_gateway_1",
+                com.workflow.runtime.model.TokenState.WAITING,
+                com.workflow.runtime.model.ScopeType.ROOT, 0, 0));
+        wal.appendBatch(0, List.of(changeSet));
+
+        var executionRepository = TestDoubles.executionTokenRepository();
+        executionRepository.save(101L, 1L, new ExecutionToken(
+                2002L, 1600L, List.of(2003L, 2004L), "parallel_gateway_1",
+                com.workflow.runtime.model.TokenState.WAITING,
+                com.workflow.runtime.model.ScopeType.ROOT, 0, 0));
+
+        RecordingSink sink = new RecordingSink(true);
+        try (WriteBuffer writeBuffer = new WriteBuffer(sink, 100, null)) {
+            RecordingKernel kernel = new RecordingKernel();
+            RecoveryOrchestrator orchestrator = new RecoveryOrchestrator(
+                    wal, sink, writeBuffer, null, kernel, null, executionRepository);
+            orchestrator.setForkGroupMapper(forkGroupMapperWithRows(List.of(
+                    forkGroupRow(1001L, 2, 0), forkGroupRow(2002L, 4, 0))));
+
+            orchestrator.recover();
+
+            assertTrue(kernel.seededForkMeta.contains("1001:1500:inclusive_gateway_1"),
+                    "WAL Token 快照应恢复内层 fork 的外层父 Token 与网关 key，实际=" + kernel.seededForkMeta);
+            assertTrue(kernel.seededForkMeta.contains("2002:1600:parallel_gateway_1"),
+                    "缺失 WAL 快照时应回查 execution_token 恢复 fork 元数据，实际=" + kernel.seededForkMeta);
+        }
+    }
+
+    @Test
     /** 方法说明：验证崩溃恢复重放未落库 WAL 后，businessKey 立即可在 PendingChangeStore 命中，直到刷盘完成后自动摘除。 */
     void recoverPopulatesPendingChangeStoreForUnflushedBusinessKeyUntilFlushed() {
         WalRepository wal = TestDoubles.walRepository();
@@ -234,21 +270,25 @@ class RecoveryOrchestratorTest {
     /** 方法说明：返回内置 2 条 Join 半汇聚记录的 Mapper 替身。 */
     private static JoinArrivalMapper fakeJoinArrivalMapper() {
         return new JoinArrivalMapper() {
+            /** 方法说明：内存替身返回批量插入数量，不实际落库。 */
             @Override
             public int batchInsertIgnore(List<JoinArrivalEntity> entities) {
                 return entities.size();
             }
 
+            /** 方法说明：内存替身返回待删除 Token 数量。 */
             @Override
             public int batchDeleteByInstanceAndJoin(Long instanceId, String joinNodeKey, List<Long> tokenIds) {
                 return tokenIds.size();
             }
 
+            /** 方法说明：统计到达记录的替身实现，固定返回 0。 */
             @Override
             public int countArrival(Long instanceId, String joinNodeKey, Long tokenId) {
                 return 0;
             }
 
+            /** 方法说明：返回预置的两条 Join 半汇聚记录。 */
             @Override
             public List<JoinArrivalEntity> selectAll() {
                 JoinArrivalEntity first = new JoinArrivalEntity();
@@ -274,21 +314,25 @@ class RecoveryOrchestratorTest {
     /** 方法说明：构造指定行集合的 fork 组 Mapper 替身，selectAll 原样返回。 */
     private static ForkGroupMapper forkGroupMapperWithRows(List<ForkGroupEntity> rows) {
         return new ForkGroupMapper() {
+            /** 方法说明：内存替身返回批量 upsert 数量。 */
             @Override
             public int batchUpsert(List<ForkGroupEntity> entities) {
                 return entities.size();
             }
 
+            /** 方法说明：内存替身返回待删除 fork token 数量。 */
             @Override
             public int batchDeleteByForkTokenIds(List<Long> forkTokenIds) {
                 return forkTokenIds.size();
             }
 
+            /** 方法说明：原样返回构造时传入的 fork 组记录。 */
             @Override
             public List<ForkGroupEntity> selectAll() {
                 return rows;
             }
 
+            /** 方法说明：清理终态历史实例的桩实现，固定返回 0。 */
             @Override
             public int deleteTerminalInstancesBefore(LocalDateTime cutoff) {
                 return 0;
@@ -312,24 +356,29 @@ class RecoveryOrchestratorTest {
         private final List<ChangeSet> deadLetters = new CopyOnWriteArrayList<>();
         private final boolean emptyCheckpoint;
 
+        /** 方法说明：构造使用默认检查点（分片 0 已落库 lsn=1）的记录 Sink。 */
         private RecordingSink() {
             this(false);
         }
 
+        /** 方法说明：构造可配置检查点是否全为空的记录 Sink。 */
         private RecordingSink(boolean emptyCheckpoint) {
             this.emptyCheckpoint = emptyCheckpoint;
         }
 
+        /** 方法说明：记录批次中成功写入的 ChangeSet LSN 集合。 */
         @Override
         public void write(int shardKey, List<ChangeSet> batch) {
             batch.forEach(changeSet -> writtenLsns.add(changeSet.getLsn()));
         }
 
+        /** 方法说明：记录进入死信的 ChangeSet。 */
         @Override
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             deadLetters.add(changeSet);
         }
 
+        /** 方法说明：返回预设分片检查点：默认分片 0 为 1，其余及空检查点模式为 0。 */
         @Override
         public long lastCheckpoint(int shardKey) {
             // 分片 0 已落库 lsn=1，分片 1 及其余分片检查点为 0。
@@ -341,20 +390,30 @@ class RecoveryOrchestratorTest {
     private static final class RecordingKernel implements WorkflowKernel {
         private final List<String> seeded = new CopyOnWriteArrayList<>();
         private final List<String> seededForkGroups = new CopyOnWriteArrayList<>();
+        private final List<String> seededForkMeta = new CopyOnWriteArrayList<>();
 
+        /** 方法说明：测试替身不执行调度，调用即抛出 UnsupportedOperationException。 */
         @Override
         public KernelResult dispatch(NodeExecutionCommand command) {
             throw new UnsupportedOperationException("测试替身不执行调度");
         }
 
+        /** 方法说明：记录 Join 到达种子调用序列。 */
         @Override
         public void seedJoinArrival(Long instanceId, String joinNodeKey, long tokenId) {
             seeded.add(instanceId + ":" + joinNodeKey + ":" + tokenId);
         }
 
+        /** 方法说明：记录 fork 组计数种子调用序列。 */
         @Override
         public void seedForkGroup(long forkTokenId, int expectedCount, int droppedCount) {
             seededForkGroups.add(forkTokenId + ":" + expectedCount + ":" + droppedCount);
+        }
+
+        /** 方法说明：记录 fork 组元数据种子调用序列。 */
+        @Override
+        public void seedForkGroupMeta(long forkTokenId, Long outerParentTokenId, String forkNodeKey) {
+            seededForkMeta.add(forkTokenId + ":" + outerParentTokenId + ":" + forkNodeKey);
         }
     }
 }

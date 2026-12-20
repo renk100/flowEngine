@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JsonDefinitionCompilerTest {
 
+    /** 方法说明：验证 JSON 定义可编译为执行图并正确解析节点类型。 */
     @Test
     void compilesJsonDefinitionIntoExecutionGraph() {
         String json = """
@@ -60,6 +61,7 @@ class JsonDefinitionCompilerTest {
                 "start 允许全部是条件线（默认线可缺省）");
     }
 
+    /** 方法说明：验证未显式声明 loopGuard 时节点默认值为 0。 */
     @Test
     void loopGuardDefaultsToZeroUnlessExplicitlyDeclared() {
         String json = """
@@ -75,6 +77,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(0, compiled.graph().node("end").orElseThrow().loopGuard());
     }
 
+    /** 方法说明：验证显式声明的 loopGuard 在编译后保留。 */
     @Test
     void loopGuardPreservedWhenExplicitlyDeclared() {
         String json = """
@@ -89,6 +92,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(5, compiled.graph().node("loop").orElseThrow().loopGuard());
     }
 
+    /** 方法说明：验证子流程实例模式配置完整编译，包含完成条件、错误策略、回写变量及默认自动取消剩余子流程。 */
     @Test
     void compilesSubProcessInstanceModeConfig() {
         String json = """
@@ -108,8 +112,25 @@ class JsonDefinitionCompilerTest {
         assertEquals(2, config.requiredCount());
         assertEquals(com.workflow.common.enums.SubProcessErrorPolicy.CONTINUE, config.onErrorPolicy());
         assertEquals(List.of("result"), config.writebackVariables());
+        assertEquals(true, config.cancelRemainingOnComplete(), "缺省应默认开启达标放行后自动取消剩余子流程");
     }
 
+    /** 方法说明：验证显式关闭 cancelRemainingOnComplete 后配置正确保留为 false。 */
+    @Test
+    void compilesSubProcessCancelRemainingOnCompleteWhenDisabled() {
+        String json = """
+                {"processDefId":501,"version":1,"startNodeKey":"start","nodes":[
+                  {"key":"start","type":"START","edges":[{"target":"sub"}]},
+                  {"key":"sub","type":"SUBPROCESS","subProcessKeys":["childA","childB"],"completionCondition":"ANY","cancelRemainingOnComplete":false,"edges":[{"target":"end"}]},
+                  {"key":"end","type":"END","edges":[]}
+                ]}
+                """;
+        var compiled = new JsonDefinitionCompiler().compileArtifacts(json);
+        var config = compiled.graph().node("sub").orElseThrow().subProcessConfig();
+        assertEquals(false, config.cancelRemainingOnComplete());
+    }
+
+    /** 方法说明：验证子流程同时配置子流程 key 列表与子流程起始节点 key 两种模式时编译失败。 */
     @Test
     void rejectsSubProcessBothModesTogether() {
         String json = """
@@ -125,6 +146,7 @@ class JsonDefinitionCompilerTest {
                 () -> new JsonDefinitionCompiler().compileArtifacts(json));
     }
 
+    /** 方法说明：验证子流程未知完成条件枚举时编译失败。 */
     @Test
     void rejectsUnknownCompletionCondition() {
         String json = """
@@ -138,6 +160,7 @@ class JsonDefinitionCompilerTest {
         assertThrows(DefinitionCompileException.class, () -> new JsonDefinitionCompiler().compileArtifacts(json));
     }
 
+    /** 方法说明：验证出线指向不存在的目标节点时编译失败。 */
     @Test
     void rejectsTransitionToUnknownNode() {
         String json = """
@@ -149,6 +172,7 @@ class JsonDefinitionCompilerTest {
         assertThrows(DefinitionCompileException.class, () -> new JsonDefinitionCompiler().compile(json));
     }
 
+    /** 方法说明：验证存在静态环且无 loopGuard 的 JSON 定义编译失败。 */
     @Test
     void rejectsStaticCycles() {
         String json = """
@@ -161,6 +185,7 @@ class JsonDefinitionCompilerTest {
         assertThrows(DefinitionCompileException.class, () -> new JsonDefinitionCompiler().compile(json));
     }
 
+    /** 方法说明：验证 JSON 定义可编译为流水线制品，生成路由表与图优化阶段结果。 */
     @Test
     void compilesJsonDefinitionIntoPipelineArtifacts() {
         String json = """
@@ -183,6 +208,7 @@ class JsonDefinitionCompilerTest {
         assertEquals("GraphOptimize", compiled.stageNames().getLast());
     }
 
+    /** 方法说明：验证 Join 节点 drop_terminated 模式编译到 Join 依赖。 */
     @Test
     void compilesJoinNodeWithDropTerminatedMode() {
         String json = """
@@ -201,6 +227,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(com.workflow.runtime.model.ForkGroupInfo.JoinMode.DROP_TERMINATED, dep.joinMode());
     }
 
+    /** 方法说明：验证节点自定义路由策略名被解析保留，未配置节点保持空。 */
     @Test
     void compilesCustomRouteStrategyReferenceOnNode() {
         String json = """
@@ -218,6 +245,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(null, compiled.graph().node("p1").orElseThrow().routeStrategy());
     }
 
+    /** 方法说明：验证审批节点策略类型与比例阈值正确编译。 */
     @Test
     void compilesApprovalNodeWithStrategyAndThreshold() {
         String json = """
@@ -240,6 +268,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(0.66, node.percentageThreshold());
     }
 
+    /** 方法说明：验证审批节点超时策略的时长、动作与通知开关正确编译。 */
     @Test
     void compilesApprovalTimeoutPolicy() {
         String json = """
@@ -256,6 +285,7 @@ class JsonDefinitionCompilerTest {
         assertTrue(node.timeoutPolicy().notifyEnabled());
     }
 
+    /** 方法说明：验证子流程节点及子流程起始节点 key 正确编译。 */
     @Test
     void compilesSubProcessAndMultiInstanceNodes() {
         String json = """
@@ -278,6 +308,7 @@ class JsonDefinitionCompilerTest {
         assertEquals("subStart", subNode.subProcessStartNodeKey());
     }
 
+    /** 方法说明：验证多实例目标节点不存在时编译失败并提示目标缺失。 */
     @Test
     void rejectsMissingMultiInstanceTargetNode() {
         String json = """
@@ -298,6 +329,7 @@ class JsonDefinitionCompilerTest {
         assertTrue(ex.getMessage().contains("multiInstance target node not found"));
     }
 
+    /** 方法说明：验证子流程起始节点不存在时编译失败并提示起始节点缺失。 */
     @Test
     void rejectsMissingSubProcessStartNode() {
         String json = """
@@ -318,6 +350,7 @@ class JsonDefinitionCompilerTest {
         assertTrue(ex.getMessage().contains("subprocess start node not found"));
     }
 
+    /** 方法说明：验证缺少 type 字段的旧版 JSON 节点按默认审批节点推断编译。 */
     @Test
     void compilesLegacyJsonWithoutTypeField() {
         String json = """
@@ -338,6 +371,7 @@ class JsonDefinitionCompilerTest {
         assertEquals(SignStrategyType.COUNTERSIGN, compiled.graph().node("start").orElseThrow().signStrategyType());
     }
 
+    /** 方法说明：验证 recallStrategy 缺省为 SELF_ONLY、可解析 ALL_NODE_TASKS，未知取值编译失败。 */
     @Test
     void parsesRecallStrategyDefaultsToSelfOnlyAndRejectsUnknownValue() {
         String validJson = """

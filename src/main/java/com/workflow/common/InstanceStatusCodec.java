@@ -18,6 +18,7 @@ public final class InstanceStatusCodec {
     public static final int CANCELED = 3;
     public static final int REJECTED = 4;
 
+    /** 方法说明：工具类禁止实例化。 */
     private InstanceStatusCodec() {
     }
 

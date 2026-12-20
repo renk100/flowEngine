@@ -56,6 +56,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
         this.objectMapper = objectMapper;
     }
 
+    /** 方法说明：仅对 /api/ 下的变更请求计算指纹并拦截窗口内重复请求，异常或 5xx 时释放指纹允许重试。 */
     @Override
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
@@ -98,6 +99,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
         }
     }
 
+    /** 方法说明：对方法、URI、排序后的查询参数、关键 Header 与请求体计算 SHA-256 指纹。 */
     private String computeFingerprint(CachedBodyHttpServletRequest request, String method, String uri) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -122,6 +124,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
         }
     }
 
+    /** 方法说明：将查询参数按字符串排序后写入摘要，消除参数顺序差异。 */
     private void updateSortedQuery(MessageDigest digest, String queryString) {
         if (queryString == null || queryString.isEmpty()) {
             return;
@@ -138,6 +141,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
         }
     }
 
+    /** 方法说明：将白名单内请求头按名称排序、值排序后写入摘要，保证跨请求稳定。 */
     private void updateCanonicalHeaders(MessageDigest digest, HttpServletRequest request) {
         var headerNames = request.getHeaderNames();
         if (headerNames == null) {
@@ -166,6 +170,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
         });
     }
 
+    /** 方法说明：判断请求头是否纳入指纹，排除链路追踪、代理等易变头。 */
     private boolean isIncludedHeader(String lowerName) {
         if (VOLATILE_HEADERS.contains(lowerName)
                 || lowerName.startsWith("x-b3-")
@@ -177,6 +182,7 @@ public class RequestDeduplicationFilter extends OncePerRequestFilter {
                 || lowerName.startsWith("x-");
     }
 
+    /** 方法说明：以 UTF-8 编码将文本写入摘要。 */
     private void updateUtf8(MessageDigest digest, String text) {
         digest.update(text.getBytes(StandardCharsets.UTF_8));
     }

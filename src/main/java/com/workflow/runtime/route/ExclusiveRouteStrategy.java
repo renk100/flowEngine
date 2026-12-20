@@ -25,11 +25,26 @@ public class ExclusiveRouteStrategy implements RouteStrategy, RouteStrategyResol
         return NAME;
     }
 
+    /** 方法说明：按动态指派、条件命中、默认出线顺序为排他网关选择唯一分支，无命中时返回 NONE。 */
     @Override
     public RouteDecision resolve(RouteContext ctx) {
         List<Edge> edges = ctx.routeTable() == null
                 ? List.of() : ctx.routeTable().outgoing(ctx.nodeKey());
         int depth = ctx.defaultChainDepth();
+
+        // ⓪ 最高优先级：前置节点动态指派的网关分支（优先于所有条件表达式求值）。
+        List<String> designated = ctx.gatewayDesignations().get(ctx.nodeKey());
+        if (designated != null && !designated.isEmpty()) {
+            String target = designated.getFirst();
+            boolean validEdge = edges.stream().anyMatch(edge -> edge.targetNodeKey().equals(target));
+            if (validEdge) {
+                log.debug("排他网关命中动态指派分支 instanceId={} nodeKey={} -> target={}",
+                        ctx.instanceId(), ctx.nodeKey(), target);
+                return RouteDecision.move(target, depth);
+            }
+            log.warn("排他网关动态指派目标不在出边列表中，回退条件求值 instanceId={} nodeKey={} target={}",
+                    ctx.instanceId(), ctx.nodeKey(), target);
+        }
 
         // ① 优先首个条件命中的分支（按变量帧求值）。
         for (Edge edge : edges) {

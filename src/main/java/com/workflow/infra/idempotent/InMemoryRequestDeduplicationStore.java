@@ -21,6 +21,7 @@ public class InMemoryRequestDeduplicationStore implements RequestDeduplicationSt
     private final LongSupplier nanoClock;
     private final AtomicLong tokenSequence = new AtomicLong();
 
+    /** 方法说明：请求防抖内存条目：过期纳秒时间与持有者令牌。 */
     private record Entry(long expireNanos, String token) {}
 
     /** 方法说明：使用默认系统纳秒时钟创建内存请求防抖存储。 */

@@ -33,42 +33,68 @@ class MyBatisNodeStateRepositoryTest {
         TaskInstanceEntity second = task(2L, 100L, 10L, TaskStatus.PENDING.code);
         TaskInstanceEntity otherInstance = task(3L, 999L, 10L, TaskStatus.REJECTED.code);
 
+        // 准备返回预置节点聚合与任务数据的内存 Mapper 测试桩
         NodeAggregateMapper aggregateMapper = new NodeAggregateMapper() {
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public NodeAggregateEntity selectById(Long nodeId) { return aggregate; }
+            /** 方法说明：按实例与节点 key 查询最新节点聚合（测试替身）。 */
             @Override public NodeAggregateEntity selectLatestByKey(Long instanceId, String nodeDefKey) { return aggregate; }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：插入节点聚合状态（测试桩返回成功）。 */
             @Override public int insertStatus(Long id, Long instanceId, String nodeDefKey, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：批量插入节点状态并忽略主键冲突（测试桩返回处理条数）。 */
             @Override public int batchInsertStatusIgnore(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按版本批量 CAS 更新节点状态（测试桩模拟处理）。 */
             @Override public int batchUpdateStatusesIfVersionMatch(java.util.List<?> items) { return items.size(); }
         };
         TaskInstanceMapper taskMapper = new TaskInstanceMapper() {
+            /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
             @Override public int insert(TaskInstanceEntity entity) { return 1; }
+            /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
             @Override public int batchInsert(List<TaskInstanceEntity> entities) { return entities.size(); }
+            /** 方法说明：按任务 ID 查询路由信息（测试替身）。 */
             @Override public TaskInstanceEntity selectRouteInfoById(Long taskId) { return null; }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public TaskInstanceEntity selectById(Long taskId) { return null; }
+            /** 方法说明：按主键集合批量查询记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByIds(List<Long> ids) { return List.of(); }
+            /** 方法说明：按流程定义与过滤条件查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByProcessDefId(Long processDefId, Long assigneeId,
                                                                           Integer status, Long beforeId, int limit) {
                 return List.of();
             }
+            /** 方法说明：查询实例活动节点行（测试替身返回空列表）。 */
             @Override public java.util.List<TaskInstanceMapper.ActiveNodeRow> selectActiveNodeRows(Long instanceId) { return java.util.List.of(); }
+            /** 方法说明：按节点 ID 查询任务列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByNodeId(Long nodeId) { return List.of(first, second, otherInstance); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByInstanceId(Long instanceId) {
                 return List.of(first, second, otherInstance).stream()
                         .filter(task -> instanceId.equals(task.getInstanceId()))
                         .toList();
             }
+            /** 方法说明：按处理人查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
+            /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusesIfVersionMatch(java.util.List<com.workflow.changeset.TaskStatusChange> items) { return items.size(); }
+            /** 方法说明：作废实例下全部待办任务（测试替身）。 */
             @Override public int voidPendingByInstance(Long instanceId) { return 0; }
+            /** 方法说明：作废节点下全部待办任务（测试替身）。 */
             @Override public int voidPendingByNode(Long nodeId) { return 0; }
+            /** 方法说明：作废节点下待办任务并排除指定任务（测试替身）。 */
             @Override public int voidPendingByNodeExcluding(Long nodeId, java.util.List<Long> excludeIds) { return 0; }
+            /** 方法说明：按节点批量作废待办任务并排除指定任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
         };
 
+        // 从持久层恢复节点状态，校验版本、LSN、任务计数与终止标志
         NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper)
                 .find(100L, 10L, "approve").orElseThrow();
 
@@ -110,31 +136,55 @@ class MyBatisNodeStateRepositoryTest {
         freshPending.setCreatedAt(t1.plusMinutes(1));
 
         NodeAggregateMapper aggregateMapper = new NodeAggregateMapper() {
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public NodeAggregateEntity selectById(Long nodeId) { return aggregate; }
+            /** 方法说明：按实例与节点 key 查询最新节点聚合（测试替身）。 */
             @Override public NodeAggregateEntity selectLatestByKey(Long instanceId, String nodeDefKey) { return aggregate; }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：插入节点聚合状态（测试桩返回成功）。 */
             @Override public int insertStatus(Long id, Long instanceId, String nodeDefKey, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：批量插入节点状态并忽略主键冲突（测试桩返回处理条数）。 */
             @Override public int batchInsertStatusIgnore(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按版本批量 CAS 更新节点状态（测试桩模拟处理）。 */
             @Override public int batchUpdateStatusesIfVersionMatch(java.util.List<?> items) { return items.size(); }
         };
         TaskInstanceMapper taskMapper = new TaskInstanceMapper() {
+            /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
             @Override public int insert(TaskInstanceEntity entity) { return 1; }
+            /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
             @Override public int batchInsert(List<TaskInstanceEntity> entities) { return entities.size(); }
+            /** 方法说明：按任务 ID 查询路由信息（测试替身）。 */
             @Override public TaskInstanceEntity selectRouteInfoById(Long taskId) { return null; }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public TaskInstanceEntity selectById(Long taskId) { return null; }
+            /** 方法说明：按主键集合批量查询记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByIds(List<Long> ids) { return List.of(); }
+            /** 方法说明：按流程定义与过滤条件查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByProcessDefId(Long processDefId, Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：查询实例活动节点行（测试替身返回空列表）。 */
             @Override public java.util.List<TaskInstanceMapper.ActiveNodeRow> selectActiveNodeRows(Long instanceId) { return java.util.List.of(); }
+            /** 方法说明：按节点 ID 查询任务列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByNodeId(Long nodeId) { return List.of(old1, old2, freshDone, freshPending); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByInstanceId(Long instanceId) { return List.of(old1, old2, freshDone, freshPending); }
+            /** 方法说明：按处理人查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
+            /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusesIfVersionMatch(java.util.List<com.workflow.changeset.TaskStatusChange> items) { return items.size(); }
+            /** 方法说明：作废实例下全部待办任务（测试替身）。 */
             @Override public int voidPendingByInstance(Long instanceId) { return 0; }
+            /** 方法说明：作废节点下全部待办任务（测试替身）。 */
             @Override public int voidPendingByNode(Long nodeId) { return 0; }
+            /** 方法说明：作废节点下待办任务并排除指定任务（测试替身）。 */
             @Override public int voidPendingByNodeExcluding(Long nodeId, java.util.List<Long> excludeIds) { return 0; }
+            /** 方法说明：按节点批量作废待办任务并排除指定任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
         };
 
@@ -154,34 +204,58 @@ class MyBatisNodeStateRepositoryTest {
         TaskInstanceEntity first = task(11L, 100L, 10L, TaskStatus.APPROVED.code);
         TaskInstanceEntity second = task(12L, 100L, 10L, TaskStatus.PENDING.code);
         NodeAggregateMapper aggregateMapper = new NodeAggregateMapper() {
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public NodeAggregateEntity selectById(Long nodeId) { return null; }
+            /** 方法说明：按实例与节点 key 查询最新节点聚合（测试替身）。 */
             @Override public NodeAggregateEntity selectLatestByKey(Long instanceId, String nodeDefKey) { return null; }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：插入节点聚合状态（测试桩返回成功）。 */
             @Override public int insertStatus(Long id, Long instanceId, String nodeDefKey, Integer status, Long lsn, LocalDateTime terminatedAt, Long expectedVersion) { return 1; }
+            /** 方法说明：批量插入节点状态并忽略主键冲突（测试桩返回处理条数）。 */
             @Override public int batchInsertStatusIgnore(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按版本批量 CAS 更新节点状态（测试桩模拟处理）。 */
             @Override public int batchUpdateStatusesIfVersionMatch(java.util.List<?> items) { return items.size(); }
         };
         TaskInstanceMapper taskMapper = new TaskInstanceMapper() {
+            /** 方法说明：插入记录到内存存储（测试替身返回影响行数）。 */
             @Override public int insert(TaskInstanceEntity entity) { return 1; }
+            /** 方法说明：批量插入记录到内存存储（测试替身返回处理条数）。 */
             @Override public int batchInsert(List<TaskInstanceEntity> entities) { return entities.size(); }
+            /** 方法说明：按任务 ID 查询路由信息（测试替身）。 */
             @Override public TaskInstanceEntity selectRouteInfoById(Long taskId) { return null; }
+            /** 方法说明：按主键查询记录（测试替身返回内存对象）。 */
             @Override public TaskInstanceEntity selectById(Long taskId) { return null; }
+            /** 方法说明：按主键集合批量查询记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByIds(List<Long> ids) { return List.of(); }
+            /** 方法说明：按流程定义与过滤条件查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByProcessDefId(Long processDefId, Long assigneeId,
                                                                           Integer status, Long beforeId, int limit) {
                 return List.of();
             }
+            /** 方法说明：查询实例活动节点行（测试替身返回空列表）。 */
             @Override public java.util.List<TaskInstanceMapper.ActiveNodeRow> selectActiveNodeRows(Long instanceId) { return java.util.List.of(); }
+            /** 方法说明：按节点 ID 查询任务列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByNodeId(Long nodeId) { return List.of(first, second); }
+            /** 方法说明：按实例 ID 查询记录列表（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectByInstanceId(Long instanceId) { return List.of(first, second); }
+            /** 方法说明：按处理人查询任务（测试替身返回空列表）。 */
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
+            /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusesIfVersionMatch(java.util.List<com.workflow.changeset.TaskStatusChange> items) { return items.size(); }
+            /** 方法说明：作废实例下全部待办任务（测试替身）。 */
             @Override public int voidPendingByInstance(Long instanceId) { return 0; }
+            /** 方法说明：作废节点下全部待办任务（测试替身）。 */
             @Override public int voidPendingByNode(Long nodeId) { return 0; }
+            /** 方法说明：作废节点下待办任务并排除指定任务（测试替身）。 */
             @Override public int voidPendingByNodeExcluding(Long nodeId, java.util.List<Long> excludeIds) { return 0; }
+            /** 方法说明：按节点批量作废待办任务并排除指定任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByNodesExcluding(java.util.List<?> items) { return items.size(); }
+            /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
             @Override public int batchVoidPendingByInstances(java.util.List<Long> instanceIds) { return instanceIds.size(); }
         };
 
@@ -194,6 +268,7 @@ class MyBatisNodeStateRepositoryTest {
         assertTrue(!restored.isTerminated());
     }
 
+    /** 方法说明：构造指定 ID、实例、节点与状态的测试任务实体。 */
     private static TaskInstanceEntity task(Long id, Long instanceId, Long nodeId, int status) {
         TaskInstanceEntity task = new TaskInstanceEntity();
         task.setId(id);

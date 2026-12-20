@@ -3,13 +3,19 @@
  */
 package com.workflow.definition.compiler;
 
+import com.workflow.common.enums.DesignationTriggerMode;
+import com.workflow.common.enums.DesignationType;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.RecallStrategy;
+import com.workflow.common.enums.ReturnAssigneeMode;
+import com.workflow.common.enums.ReturnMode;
 import com.workflow.common.enums.SignStrategyType;
 import com.workflow.common.enums.TimeoutAction;
 import com.workflow.definition.compiler.ast.DefinitionAst;
 import com.workflow.definition.compiler.pipeline.CompilerPipeline;
 import com.workflow.definition.model.CompiledDefinition;
+import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.model.TimeoutPolicy;
 import com.workflow.definition.model.ExecutionGraph;
 import tools.jackson.core.JacksonException;
@@ -115,6 +121,7 @@ public class JsonDefinitionCompiler {
     /** 方法说明：将单个 JSON 节点文档转换为 AST 节点，按类型解析不同字段。 */
     private DefinitionAst.NodeAst toNodeAst(NodeDocument node) {
         NodeType nodeType = resolveNodeType(node);
+        // 审批策略与通用可选字段缺省值：百分比阈值默认 1.0、链深 8、循环上限 0
         SignStrategyType signStrategy = nodeType == NodeType.APPROVAL ? strategy(node.strategy) : null;
         double percentage = node.percentageThreshold == null ? 1.0 : node.percentageThreshold;
         int chainDepth = node.defaultChainDepth == null ? 8 : node.defaultChainDepth;
@@ -124,6 +131,7 @@ public class JsonDefinitionCompiler {
         List<String> multiInstanceTargets = nodeType == NodeType.MULTI_INSTANCE && node.multiInstanceTargets != null
                 ? List.copyOf(node.multiInstanceTargets) : List.of();
 
+        // 按节点类型解析专有配置，非审批节点忽略审批人/退回/指派等字段
         List<Long> assigneeIds = nodeType == NodeType.APPROVAL && node.assignees != null
                 ? List.copyOf(node.assignees) : List.of();
         TimeoutPolicy timeoutPolicy = compileTimeoutPolicy(node);
@@ -137,6 +145,15 @@ public class JsonDefinitionCompiler {
         RecallStrategy recallStrategy = nodeType == NodeType.APPROVAL
                 ? parseRecallStrategy(node)
                 : RecallStrategy.SELF_ONLY;
+        ReturnPolicyConfig returnPolicy = nodeType == NodeType.APPROVAL
+                ? parseReturnPolicy(node)
+                : ReturnPolicyConfig.defaultPolicy();
+        DesignationTriggerMode designationTriggerMode = nodeType == NodeType.APPROVAL
+                ? parseDesignationTriggerMode(node)
+                : DesignationTriggerMode.LAST_APPROVER_ONLY;
+        List<DesignationRuleConfig> designations = nodeType == NodeType.APPROVAL
+                ? parseDesignations(node)
+                : List.of();
 
         log.debug("解析节点 key={} type={} strategy={} edges={} assignees={}",
                 node.key, nodeType, signStrategy, edges.size(), assigneeIds.size());
@@ -156,7 +173,82 @@ public class JsonDefinitionCompiler {
                 subProcessConfig,
                 joinMode,
                 routeStrategy,
-                recallStrategy);
+                recallStrategy,
+                returnPolicy,
+                designationTriggerMode,
+                designations);
+    }
+
+    /** 方法说明：解析审批节点退回策略配置（流向模式、固定目标/白名单、审批人来源）；未配置时返回默认顺序执行策略。 */
+    private ReturnPolicyConfig parseReturnPolicy(NodeDocument node) {
+        if (node.returnPolicy == null) {
+            return ReturnPolicyConfig.defaultPolicy();
+        }
+        ReturnPolicyDocument doc = node.returnPolicy;
+        // 退回流向模式缺省 SEQUENTIAL（顺序执行），未知枚举值直接拒绝编译
+        ReturnMode mode = ReturnMode.SEQUENTIAL;
+        if (doc.mode != null && !doc.mode.isBlank()) {
+            try {
+                mode = ReturnMode.valueOf(doc.mode.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException error) {
+                throw new DefinitionCompileException(
+                        "unknown returnPolicy.mode: " + doc.mode + " at node: " + node.key, error);
+            }
+        }
+        ReturnAssigneeMode assigneeMode = ReturnAssigneeMode.CONFIGURED_ASSIGNEES;
+        if (doc.assigneeMode != null && !doc.assigneeMode.isBlank()) {
+            try {
+                assigneeMode = ReturnAssigneeMode.valueOf(doc.assigneeMode.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException error) {
+                throw new DefinitionCompileException(
+                        "unknown returnPolicy.assigneeMode: " + doc.assigneeMode + " at node: " + node.key, error);
+            }
+        }
+        return new ReturnPolicyConfig(mode, doc.fixedTargetNodeKey, doc.allowedTargetNodeKeys, assigneeMode);
+    }
+
+    /** 方法说明：解析多人审批节点的指派触发时机，缺省为 LAST_APPROVER_ONLY。 */
+    private DesignationTriggerMode parseDesignationTriggerMode(NodeDocument node) {
+        if (node.designationTriggerMode == null || node.designationTriggerMode.isBlank()) {
+            return DesignationTriggerMode.LAST_APPROVER_ONLY;
+        }
+        try {
+            return DesignationTriggerMode.valueOf(node.designationTriggerMode.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown designationTriggerMode: " + node.designationTriggerMode + " at node: " + node.key, error);
+        }
+    }
+
+    /** 方法说明：解析审批节点的动态指派规则列表。 */
+    private List<DesignationRuleConfig> parseDesignations(NodeDocument node) {
+        if (node.designations == null || node.designations.isEmpty()) {
+            return List.of();
+        }
+        List<DesignationRuleConfig> rules = new java.util.ArrayList<>(node.designations.size());
+        // 逐条解析指派规则，目标节点必填且类型缺省为 ASSIGNEE
+        for (DesignationRuleDocument doc : node.designations) {
+            if (doc == null || doc.targetNodeKey == null || doc.targetNodeKey.isBlank()) {
+                throw new DefinitionCompileException(
+                        "designation rule targetNodeKey is required at node: " + node.key);
+            }
+            DesignationType type = DesignationType.ASSIGNEE;
+            if (doc.type != null && !doc.type.isBlank()) {
+                try {
+                    type = DesignationType.valueOf(doc.type.trim().toUpperCase(Locale.ROOT));
+                } catch (IllegalArgumentException error) {
+                    throw new DefinitionCompileException(
+                            "unknown designation type: " + doc.type + " at node: " + node.key, error);
+                }
+            }
+            rules.add(new DesignationRuleConfig(
+                    doc.targetNodeKey,
+                    type,
+                    Boolean.TRUE.equals(doc.required),
+                    Boolean.TRUE.equals(doc.multiple),
+                    doc.candidateAssigneeIds));
+        }
+        return List.copyOf(rules);
     }
 
     /** 方法说明：解析审批节点跨节点撤回策略，缺省为 SELF_ONLY；未知枚举值拒绝编译。 */
@@ -191,14 +283,17 @@ public class JsonDefinitionCompiler {
                 || (node.subProcessResolver != null && !node.subProcessResolver.isBlank())
                 || node.completionCondition != null || node.requiredCount != null
                 || (node.writebackVariables != null && !node.writebackVariables.isEmpty())
-                || node.onErrorPolicy != null;
+                || node.onErrorPolicy != null
+                || node.cancelRemainingOnComplete != null;
         if (!hasInstanceFields) {
             return null;
         }
+        // 独立实例模式与内联片段模式互斥，不能同时指定子流程起始节点
         if (node.subProcessStartNodeKey != null && !node.subProcessStartNodeKey.isBlank()) {
             throw new DefinitionCompileException(
                     "SUBPROCESS node cannot configure both subProcessStartNodeKey and instance mode: " + node.key);
         }
+        // 完成条件、异常策略与取消剩余开关均按缺省值补齐，M_OF_N 要求 requiredCount >= 1
         SubProcessCompletionCondition completion =
                 node.completionCondition == null || node.completionCondition.isBlank()
                         ? SubProcessCompletionCondition.ALL
@@ -212,13 +307,15 @@ public class JsonDefinitionCompiler {
             throw new DefinitionCompileException(
                     "requiredCount must be >= 1 for M_OF_N completion: " + node.key);
         }
+        boolean cancelRemaining = node.cancelRemainingOnComplete == null || node.cancelRemainingOnComplete;
         return new SubProcessNodeConfig(
                 node.subProcessKeys == null ? List.of() : node.subProcessKeys,
                 node.subProcessResolver,
                 completion,
                 requiredCount,
                 node.writebackVariables == null ? List.of() : node.writebackVariables,
-                onError);
+                onError,
+                cancelRemaining);
     }
 
     /** 方法说明：解析完成条件枚举，非法值直接拒绝编译。 */
@@ -358,6 +455,12 @@ public class JsonDefinitionCompiler {
         public String routeStrategy;
         /** 审批节点跨节点撤回策略：SELF_ONLY（默认，仅撤回本人）/ ALL_NODE_TASKS（撤回整节点全部任务）。 */
         public String recallStrategy;
+        /** 审批节点退回策略（可选）。 */
+        public ReturnPolicyDocument returnPolicy;
+        /** 多人审批节点的动态指派触发时机：LAST_APPROVER_ONLY（默认）/ EVERY_APPROVER。 */
+        public String designationTriggerMode;
+        /** 审批节点后续动态指派规则列表（可同时指派后续审批节点审批人或网关分支）。 */
+        public List<DesignationRuleDocument> designations;
         /** 连线列表（每条含 target、可选 trigger=REJECT、可选 condition 表达式）。 */
         public List<EdgeDocument> edges;
         /** 审批处理人 ID 列表（仅 APPROVAL 节点使用，节点激活时按列表创建任务）。 */
@@ -374,6 +477,8 @@ public class JsonDefinitionCompiler {
         public String completionCondition;
         /** M-of-N 完成个数（仅 SUBPROCESS 节点 M_OF_N 条件使用，默认 1）。 */
         public Integer requiredCount;
+        /** 达标放行后是否自动取消剩余未完成子流程（默认 true，仅 ANY / M_OF_N 场景生效）。 */
+        public Boolean cancelRemainingOnComplete;
         /** 子流程完成后回写父流程的变量名列表（仅 SUBPROCESS 节点使用）。 */
         public List<String> writebackVariables;
         /** 子流程异常终止策略：WAIT/CONTINUE/TERMINATE_PARENT（默认 WAIT）。 */
@@ -400,5 +505,33 @@ public class JsonDefinitionCompiler {
         public String action;
         /** 是否额外产生超时通知事件。 */
         public Boolean notify;
+    }
+
+    /** JSON 节点退回策略配置。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class ReturnPolicyDocument {
+        /** 退回流向模式：SEQUENTIAL / DIRECT_RETURN / USER_SELECT。 */
+        public String mode;
+        /** 固定退回目标节点 key（为空时由用户在历史节点+开始节点中选择）。 */
+        public String fixedTargetNodeKey;
+        /** 手动选择模式下的可选白名单（为空表示不额外限制）。 */
+        public List<String> allowedTargetNodeKeys;
+        /** 退回目标节点审批人策略：CONFIGURED_ASSIGNEES / HISTORICAL_APPROVERS。 */
+        public String assigneeMode;
+    }
+
+    /** JSON 动态指派规则配置。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class DesignationRuleDocument {
+        /** 被指派的目标节点 key（审批节点或排他/包容网关节点）。 */
+        public String targetNodeKey;
+        /** 指派类型：ASSIGNEE / GATEWAY_BRANCH。 */
+        public String type;
+        /** 是否必填。 */
+        public Boolean required;
+        /** 是否允许多选（排他网关强制为 false）。 */
+        public Boolean multiple;
+        /** 候选审批人 ID 白名单（仅 ASSIGNEE 类型适用）。 */
+        public List<Long> candidateAssigneeIds;
     }
 }

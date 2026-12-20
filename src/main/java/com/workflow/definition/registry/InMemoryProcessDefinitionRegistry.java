@@ -61,6 +61,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
         this.fallbackLoader = fallbackLoader;
     }
 
+    /** 方法说明：注册已编译的流程定义制品，按定义 ID 与版本缓存。 */
     @Override
     public void register(CompiledDefinition compiledDefinition) {
         if (compiledDefinition == null || compiledDefinition.graph() == null) {
@@ -78,6 +79,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
         }
     }
 
+    /** 方法说明：编译 JSON 流程定义并注册，返回编译制品。 */
     @Override
     public CompiledDefinition registerJson(String json) {
         CompiledDefinition compiled = compiler.compileArtifacts(json);
@@ -85,6 +87,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
         return compiled;
     }
 
+    /** 方法说明：按流程定义 ID 与版本查找编译制品，未命中时通过兜底加载器恢复并记录失败负缓存。 */
     @Override
     public Optional<CompiledDefinition> find(Long processDefId, int version) {
         if (processDefId == null) {
@@ -123,6 +126,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
         return Optional.empty();
     }
 
+    /** 方法说明：获取指定版本的起始节点 Key，定义不存在或未配置时抛出异常。 */
     @Override
     public String getStartNodeKey(Long processDefId, int version) {
         return find(processDefId, version)
@@ -131,6 +135,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
                 .orElseThrow(() -> new IllegalArgumentException("No compiled definition found for processDefId=" + processDefId + ", version=" + version));
     }
 
+    /** 方法说明：基于已编译定义提供节点定义查询器，定义或节点缺失时抛出异常。 */
     @Override
     public NodeDefinitionProvider getNodeDefinitionProvider(Long processDefId, int version) {
         CompiledDefinition compiled = find(processDefId, version)
@@ -139,6 +144,7 @@ public class InMemoryProcessDefinitionRegistry implements ProcessDefinitionRegis
                 .orElseThrow(() -> new IllegalArgumentException("Node definition not found: " + nodeDefKey));
     }
 
+    /** 方法说明：拼接流程定义 ID 与版本的缓存键。 */
     private String key(Long processDefId, int version) {
         return processDefId + ":" + version;
     }

@@ -25,9 +25,19 @@ public interface ProcessDefinitionRepository {
         return Optional.empty();
     }
 
-    /** 方法说明：软删除流程定义版本，只禁止新实例使用，不删除历史定义事实。 */
-    default boolean disable(Long id) {
+    /** 方法说明：更新流程定义启用状态（0=停用，1=启用），仅允许对未删除版本操作。 */
+    default boolean updateStatus(Long id, int status) {
         return false;
+    }
+
+    /** 方法说明：归档删除流程定义版本（status=2），仅用于从未创建过流程实例的版本。 */
+    default boolean archive(Long id) {
+        return false;
+    }
+
+    /** 方法说明：统计指定流程定义版本创建过的流程实例数量，用于删除保护。 */
+    default long countInstances(Long processDefinitionId) {
+        return 0L;
     }
 
     /** 方法说明：查询全部已持久化流程定义，供启动引导加载注册表。 */

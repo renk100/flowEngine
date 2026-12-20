@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class FileWalRepositoryTest {
 
     @Test
+    /** 方法说明：批量追加 LSN 由雪花序列生成的 WAL 记录，关闭重开后按分片完整重放。 */
     void appendsSnowflakeRecordsAndReplaysAfterReopen() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-");
         ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
@@ -33,11 +34,13 @@ class FileWalRepositoryTest {
         List<Long> sameShard = sameShardInstances(11L, 2);
         ChangeSet firstChange = changeSet(sameShard.get(0));
         ChangeSet secondChange = changeSet(sameShard.get(1));
+        // 同一分片追加两条记录，LSN 由注入的雪花序列递增生成
         List<Long> lsns = first.appendBatch(0, List.of(firstChange, secondChange));
         assertEquals(2, lsns.size());
         assertTrue(lsns.get(0) >= 1001L);
         first.close();
 
+        // 以同一目录重新打开 WAL，验证重启后按实例分片完整重放
         FileWalRepository reopened = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
         int shard = com.workflow.common.ShardHash.shardOf(sameShard.get(0), 4096);
         List<WalEntry> entries = reopened.selectUnflushedSinceLsn(shard, 0L);
@@ -48,6 +51,7 @@ class FileWalRepositoryTest {
     }
 
     @Test
+    /** 方法说明：WAL 文件尾部出现不完整记录时截断坏尾并保留此前完整记录。 */
     void truncatesIncompleteTailAndKeepsCompletedRecords() throws Exception {
         Path directory = Files.createTempDirectory("workflow-wal-tail-");
         ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
@@ -56,8 +60,10 @@ class FileWalRepositoryTest {
         writer.appendBatch(0, List.of(changeSet(21L)));
         writer.close();
         int shard = com.workflow.common.ShardHash.shardOf(21L, 4096);
+        // 在完整日志尾部追加残缺字节，模拟写入过程中断电留下的半条记录
         Files.write(directory.resolve("wal.log"), new byte[]{1, 2, 3}, StandardOpenOption.APPEND);
 
+        // 重新打开仓库应截断坏尾，同时保留此前已完成写入的记录
         FileWalRepository reader = new FileWalRepository(directory, 4096, objectMapper, ids::incrementAndGet);
         assertEquals(1, reader.selectUnflushedSinceLsn(shard, 0L).size());
         reader.close();
@@ -219,6 +225,7 @@ class FileWalRepositoryTest {
         return ids;
     }
 
+    /** 方法说明：构造仅设置实例 ID 的最小变更集。 */
     private ChangeSet changeSet(long instanceId) {
         ChangeSet changeSet = new ChangeSet();
         changeSet.setInstanceId(instanceId);

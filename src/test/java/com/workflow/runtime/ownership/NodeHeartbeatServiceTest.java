@@ -87,6 +87,7 @@ class NodeHeartbeatServiceTest {
         }
 
         @Override
+        /** 方法说明：CAS 抢占过期心跳行并更新节点信息（内存心跳表替身）。 */
         public int tryAcquire(int nodeId, String nodeInfo, LocalDateTime staleBefore) {
             Row row = rows.get(nodeId);
             if (row == null || !row.lastSeen.isBefore(staleBefore)) {
@@ -98,6 +99,7 @@ class NodeHeartbeatServiceTest {
         }
 
         @Override
+        /** 方法说明：插入新心跳行，已存在时返回 0（内存心跳表替身）。 */
         public int tryInsert(int nodeId, String nodeInfo) {
             Row created = new Row();
             created.lastSeen = LocalDateTime.now();
@@ -106,12 +108,14 @@ class NodeHeartbeatServiceTest {
         }
 
         @Override
+        /** 方法说明：查询节点最后心跳时间（内存心跳表替身）。 */
         public LocalDateTime lastSeen(int nodeId) {
             Row row = rows.get(nodeId);
             return row == null ? null : row.lastSeen;
         }
 
         @Override
+        /** 方法说明：更新节点最后心跳时间（内存心跳表替身）。 */
         public int renew(int nodeId) {
             Row row = rows.get(nodeId);
             if (row == null) {
@@ -122,6 +126,7 @@ class NodeHeartbeatServiceTest {
         }
 
         @Override
+        /** 方法说明：删除节点心跳行并返回是否释放成功（内存心跳表替身）。 */
         public int release(int nodeId) {
             return rows.remove(nodeId) == null ? 0 : 1;
         }

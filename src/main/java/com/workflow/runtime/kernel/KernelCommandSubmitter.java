@@ -11,6 +11,7 @@ import com.workflow.changeset.InstanceStartChange;
 import com.workflow.changeset.InstanceStatusChange;
 import com.workflow.changeset.NewTask;
 import com.workflow.changeset.NodeStatusChange;
+import com.workflow.changeset.SubProcessRelationChange;
 import com.workflow.changeset.TransitionLogChange;
 import com.workflow.common.Constants;
 import com.workflow.common.NodeIdCodec;
@@ -18,8 +19,11 @@ import com.workflow.common.ShardHash;
 import com.workflow.common.VariableCodec;
 import com.workflow.common.enums.ActionType;
 import com.workflow.common.enums.NodeType;
+import com.workflow.common.enums.ReturnAssigneeMode;
 import com.workflow.common.enums.TaskStatus;
 import com.workflow.common.enums.TransitionMode;
+import com.workflow.definition.model.ExecutionGraphNode;
+import com.workflow.runtime.node.RuntimeExecutionOverrides;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.definition.model.CompiledDefinition;
@@ -132,8 +136,14 @@ public class KernelCommandSubmitter implements CommandSubmitter {
      */
     private InstanceFlagMapper instanceFlagMapper;
     private RecallRecordStore recallRecordStore;
+    private RuntimeOverrideLoader runtimeOverrideLoader;
     private LongSupplier recallRecordIdGenerator = new AtomicLong(1L)::incrementAndGet;
     private final AtomicLong scopeTransitionSeq = new AtomicLong();
+
+    /** 方法说明：注入动态指派与退回路由运行时覆盖加载器。 */
+    public void setRuntimeOverrideLoader(RuntimeOverrideLoader runtimeOverrideLoader) {
+        this.runtimeOverrideLoader = runtimeOverrideLoader;
+    }
 
     /**
      * 方法说明：注入动作级撤回台账存储（热路径随 ChangeSet 发布，零额外 DB I/O）。
@@ -346,6 +356,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         this.permissionPolicy = permissionPolicy;
     }
 
+    /** 方法说明：提交外部命令；配置分片执行器时按实例分片串行提交并等待结果，否则直接执行。 */
     @Override
     public boolean submit(Command command) {
         if (serialShardExecutor != null) {
@@ -370,7 +381,8 @@ public class KernelCommandSubmitter implements CommandSubmitter {
      * <p>五段式（每段一个私有方法，单点理解/排障）：
      * ① {@link #validateCommand} 权限与背压；
      * ② {@link #loadCommandContext} + {@link #loadAndValidateNodeState} 路由与任务归属校验；
-     * ③ {@link #prepareResumeContext} + kernel.schedule 调度；
+     * ③ {@link #prepareCommandVariables} + kernel.schedule 调度（{@code SUB_PROCESS_RESUME} 先经
+     *    {@link #submitSubProcessResume} 严格校验关系与父 Token）；
      * ④ {@link #postScheduleProcessing} 变更收口（快照/子流程/终态事件）；
      * ⑤ {@link #commitChangeSet} + {@link #persistAndPublish} 持久化与内存态发布。</p>
      */
@@ -384,22 +396,102 @@ public class KernelCommandSubmitter implements CommandSubmitter {
 
         Long instanceId = command.getInstanceId();
         int shardKey = computeShardKey(instanceId);
+        // 子流程恢复是内部回调命令：必须走严格 Token 归属校验与过期短路，绝不按节点模糊匹配或回退任意 Token。
+        if (command.getAction() == ActionType.SUB_PROCESS_RESUME) {
+            return submitSubProcessResume(command, instanceId, shardKey, commandStarted);
+        }
         //实例视图 + 目标 Token + 过期校验
         CommandContext context = loadCommandContext(command, instanceId);
         //节点状态水合 + 任务归属
         context.nodeState = loadAndValidateNodeState(command, instanceId, context.token);
         //子流程退回父流程的打标
         applyParentReturnTargetIfNeeded(command, instanceId, context.token);
-        //子流程恢复决策 + 变量帧
-        prepareResumeContext(command, instanceId, context);
-        //Token + NodeState + 命令 + 变量 + 编译制品
+        //命令变量帧（含子流程回写叠加）
+        prepareCommandVariables(command, instanceId, context);
+        return executeScheduledCommand(command, instanceId, shardKey, context, commandStarted);
+    }
+
+    /**
+     * 方法说明：处理子流程完成后的恢复命令（SUB_PROCESS_RESUME）。
+     *
+     * <p>核心约束：只允许恢复“关系绑定的父 Token 仍停在对应子流程节点上”的合法回调。
+     * 关系已终态/已取消的重复回调直接忽略；关系缺失由协调器安排重试；父 Token 已离开、已终态或
+     * 绑定错位时仅收敛关系终态，绝不调度当前 Token——否则当前 Token 若停在并行网关会再次 FORK 扇出。</p>
+     */
+    private boolean submitSubProcessResume(Command command, Long instanceId, int shardKey, long commandStarted) {
+        if (subProcessCoordinator == null) {
+            log.warn("未注入子流程协调器，忽略恢复命令 commandId={} instanceId={}",
+                    command.getCommandId(), instanceId);
+            return true;
+        }
+        // ① 载入实例视图；父实例已终态或墓碑化时内部恢复回调幂等忽略，不产生新副作用
+        WorkflowInstanceView instanceView = null;
+        if (workflowInstanceRepository != null
+                && (nodeStateContainerManager == null || nodeStateContainerManager.status(instanceId).isEmpty())) {
+            instanceView = workflowInstanceRepository.findById(instanceId).orElse(null);
+        }
+        if (isInstanceTerminalOrTombstoned(instanceId, instanceView)) {
+            log.debug("忽略父流程已终态/墓碑化的子流程恢复命令 commandId={} instanceId={} childInstanceId={}",
+                    command.getCommandId(), instanceId, command.getExtra().get(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID));
+            return true;
+        }
+        instanceView = resolveInstanceViewForSubProcess(instanceId, instanceView);
+        // ② 只读计算恢复决策：关系缺失时协调器内部安排延迟重试；重复/取消/撤回/抑制回调返回空决策
+        SubProcessCoordinator.ResumeDecision decision = subProcessCoordinator.prepareResume(command, instanceView);
+        SubProcessRelationChange terminal = decision.terminalRelation();
+        if (terminal == null) {
+            log.debug("子流程恢复命令无需调度父流程 commandId={} instanceId={} childInstanceId={}",
+                    command.getCommandId(), instanceId,
+                    command.getExtra().get(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID));
+            return true;
+        }
+        // ③ 严格按关系绑定的 parentTokenId 定位父 Token，并校验 Token 仍等待在该子流程节点
+        ExecutionToken token = resolveResumeParentToken(instanceId, command, terminal);
+        if (!isWaitingAtResumeNode(token, terminal)) {
+            log.debug("忽略过期/错位子流程恢复命令，仅收敛关系终态 commandId={} instanceId={} childInstanceId={} "
+                            + "relationTokenId={} commandTokenId={} tokenNode={} expectedNodeId={}",
+                    command.getCommandId(), instanceId, terminal.childInstanceId(), terminal.parentTokenId(),
+                    command.getTokenId(), token == null ? null : token.currentNodeKey(), terminal.parentNodeId());
+            persistRelationOnly(command, instanceId, shardKey, decision, commandStarted);
+            return true;
+        }
+        // 关系与父 Token 校验通过后，以关系记录为唯一事实源校正命令路由字段，避免错误 tokenId/nodeId 导致混合状态派发
+        if (command.getTokenId() == null || command.getTokenId() != token.tokenId()) {
+            command.setTokenId(token.tokenId());
+        }
+        if (command.getNodeId() == null || !Objects.equals(command.getNodeId(), terminal.parentNodeId())) {
+            log.warn("子流程恢复命令 nodeId 与关系绑定不一致，已按关系校准 commandId={} oldNodeId={} relationNodeId={}",
+                    command.getCommandId(), command.getNodeId(), terminal.parentNodeId());
+            command.setNodeId(terminal.parentNodeId());
+        }
+        // ④ 合法恢复：构造调度上下文并由 Kernel 原子推进父 Token（含回写变量、关系终态、兄弟取消）
+        CommandContext context = new CommandContext(instanceView, token);
+        context.resumeDecision = decision;
+        context.nodeState = loadAndValidateNodeState(command, instanceId, token);
+        command.getExtra().put(SubProcessCoordinator.EXTRA_MOVE_TO,
+                decision.moveTo() == null ? "" : decision.moveTo());
+        command.getExtra().put(SubProcessCoordinator.EXTRA_TERMINATE_PARENT, decision.terminateParent());
+        prepareCommandVariables(command, instanceId, context);
+        return executeScheduledCommand(command, instanceId, shardKey, context, commandStarted);
+    }
+
+    /**
+     * 方法说明：已通过恢复归属校验后执行节点调度、后置编排、持久化发布与兄弟取消（普通命令/恢复命令共用）。
+     */
+    private boolean executeScheduledCommand(Command command, Long instanceId, int shardKey,
+                                            CommandContext context, long commandStarted) {
+        //Token + NodeState + 命令 + 变量 + 编译制品 + 动态覆盖上下文
+        CompiledDefinition compiledDef = resolveCompiledDefinition(instanceId, context.token);
+        RuntimeExecutionOverrides overrides = buildExecutionOverrides(
+                command, instanceId, context.token, compiledDef, context.instanceView, false);
         NodeExecutionCommand nodeCommand = new NodeExecutionCommand(
                 context.token,
                 context.nodeState,
                 List.of(command),
                 context.commandVariables,
-                resolveCompiledDefinition(instanceId, context.token),
-                resolveNodeDefinitionProvider(instanceId, context.token));
+                compiledDef,
+                resolveNodeDefinitionProvider(instanceId, context.token),
+                overrides);
         // 命令可能产生 MOVE/FORK/SUB_PROCESS 信号；必须使用完整 schedule 继续自动流转，
         // 不能只 dispatch 当前审批节点后把后续节点留在内存信号里。
         // 流转模式决定调度边界：SYNC=整条自动链随命令原子跑完；ASYNC=只跑节点决策，
@@ -422,6 +514,15 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         launchChildrenIfAny(context.pendingSubProcessLaunches);
         // L1 / WriteBuffer / 内存发布
         persistAndPublish(command, instanceId, shardKey, context, result, changeSet, lsn, mode);
+        // 父流程 WAL 已确认且关系 CANCELED 已发布：异步递归取消剩余未完成兄弟子流程（避免同分片自死锁）
+        if (subProcessCoordinator != null && context.resumeDecision != null
+                && !context.resumeDecision.siblingChildIdsToCancel().isEmpty()) {
+            String reason = context.resumeDecision.terminateParent()
+                    ? "子流程异常触发父流程终止，系统自动取消剩余未完成子流程"
+                    : "主流程子流程节点已达标放行，系统自动取消剩余未完成子流程";
+            subProcessCoordinator.cancelSiblingChildren(
+                    context.resumeDecision.siblingChildIdsToCancel(), instanceId, reason);
+        }
 
         metrics.commandLatency(instanceId, shardKey, System.nanoTime() - commandStarted);
         log.debug("Kernel 命令调度完成 commandId={} instanceId={} shardKey={} currentNode={} lsn={} "
@@ -432,8 +533,173 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     }
 
     /**
-     * 命令执行上下文：跨阶段共享的可变状态（避免把十余个局部变量串行传递）。
+     * 方法说明：父 Flow 实例已终态或进入墓碑态时返回 true（内部恢复回调据此幂等短路）。
      */
+    private boolean isInstanceTerminalOrTombstoned(Long instanceId, WorkflowInstanceView instanceView) {
+        if (writeBuffer != null && writeBuffer.isTombstoned(instanceId)) {
+            return true;
+        }
+        if (nodeStateContainerManager != null
+                && nodeStateContainerManager.status(instanceId).map(this::isTerminalStatus).orElse(false)) {
+            return true;
+        }
+        if (pendingChangeStore != null) {
+            String pendingStatus = pendingChangeStore.getAll(instanceId).reversed().stream()
+                    .map(ChangeSet::getInstanceStatusChange)
+                    .filter(Objects::nonNull)
+                    .map(InstanceStatusChange::newStatus)
+                    .findFirst().orElse(null);
+            if (isTerminalStatus(pendingStatus)) {
+                return true;
+            }
+        }
+        return instanceView != null && isTerminalStatus(instanceView.status());
+    }
+
+    /**
+     * 方法说明：严格按关系绑定的 parentTokenId 读取父 Token（L1 缓存 → 未落库快照 → DB 精确 ID 查询），
+     * 绝不回退实例首个 Token 或按节点近似匹配；关系缺失 parentTokenId 时才使用命令携带的 tokenId。
+     */
+    private ExecutionToken resolveResumeParentToken(Long instanceId, Command command,
+                                                    SubProcessRelationChange terminal) {
+        Long relationTokenId = terminal.parentTokenId();
+        Long expectedTokenId = relationTokenId != null && relationTokenId > 0
+                ? relationTokenId : command.getTokenId();
+        if (expectedTokenId == null || expectedTokenId <= 0) {
+            return null;
+        }
+        if (command.getTokenId() != null && relationTokenId != null
+                && !Objects.equals(command.getTokenId(), relationTokenId)) {
+            log.warn("子流程恢复命令 tokenId 与关系绑定不一致，改按关系父 Token 精确校验 commandId={} instanceId={} "
+                            + "commandTokenId={} relationTokenId={}",
+                    command.getCommandId(), instanceId, command.getTokenId(), relationTokenId);
+        }
+        return loadTokenStrict(instanceId, expectedTokenId);
+    }
+
+    /**
+     * 方法说明：判断 Token 是否仍以可恢复状态停留在关系对应的子流程节点上。
+     */
+    private boolean isWaitingAtResumeNode(ExecutionToken token, SubProcessRelationChange terminal) {
+        if (token == null || token.currentNodeKey() == null) {
+            return false;
+        }
+        if (token.tokenState() != TokenState.WAITING && token.tokenState() != TokenState.ACTIVE) {
+            return false;
+        }
+        if (terminal.parentTokenId() != null && token.tokenId() != terminal.parentTokenId()) {
+            return false;
+        }
+        if (terminal.parentNodeDefKey() != null && !terminal.parentNodeDefKey().isBlank()
+                && !terminal.parentNodeDefKey().equals(token.currentNodeKey())) {
+            return false;
+        }
+        long actualNodeId = nodeIdFor(token.tokenId(), token.currentNodeKey());
+        return Objects.equals(actualNodeId, terminal.parentNodeId());
+    }
+
+    /**
+     * 方法说明：过期恢复只持久化关系终态与待取消兄弟关系并异步取消兄弟子实例（不改 Token、不回写变量、
+     * 不调度节点），供后续回调/恢复扫描幂等收敛。
+     */
+    private void persistRelationOnly(Command command, Long instanceId, int shardKey,
+                                     SubProcessCoordinator.ResumeDecision decision, long commandStarted) {
+        SubProcessRelationChange terminal = decision.terminalRelation();
+        ChangeSet changeSet = new ChangeSet();
+        changeSet.setInstanceId(instanceId);
+        changeSet.setNodeId(terminal.parentNodeId());
+        changeSet.addSubProcessRelationChange(terminal);
+        for (SubProcessRelationChange canceledSibling : decision.canceledSiblingRelations()) {
+            changeSet.addSubProcessRelationChange(canceledSibling);
+        }
+        CommandContext context = new CommandContext(null, null);
+        long lsn = commitChangeSet(command, instanceId, context, changeSet, commandStarted);
+        if (pendingChangeStore != null) {
+            pendingChangeStore.update(instanceId, changeSet);
+        }
+        if (!context.durablePipelineSubmitted && writeBuffer != null) {
+            WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);
+            if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {
+                log.warn("WriteBuffer 队列已满，关系终态 ChangeSet 保留在 WAL 等待重放 instanceId={} lsn={}",
+                        instanceId, lsn);
+            }
+        }
+        if (subProcessCoordinator != null && !decision.siblingChildIdsToCancel().isEmpty()) {
+            subProcessCoordinator.cancelSiblingChildren(
+                    decision.siblingChildIdsToCancel(), instanceId,
+                    "主流程子流程节点已完成恢复，系统自动取消剩余未完成子流程");
+        }
+        if (context.walOrDurableSubmitted) {
+            metrics.requestPostWal(System.nanoTime() - context.durableAckNanos);
+        }
+        metrics.commandLatency(instanceId, shardKey, System.nanoTime() - commandStarted);
+        log.debug("过期子流程恢复已仅收敛关系终态 commandId={} instanceId={} childInstanceId={} lsn={}",
+                command.getCommandId(), instanceId, terminal.childInstanceId(), lsn);
+    }
+
+    /**
+     * 方法说明：按精确 tokenId 查询 Token：L1 缓存 → PendingChangeStore 最新快照 → DB findById/实例内精确匹配。
+     */
+    private ExecutionToken loadTokenStrict(Long instanceId, long tokenId) {
+        if (executionTokenCache != null) {
+            Optional<ExecutionToken> cached = executionTokenCache.get(tokenId);
+            if (cached.isPresent() && cached.get().tokenId() == tokenId) {
+                return cached.get();
+            }
+        }
+        // 按 LSN 逆序读取未刷盘 Token 快照，保证返回最新版本
+        if (pendingChangeStore != null) {
+            List<ChangeSet> pending = pendingChangeStore.getAll(instanceId);
+            for (int i = pending.size() - 1; i >= 0; i--) {
+                List<ExecutionToken> snapshots = pending.get(i).getTokenSnapshots();
+                for (int j = snapshots.size() - 1; j >= 0; j--) {
+                    ExecutionToken snapshot = snapshots.get(j);
+                    if (snapshot.tokenId() == tokenId) {
+                        return snapshot;
+                    }
+                }
+            }
+        }
+        if (executionTokenRepository != null) {
+            Optional<StoredExecutionToken> stored = executionTokenRepository.findById(tokenId);
+            if (stored.isPresent()) {
+                StoredExecutionToken entry = stored.get();
+                if (entry.instanceId() == null || Objects.equals(entry.instanceId(), instanceId)) {
+                    ExecutionToken token = entry.token();
+                    // DB 命中后回填 L1 缓存，兼容仅支持按实例查询的仓库
+                    if (executionTokenCache != null) {
+                        executionTokenCache.put(token.tokenId(), token);
+                    }
+                    return token;
+                }
+            }
+            // 兼容未实现 findById 或仅按实例返回的仓库实现：仅在实例内按 tokenId 精确命中
+            for (StoredExecutionToken entry : executionTokenRepository.findByInstanceId(instanceId)) {
+                if (entry.token().tokenId() == tokenId) {
+                    return entry.token();
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 方法说明：命令变量帧解析——回写变量叠加进变量帧，保证恢复链下一节点立即可见。
+     */
+    private void prepareCommandVariables(Command command, Long instanceId, CommandContext context) {
+        boolean needVariables = needsVariables(instanceId, context.token, context.instanceView, command)
+                || context.resumeDecision != null;
+        context.commandVariables = needVariables
+                ? resolveVariables(instanceId, context.instanceView, Map.of())
+                : Map.of();
+        context.preWritebackVariables = context.commandVariables;
+        if (context.resumeDecision != null && !context.resumeDecision.writebackVariables().isEmpty()) {
+            // 回写变量叠加进命令变量帧：恢复链上的下一节点（网关/审批）立即看到子流程输出
+            Map<String, Object> merged = new HashMap<>(context.commandVariables);
+            merged.putAll(context.resumeDecision.writebackVariables());
+            context.commandVariables = merged;
+        }
+    }
     private static final class CommandContext {
         private WorkflowInstanceView instanceView;
         private final ExecutionToken token;
@@ -448,6 +714,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         private boolean durablePipelineSubmitted;
         private boolean walOrDurableSubmitted;
 
+        /** 方法说明：保存单次命令执行期间的实例视图与目标 Token 上下文。 */
         private CommandContext(WorkflowInstanceView instanceView, ExecutionToken token) {
             this.instanceView = instanceView;
             this.token = token;
@@ -605,7 +872,60 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 || action == ActionType.TRANSFER
                 || action == ActionType.ADD_SIGN
                 || action == ActionType.REJECT_TO_NODE
-                || action == ActionType.JUMP_TO_NODE;
+                || action == ActionType.JUMP_TO_NODE
+                || action == ActionType.RESUBMIT;
+    }
+
+    /** 方法说明：加载动态指派、退回路由栈、已访问历史节点与退回目标历史审批人。 */
+    private RuntimeExecutionOverrides buildExecutionOverrides(
+            Command command,
+            Long instanceId,
+            ExecutionToken token,
+            CompiledDefinition compiledDef,
+            WorkflowInstanceView instanceView,
+            boolean returningToStartFlag) {
+        if (runtimeOverrideLoader == null) {
+            return RuntimeExecutionOverrides.empty();
+        }
+        RuntimeExecutionOverrides overrides = runtimeOverrideLoader.loadOverrides(
+                instanceId, token.tokenId(), compiledDef, instanceView, returningToStartFlag);
+        // REJECT_TO_NODE 且目标节点采用历史审批人策略时，注入目标节点上一轮通过人
+        if (command != null && command.getAction() == ActionType.REJECT_TO_NODE
+                && compiledDef != null && compiledDef.graph() != null
+                && token.currentNodeKey() != null
+                && !command.getExtra().containsKey(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET)) {
+            ExecutionGraphNode sourceNode = compiledDef.graph().node(token.currentNodeKey()).orElse(null);
+            if (sourceNode != null
+                    && sourceNode.returnPolicy().assigneeMode() == ReturnAssigneeMode.HISTORICAL_APPROVERS) {
+                String targetKey = command.getTargetNodeDefKey();
+                if ((targetKey == null || targetKey.isBlank()) && sourceNode.returnPolicy().hasFixedTarget()) {
+                    targetKey = sourceNode.returnPolicy().fixedTargetNodeKey();
+                }
+                if (targetKey != null && !targetKey.isBlank()
+                        && !targetKey.equals(compiledDef.startNodeKey())) {
+                    List<Long> historical = runtimeOverrideLoader.resolveHistoricalApprovers(
+                            instanceId, token.tokenId(), targetKey.trim());
+                    if (!historical.isEmpty()) {
+                        overrides = overrides.withReturnTargetAssignees(Map.of(targetKey.trim(), historical));
+                    }
+                }
+            }
+        } else if (command == null && compiledDef != null && token.currentNodeKey() != null
+                && !token.currentNodeKey().equals(compiledDef.startNodeKey())) {
+            // ASYNC 续跑激活退回目标节点时，从活跃退回路由还原历史审批人
+            // ASYNC 续跑激活退回目标节点时，同样按活跃退回路由还原 HISTORICAL_APPROVERS
+            RuntimeExecutionOverrides.ActiveReturnRoute activeRoute =
+                    overrides.topReturnRouteFor(token.tokenId(), token.currentNodeKey()).orElse(null);
+            if (activeRoute != null
+                    && activeRoute.assigneeMode() == ReturnAssigneeMode.HISTORICAL_APPROVERS) {
+                List<Long> historical = runtimeOverrideLoader.resolveHistoricalApprovers(
+                        instanceId, token.tokenId(), token.currentNodeKey());
+                if (!historical.isEmpty()) {
+                    overrides = overrides.withReturnTargetAssignees(Map.of(token.currentNodeKey(), historical));
+                }
+            }
+        }
+        return overrides;
     }
 
     /**
@@ -622,45 +942,6 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 instanceId, command.getTargetNodeDefKey(), resolveCompiledDefinition(instanceId, token));
         if (parentTarget != null) {
             command.getExtra().put(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET, parentTarget);
-        }
-    }
-
-    /**
-     * 方法说明：子流程恢复决策与命令变量帧——回写变量叠加进变量帧，保证恢复链下一节点立即可见。
-     */
-    private void prepareResumeContext(Command command, Long instanceId, CommandContext context) {
-        // 子流程恢复命令（内部命令）：调度前由协调器计算父流程去向、异常策略与变量回写（只读），
-        // 关系终态与回写变量在 ChangeSet 边界持久化，保证与父流程恢复同批落库。
-        if (command.getAction() == ActionType.SUB_PROCESS_RESUME && subProcessCoordinator != null) {
-            context.instanceView = resolveInstanceViewForSubProcess(instanceId, context.instanceView);
-            context.resumeDecision = subProcessCoordinator.prepareResume(command, context.instanceView);
-            // 父流程可能已提前恢复（如 ANY 条件）：此时只记录子流程终态，不再移动父 Token，
-            // 调度将落在当前节点上（其他运行时忽略 SUB_PROCESS_RESUME 命令，天然空 ChangeSet）。
-            ExecutionToken token = context.token;
-            boolean stillWaitingAtSubNode = token.currentNodeKey() != null
-                    && nodeIdFor(token.tokenId(), token.currentNodeKey()) == command.getNodeId();
-            command.getExtra().put(SubProcessCoordinator.EXTRA_MOVE_TO,
-                    stillWaitingAtSubNode && context.resumeDecision.moveTo() != null
-                            ? context.resumeDecision.moveTo() : "");
-            command.getExtra().put(SubProcessCoordinator.EXTRA_TERMINATE_PARENT,
-                    stillWaitingAtSubNode && context.resumeDecision.terminateParent());
-            if (!stillWaitingAtSubNode) {
-                context.resumeDecision = new SubProcessCoordinator.ResumeDecision(
-                        context.resumeDecision.terminalRelation(), "", false,
-                        context.resumeDecision.writebackVariables());
-            }
-        }
-        boolean needVariables = needsVariables(instanceId, context.token, context.instanceView, command)
-                || context.resumeDecision != null;
-        context.commandVariables = needVariables
-                ? resolveVariables(instanceId, context.instanceView, Map.of())
-                : Map.of();
-        context.preWritebackVariables = context.commandVariables;
-        if (context.resumeDecision != null && !context.resumeDecision.writebackVariables().isEmpty()) {
-            // 回写变量叠加进命令变量帧：恢复链上的下一节点（网关/审批）立即看到子流程输出
-            Map<String, Object> merged = new HashMap<>(context.commandVariables);
-            merged.putAll(context.resumeDecision.writebackVariables());
-            context.commandVariables = merged;
         }
     }
 
@@ -687,6 +968,9 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             if (context.resumeDecision != null) {
                 if (context.resumeDecision.terminalRelation() != null) {
                     changeSet.addSubProcessRelationChange(context.resumeDecision.terminalRelation());
+                }
+                for (var canceledSibling : context.resumeDecision.canceledSiblingRelations()) {
+                    changeSet.addSubProcessRelationChange(canceledSibling);
                 }
                 final Map<String, Object> parentFrame = context.preWritebackVariables;
                 context.resumeDecision.writebackVariables().forEach((key, value) ->
@@ -722,7 +1006,9 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         }
         // 子流程实例进入终态：发出 SUB_PROCESS_COMPLETED 回调事件（与终态 ChangeSet 同批落库，
         // 事件 Outbox 保证重启后不丢），由监听器把恢复命令投递给父流程分片。
-        if (subProcessCoordinator != null && changeSet.getInstanceStatusChange() != null
+        boolean suppressCompletionEvent = Boolean.TRUE.equals(
+                command.getExtra().get(SubProcessCoordinator.EXTRA_SUPPRESS_COMPLETION_EVENT));
+        if (!suppressCompletionEvent && subProcessCoordinator != null && changeSet.getInstanceStatusChange() != null
                 && isTerminalStatus(changeSet.getInstanceStatusChange().newStatus())) {
             subProcessCoordinator.maybeEmitCompletionEvent(
                     instanceId, changeSet.getInstanceStatusChange().newStatus(), changeSet,
@@ -1043,13 +1329,17 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 ? NodeState.freshInit(instanceId, nodeId, nodeKey, 1)
                 : nodeStateRepository.find(instanceId, nodeId, nodeKey)
                 .orElseGet(() -> NodeState.freshInit(instanceId, nodeId, nodeKey, 1)));
+        CompiledDefinition contDef = resolveCompiledDefinition(instanceId, token);
+        RuntimeExecutionOverrides contOverrides = buildExecutionOverrides(
+                null, instanceId, token, contDef, null, false);
         NodeExecutionCommand nodeCommand = new NodeExecutionCommand(
                 token,
                 nodeState,
                 List.of(),
                 segmentVariables,
-                resolveCompiledDefinition(instanceId, token),
-                resolveNodeDefinitionProvider(instanceId, token));
+                contDef,
+                resolveNodeDefinitionProvider(instanceId, token),
+                contOverrides);
         // ④ 跑自动段：SYNC 语义（dispatch + 自动流转至人点/END）；段内链深耗尽时
         //    内核会把残余位置落成新意图（同 ChangeSet），由后续轮次继续
         KernelResult result = kernel.schedule(nodeCommand);
@@ -1240,7 +1530,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         new RouteInfo(instanceId, task.nodeId(), ownerTokenId));
                 routeIndex.putActiveNode(instanceId, task.nodeId());
                 if (pendingTaskFeed != null) {
-                    pendingTaskFeed.register(task.id(), instanceId, task.assigneeId());
+                    pendingTaskFeed.register(task.id(), instanceId, task.nodeId(), task.assigneeId());
                 }
             });
             // 节点终态回收活动节点：集合只增不减会让实例级命令命中陈旧节点（WF-3101 歧义）
@@ -1259,6 +1549,25 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         if (pendingTaskFeed != null && changeSet != null) {
             // 任务状态变更即从待办源移除（审批/驳回/作废/加签迟到作废），保持待办流实时性
             changeSet.getTaskChanges().forEach(taskChange -> pendingTaskFeed.complete(taskChange.taskId()));
+            // 节点终态（或签/比例签提前达标、驳回、退回、跳审）同步摘除同节点被隐式作废的兄弟待办，
+            // 排除本批刚创建的新任务（防止自环/重新激活误删新待办）
+            java.util.Set<Long> freshTaskIds = new java.util.HashSet<>();
+            for (NewTask nt : changeSet.getNewTasks()) {
+                freshTaskIds.add(nt.id());
+            }
+            for (NodeStatusChange nc : changeSet.getNodeStatusChanges()) {
+                if (nc.newStatus() != null && nc.newStatus().code != 0) {
+                    Long targetNodeId = nc.nodeId() != null ? nc.nodeId() : changeSet.getNodeId();
+                    if (targetNodeId != null && targetNodeId != 0L) {
+                        pendingTaskFeed.removeByNodeId(instanceId, targetNodeId, freshTaskIds);
+                    }
+                }
+            }
+            // 实例进入终态时摘除该实例下全部残留待办登记（防止刷盘后僵尸待办回流）
+            if (changeSet.getInstanceStatusChange() != null
+                    && isTerminalStatus(changeSet.getInstanceStatusChange().newStatus())) {
+                pendingTaskFeed.removeByInstanceId(instanceId);
+            }
         }
         if (nodeStateContainerManager != null) {
             // 自环/节点重新激活场景：同一节点的新周期任务与本轮终止在同一 ChangeSet，
@@ -1400,12 +1709,24 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                     continue;
                 }
                 CompiledDefinition definition = resolveCompiledDefinition(instanceId, token);
-                String nextNode = definition == null ? null
-                        : RouteTableReader.unconditionalTarget(token.currentNodeKey(), definition.routeTable())
-                        .orElse(null);
-                ExecutionToken advanced = nextNode == null || nextNode.isBlank()
-                        ? token.withTokenState(TokenState.COMPLETED)
-                        : token.moveTo(nextNode);
+                // 网关锚点 Token（并行/包容）在其全部子分支完成后本身即收敛终态，
+                // 不得沿出边第一条线重新 moveTo 业务分支，否则会残留 ACTIVE 锚点甚至重放分支。
+                NodeType anchorType = definition == null || definition.graph() == null
+                        ? null
+                        : definition.graph().node(token.currentNodeKey())
+                                .map(com.workflow.definition.model.ExecutionGraphNode::nodeType)
+                                .orElse(null);
+                ExecutionToken advanced;
+                if (anchorType == NodeType.PARALLEL_GATEWAY || anchorType == NodeType.INCLUSIVE_GATEWAY) {
+                    advanced = token.withTokenState(TokenState.COMPLETED);
+                } else {
+                    String nextNode = definition == null ? null
+                            : RouteTableReader.unconditionalTarget(token.currentNodeKey(), definition.routeTable())
+                            .orElse(null);
+                    advanced = nextNode == null || nextNode.isBlank()
+                            ? token.withTokenState(TokenState.COMPLETED)
+                            : token.moveTo(nextNode);
+                }
                 changeSet.addTokenSnapshot(advanced);
                 byId.put(token.tokenId(), advanced);
                 changed = true;
@@ -1475,6 +1796,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         }
     }
 
+    /** 方法说明：判断流程定义是否包含可能依赖条件求值的排他或包容网关，定义缺失时保守返回 true。 */
     private static boolean hasConditionalGateway(CompiledDefinition definition) {
         if (definition.graph() == null) {
             return true;
@@ -1484,6 +1806,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         || node.nodeType() == NodeType.INCLUSIVE_GATEWAY);
     }
 
+    /** 方法说明：判断流程定义是否存在并行网关、子流程、多实例或多出线节点等可派生多 Token 的结构。 */
     private static boolean canHaveMultipleTokens(CompiledDefinition definition) {
         if (definition == null || definition.graph() == null) {
             return true;
@@ -1678,6 +2001,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         ScopeCompletion completion = initialCompletion;
         ExecutionToken lastParent = null;
         int depth = 0;
+        // 逐层向上推进父 Scope，最多循环 16 层防止异常嵌套导致无限递归
         while (completion != null && depth++ < 16) {
             long parentTokenId = completion.parentTokenId();
             ExecutionToken parent = byId.get(parentTokenId);
@@ -1692,6 +2016,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             if (parent == null) {
                 throw new IllegalStateException("父 Scope 不存在 parentTokenId=" + parentTokenId);
             }
+            // 从父 Token 子列表中移除已完成子 Token，并检查是否仍有活动兄弟
             long completedChildId = completion.tokenId();
             List<Long> remaining = parent.childTokenIds().stream()
                     .filter(childId -> childId != completedChildId)
@@ -1707,16 +2032,19 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 }
             }
             ExecutionToken updatedParent = parent.withChildren(remaining);
+            // 仍有活跃兄弟时仅更新父 Token 子列表并停止向上推进
             if (hasActiveChild) {
                 changeSet.addTokenSnapshot(updatedParent);
                 byId.put(updatedParent.tokenId(), updatedParent);
                 lastParent = updatedParent;
                 break;
             }
+            // 所有兄弟完成后沿父节点无条件出线自动推进，并递归调度下游节点
             CompiledDefinition definition = resolveCompiledDefinition(instanceId, updatedParent);
             String fromNodeKey = updatedParent.currentNodeKey();
             String nextNode = definition == null || fromNodeKey == null ? null
                     : RouteTableReader.unconditionalTarget(fromNodeKey, definition.routeTable()).orElse(null);
+            // 无后续出线时父 Token 进入 COMPLETED，并结束向上推进
             if (nextNode == null || nextNode.isBlank()) {
                 updatedParent = updatedParent.withTokenState(TokenState.COMPLETED);
                 changeSet.addTokenSnapshot(updatedParent);
@@ -1741,14 +2069,18 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             NodeState nextState = NodeState.freshInit(instanceId, nextNodeId, nextNode, 0);
             Map<String, Object> latestVariables = resolveVariables(
                     instanceId, instanceView, changeSet.getFormVarChanges());
+            RuntimeExecutionOverrides parentOverrides = buildExecutionOverrides(
+                    null, instanceId, movedParent, definition, instanceView, false);
             NodeExecutionCommand parentCommand = new NodeExecutionCommand(
                     movedParent,
                     nextState,
                     List.of(),
                     latestVariables,
                     definition,
-                    resolveNodeDefinitionProvider(instanceId, movedParent));
+                    resolveNodeDefinitionProvider(instanceId, movedParent),
+                    parentOverrides);
             TransitionMode parentMode = mode != null ? mode : resolveTransitionMode(parentCommand);
+            // 合并下游调度产生的 ChangeSet 与 Token 快照，继续处理新的 ScopeCompletion
             KernelResult parentResult = kernel.schedule(parentCommand, parentMode);
             changeSet.merge(parentResult.changeSet());
             parentResult.changeSet().getTokenSnapshots().forEach(snap -> byId.put(snap.tokenId(), snap));
@@ -1784,6 +2116,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         }
     }
 
+    /** 方法说明：按子 Token ID 从当前映射或 L1 缓存解析子 Token，缺失时返回 null。 */
     private ExecutionToken resolveChildToken(Long childId, Map<Long, ExecutionToken> byId) {
         if (childId == null) {
             return null;
@@ -1847,9 +2180,11 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             NodeState gwState =
                     NodeState.freshInit(instanceId, nodeId, nodeKey, 0);
             try {
+                RuntimeExecutionOverrides gwOverrides = buildExecutionOverrides(
+                        null, instanceId, candidate, def, null, false);
                 KernelResult gwResult = kernel.schedule(new NodeExecutionCommand(
                         candidate, gwState, List.of(), latestVariables, def,
-                        resolveNodeDefinitionProvider(instanceId, candidate)));
+                        resolveNodeDefinitionProvider(instanceId, candidate), gwOverrides));
                 if (gwResult.changeSet().getInstanceStatusChange() != null) {
                     gwResult.changeSet().setInstanceStatusChange(null);
                 }
@@ -1882,6 +2217,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         return resolveVariables(instanceId, null, Map.of());
     }
 
+    /** 方法说明：组装变量帧入口，委托给带实例视图的重载以便复用未刷盘变更叠加逻辑。 */
     private Map<String, Object> resolveVariables(Long instanceId, Map<String, FormVariableChange> pendingChanges) {
         return resolveVariables(instanceId, null, pendingChanges);
     }
@@ -1911,6 +2247,10 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         || node.nodeType() == NodeType.SUBPROCESS);
     }
 
+    /**
+     * 方法说明：按启动基线、持久化表单变量、未刷盘 ChangeSet 增量顺序组装命令变量帧，
+     * 并借助正负缓存减少重复查询。
+     */
     private Map<String, Object> resolveVariables(Long instanceId, WorkflowInstanceView instanceView,
                                                  Map<String, FormVariableChange> pendingChanges) {
         Map<String, Object> variables = new HashMap<>();
@@ -2151,6 +2491,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         if (recallRecordStore == null || changeSet == null || context == null || context.token == null) {
             return;
         }
+        // 仅采集可撤回用户动作与子流程恢复动作，且需本次产生实际业务变更
         boolean isUserAction = ActionRecallRecord.isRecallableUserAction(command.getAction())
                 && command.getTaskId() != null;
         boolean isSubProcessResume = command.getAction() == ActionType.SUB_PROCESS_RESUME
@@ -2166,11 +2507,18 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 && context.pendingSubProcessLaunches.isEmpty()) {
             return;
         }
-        String sourceNodeDefKey = context.token.currentNodeKey();
+        String sourceNodeDefKey = isSubProcessResume
+                ? context.resumeDecision.terminalRelation().parentNodeDefKey()
+                : context.token.currentNodeKey();
+        if (sourceNodeDefKey == null || sourceNodeDefKey.isBlank()) {
+            sourceNodeDefKey = context.token.currentNodeKey();
+        }
+        // 解析动作发生的源节点 key 与节点 ID
         long sourceNodeId = isSubProcessResume
                 ? context.resumeDecision.terminalRelation().parentNodeId()
                 : (command.getNodeId() != null ? command.getNodeId() : nodeIdFor(context.token.tokenId(), sourceNodeDefKey));
 
+        // 汇总本命令后的 Token 快照，确定动作后节点/状态及分叉子 Token
         Map<Long, ExecutionToken> finalTokensById = new LinkedHashMap<>();
         for (ExecutionToken snapshot : changeSet.getTokenSnapshots()) {
             finalTokensById.put(snapshot.tokenId(), snapshot);
@@ -2190,6 +2538,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             }
         });
 
+        // 固化任务状态迁移、派生任务、变量快照、启动子流程与分叉 Token 快照，供后续撤回还原
         List<ActionRecallRecord.TaskTransition> taskTransitions = isSubProcessResume
                 ? List.of()
                 : changeSet.getTaskChanges().stream()
@@ -2231,6 +2580,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         .map(a -> new ActionRecallRecord.JoinArrivalSnapshot(a.joinNodeKey(), a.tokenId()))
                         .toList()
                         : List.of();
+        // 存在 Join 移除、激活意图、父 Scope 推进、他分支变更或不可逆自动节点时标记为不可撤回
         boolean hasIrreversibleSideEffect = !changeSet.getJoinArrivalRemovals().isEmpty()
                 || !changeSet.getActivationIntents().isEmpty()
                 || context.completedParent != null
@@ -2243,10 +2593,9 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         Long operatorId = isSubProcessResume
                 ? 0L
                 : (command.getOperatorId() == null ? 0L : command.getOperatorId());
-        String beforeTokenState = isSubProcessResume
-                ? TokenState.WAITING.name()
-                : context.token.tokenState().name();
+        String beforeTokenState = context.token.tokenState().name();
 
+        // 以 ACTIVE 状态写入可撤回台账，随同一 WAL 确认后由内存索引发布
         changeSet.addActionRecallRecord(new ActionRecallRecord(
                 recallRecordIdGenerator.getAsLong(),
                 instanceId,
@@ -2275,6 +2624,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 LocalDateTime.now()));
     }
 
+    /** 方法说明：判断流转轨迹的起点或终点是否涉及不可逆自动节点（服务任务、脚本、定时器）。 */
     private static boolean containsIrreversibleAutoNode(CompiledDefinition def,
                                                         List<TransitionLogChange> transitions) {
         if (def == null || def.graph() == null || transitions == null || transitions.isEmpty()) {
@@ -2289,6 +2639,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         return false;
     }
 
+    /** 方法说明：判断指定节点 key 在编译定义中是否为不可逆自动节点类型。 */
     private static boolean isIrreversibleNodeType(CompiledDefinition def, String nodeKey) {
         if (nodeKey == null || nodeKey.isBlank()) {
             return false;
@@ -2493,6 +2844,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         ChangeSet changeSet = req.changeSet();
         changeSet.setInstanceId(instanceId);
 
+        // 复用统一命令提交流程获取 WAL LSN 并写入 ChangeSet
         CommandContext dummyCtx = new CommandContext(null, req.updatedTokens().isEmpty()
                 ? null : req.updatedTokens().getFirst());
         Command dummyCmd = new Command();
@@ -2505,6 +2857,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             formVariablePresenceCache.put(instanceId, Boolean.TRUE);
         }
 
+        // 非延迟持久化路径直接落 Token 仓库；延迟路径由异步管线处理
         boolean executionPersistenceDeferred = dummyCtx.durablePipelineSubmitted || (walDispatcher != null
                 && writeBuffer != null
                 && executionTokenCache != null);
@@ -2513,6 +2866,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 persistFork(instanceId, lsn, token);
             }
         }
+        // 先更新 L1 Token 缓存与待刷盘缓存，保证后续查询看到撤回结果
         if (executionTokenCache != null) {
             for (ExecutionToken token : changeSet.getTokenSnapshots()) {
                 executionTokenCache.put(token);
@@ -2528,6 +2882,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         if (pendingChangeStore != null) {
             pendingChangeStore.update(instanceId, changeSet);
         }
+        // 同步撤回台账内存索引：已撤回标记 + 激活/恢复记录
         if (recallRecordStore != null) {
             if (!changeSet.getRecalledRecordIds().isEmpty()) {
                 recallRecordStore.markRecalledInMemory(changeSet.getRecalledRecordIds());
@@ -2553,6 +2908,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         instanceId, lsn);
             }
         }
+        // 发布节点状态与实例状态到 Holder，并按需淘汰实例快照
         if (nodeStateContainerManager != null) {
             for (NodeState ns : req.updatedNodeStates()) {
                 nodeStateContainerManager.publish(ns, lsn);
@@ -2564,6 +2920,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 nodeStateContainerManager.evict(instanceId);
             }
         }
+        // 清理已作废节点路由并恢复待办任务路由与活跃节点
         if (routeIndex != null) {
             for (Long voidedNodeId : req.voidedNodeIds()) {
                 routeIndex.removeActiveNode(instanceId, voidedNodeId);
@@ -2577,12 +2934,13 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 routeIndex.clearActiveNodes(instanceId);
             }
         }
+        // 完成已作废待办流并重新登记恢复的待办任务
         if (pendingTaskFeed != null) {
             for (Long voidedTaskId : req.voidedTaskIds()) {
                 pendingTaskFeed.complete(voidedTaskId);
             }
             for (RecallCommitRequest.RestoredTaskInfo restored : req.restoredPendingTasks()) {
-                pendingTaskFeed.register(restored.taskId(), instanceId, restored.assigneeId());
+                pendingTaskFeed.register(restored.taskId(), instanceId, restored.nodeId(), restored.assigneeId());
             }
         }
         return lsn;

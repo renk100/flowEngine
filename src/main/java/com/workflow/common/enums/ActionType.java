@@ -12,6 +12,8 @@ public enum ActionType {
     TIMEOUT_TRIGGER,
     AUTO_ACTIVATE,
     WITHDRAW,
+    /** 退回至开始节点后，发起人重新提交以继续流转（可携带更新后的流程变量）。 */
+    RESUBMIT,
     /** 任务/动作级撤回（取回）：仅当下游尚未产生后续动作时可逆回退（含子流程回滚/复活）。 */
     RECALL,
     /** 内部命令：子流程实例完成后回调父流程，由事件监听器提交。 */

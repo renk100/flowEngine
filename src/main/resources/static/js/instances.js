@@ -169,7 +169,7 @@ async function refreshTargeted(view, defs, ctx = {}) {
 
 async function loadInstance(id, { refreshList = true } = {}) {
   instanceId = String(id);
-  const [detail, current, tasks, auditLogs, records, variables, subProcesses, parent] = await Promise.all([
+  const [detail, current, tasks, auditLogs, records, variables, subProcesses, parent, graphPreview] = await Promise.all([
     get('/api/v1/instances/' + instanceId),
     safeGet('/api/v1/instances/' + instanceId + '/current-nodes', []),
     safeGet('/api/v1/instances/' + instanceId + '/tasks?includeSubProcess=' + includeSubTasks, []),
@@ -178,6 +178,7 @@ async function loadInstance(id, { refreshList = true } = {}) {
     safeGet('/api/v1/instances/' + instanceId + '/variables', {}),
     safeGet('/api/v1/instances/' + instanceId + '/sub-processes', []),
     safeGet('/api/v1/instances/' + instanceId + '/parent', null),
+    safeGet('/api/v1/instances/' + instanceId + '/graph-preview', null),
   ]);
   const definition = await loadDefinition(detail.processDefId).catch(() => null);
   const parentDefinition = parent?.processDefId ? await loadDefinition(parent.processDefId).catch(() => null) : null;
@@ -203,6 +204,7 @@ async function loadInstance(id, { refreshList = true } = {}) {
     variables: variables && typeof variables === 'object' ? variables : {},
     subProcesses: enrichedChildren,
     parent,
+    graphPreview,
     definition,
     parentDefinition,
   };
@@ -260,8 +262,8 @@ function updateInstanceList(view, defs) {
 
 function renderPage(view, defs) {
   if (diagram) { diagram.destroy(); diagram = null; }
-  const defOptions = defs.filter((d) => Number(d.status) !== 0).map((d) =>
-    `<option value="${esc(d.id)}" ${String(defId) === String(d.id) ? 'selected' : ''}>${esc(defOptionLabel(d))}</option>`).join('');
+  const defOptions = defs.filter((d) => Number(d.status) !== 2).map((d) =>
+    `<option value="${esc(d.id)}" ${String(defId) === String(d.id) ? 'selected' : ''}>${esc(defOptionLabel(d))}${Number(d.status) === 1 ? '' : '（已停用）'}</option>`).join('');
   const filtered = filteredInstances();
   view.innerHTML = `
     <div class="instances-layout">
@@ -488,7 +490,7 @@ function renderSubprocessTab() {
   if (!data.subProcesses.length) return '<div class="empty-inline">暂无子流程关系</div>';
   return `<div class="subprocess-grid">${data.subProcesses.map((child) => `
     <article class="subprocess-card">
-      <div class="subprocess-head"><span class="pill ${child.status === 'COMPLETED' ? 'ok' : child.status === 'RECALLED' ? 'muted' : 'running'}">${esc(child.status)}</span>
+      <div class="subprocess-head"><span class="pill ${child.status === 'COMPLETED' ? 'ok' : (child.status === 'RECALLED' || child.status === 'CANCELED') ? 'muted' : 'running'}">${esc(child.status)}</span>
         <span class="pill muted">${esc(child.mode || 'INSTANCE')}</span></div>
       <strong>${esc(child.childProcessKey || child.childProcessDefId)}</strong>
       <p>${child.childInstanceId ? `<span class="id-link-group"><span>子实例</span> ${idChip(child.childInstanceId, { compact: true })}</span>` : `内联片段 · ${esc(child.currentNodeKey || '')}`}</p>
@@ -535,26 +537,185 @@ function bindDetail(detailHost, view, defs) {
       onOpenInstance: (childId) => openInstance(childId, view, defs),
     });
   }
-  if (tab === 'graph') mountRuntimeGraph(detailHost);
+  if (tab === 'graph') mountRuntimeGraph(detailHost, view, defs);
 }
 
-function mountRuntimeGraph(view) {
-  const host = view.querySelector('#runtime-graph');
+const STATE_LABEL = {
+  ACTIVE: { text: '在途', cls: 'running' },
+  WAITING: { text: '等待中', cls: 'todo' },
+  COMPLETED: { text: '已完成', cls: 'ok' },
+  PREDICTED: { text: '预计到达', cls: 'muted' },
+  UNSTARTED: { text: '未开始', cls: 'muted' },
+};
+
+const SOURCE_LABEL = {
+  DESIGNATION: '动态指派',
+  RETURN_ORIGINAL: '原审批人',
+  STATIC_CONFIG: '节点配置',
+  DYNAMIC_UNKNOWN: '待指派/动态',
+  DIRECT_RETURN: '退回直送',
+  GATEWAY_DESIGNATION: '网关指派',
+  CONDITION_EVAL: '变量条件',
+  DEFAULT_EDGE: '默认分支',
+  PARALLEL_ALL: '并行全部',
+  STATIC_EDGE: '顺序连线',
+  UNKNOWN: '暂无法预测',
+};
+
+const STRATEGY_LABEL = {
+  OR_SIGN: '或签',
+  COUNTERSIGN: '会签',
+  PERCENTAGE: '比例签',
+};
+
+function renderNodePopoverHtml(node, ctx) {
+  const pNode = ctx.previewNode || null;
+  const visual = ctx.visualState || 'UNSTARTED';
+  const stMeta = STATE_LABEL[visual] || STATE_LABEL.UNSTARTED;
+  const nodeType = pNode?.nodeType || node.type || 'APPROVAL';
+  const header = `
+    <div class="popover-head">
+      <span class="node-color" style="background:${nodeType === 'SUBPROCESS' ? '#0891b2' : '#2563eb'}"></span>
+      <div class="popover-title">
+        <strong>${esc(node.name || node.key)}</strong>
+        <small>${esc(node.key)} · ${esc(nodeType)}</small>
+      </div>
+      <span class="pill ${stMeta.cls}">${esc(stMeta.text)}</span>
+      <button type="button" class="icon-btn" data-popover-close title="关闭">${icon('close')}</button>
+    </div>`;
+
+  // ① 子流程节点悬浮框：展示完成策略、进度、全部子实例（含阻塞等待标记与各子实例当前处理人）
+  if (nodeType === 'SUBPROCESS') {
+    const sub = pNode?.subProcessSummary;
+    if (sub && Array.isArray(sub.children) && sub.children.length) {
+      const condText = sub.completionCondition === 'ANY' ? '任一完成(ANY)'
+        : ((sub.completionCondition === 'M_OF_N' || sub.completionCondition === 'N_OF_M') ? `满 ${sub.requiredCount} 个完成(M_OF_N)` : '全部完成(ALL)');
+      return `${header}
+        <div class="popover-badges">
+          <span class="pill muted">${esc(condText)}</span>
+          <span class="pill ${sub.remainingRequired > 0 ? 'todo' : 'ok'}">完成 ${sub.completedCount}/${sub.totalCount}${sub.remainingRequired > 0 ? ` · 还需等 ${sub.remainingRequired} 个` : ' · 已放行'}</span>
+        </div>
+        <div class="popover-section">
+          <div class="popover-section-title"><span>子流程实例列表（${sub.children.length}）</span></div>
+          <div class="popover-sub-list">${sub.children.map((child) => {
+            const pTasks = Array.isArray(child.pendingTasks) ? child.pendingTasks : [];
+            return `<div class="popover-sub-card ${child.blockingParent ? 'is-blocking' : ''}">
+              <div class="popover-sub-head">
+                <strong>${esc(child.childProcessName || child.childProcessKey || child.childProcessDefId || '子流程')}</strong>
+                <div class="row gap">
+                  ${child.blockingParent ? '<span class="popover-blocking-tag">⏳ 等待中 · 阻塞主流程</span>' : ''}
+                  <span class="pill ${child.status === 'COMPLETED' ? 'ok' : (child.status === 'RECALLED' || child.status === 'CANCELED') ? 'muted' : 'running'}">${esc(child.status)}</span>
+                </div>
+              </div>
+              <div class="popover-sub-meta">
+                ${child.childInstanceId ? `<button type="button" class="link-btn" data-popover-instance="${esc(child.childInstanceId)}">实例 ${esc(child.childInstanceId)} →</button>` : '<span>内联子流程</span>'}
+                ${child.currentNodeKeys?.length ? `<span>当前节点：${esc(child.currentNodeKeys.join('、'))}</span>` : ''}
+              </div>
+              ${pTasks.length ? `<div class="popover-assignee-chips">${pTasks.map((t) =>
+                `<button type="button" class="popover-chip clickable" data-popover-task="${esc(t.taskId)}" title="点击打开任务 ${esc(t.taskId)}">处理人 ${esc(t.assigneeId ?? '—')}${t.nodeDefKey ? ` · ${esc(t.nodeDefKey)}` : ''}</button>`).join('')}</div>`
+                : `<div class="popover-note">${child.status === 'COMPLETED' ? '该子流程已完成' : (child.status === 'CANCELED' ? '该子流程已自动取消（主流程已达标放行）' : '当前无待办处理人')}</div>`}
+            </div>`;
+          }).join('')}</div>
+        </div>`;
+    }
+    return `${header}
+      <div class="popover-section">
+        <div class="popover-note">${esc(pNode?.summary || (node.subProcessKeys?.length ? `预计启动子流程：${node.subProcessKeys.join('、')}` : '暂未启动子流程实例'))}</div>
+      </div>`;
+  }
+
+  // ② 普通审批节点（在途 / 已完成）：展示策略进度与当前实例在该节点的全部任务处理人
+  const nodeTasks = (data.tasks || [])
+    .filter((t) => String(t.instanceId) === String(data.detail.instanceId) && t.nodeDefKey === node.key)
+    .sort((a, b) => (Number(a.status) === 0 ? -1 : 1) - (Number(b.status) === 0 ? -1 : 1) || Number(b.id) - Number(a.id));
+
+  if (nodeType === 'APPROVAL' && (visual === 'ACTIVE' || visual === 'WAITING' || visual === 'COMPLETED') && nodeTasks.length) {
+    const pendingCount = nodeTasks.filter((t) => Number(t.status) === 0).length;
+    const approvedCount = nodeTasks.filter((t) => Number(t.status) === 1).length;
+    const strategyName = STRATEGY_LABEL[pNode?.signStrategy || node.strategy] || (pNode?.signStrategy || node.strategy || '审批');
+    return `${header}
+      <div class="popover-badges">
+        <span class="pill muted">${esc(strategyName)}${(pNode?.signStrategy || node.strategy) === 'PERCENTAGE' ? ` ${Math.round((pNode?.percentageThreshold || node.percentageThreshold || 0.6) * 100)}%` : ''}</span>
+        <span class="pill ${pendingCount ? 'running' : 'ok'}">待办 ${pendingCount} · 已通过 ${approvedCount} / 共 ${nodeTasks.length}</span>
+      </div>
+      <div class="popover-section">
+        <div class="popover-section-title"><span>任务与处理人（点击打开处理抽屉）</span></div>
+        <div class="popover-task-list">${nodeTasks.map((t) => `
+          <button type="button" class="popover-task-item" data-popover-task="${esc(t.id)}">
+            <div class="task-main">
+              <strong>处理人 ${esc(t.assigneeId ?? '—')}</strong>
+              <small>任务 ${esc(t.id)}</small>
+            </div>
+            ${statusPill(t.status, 'task')}
+          </button>`).join('')}</div>
+      </div>`;
+  }
+
+  // ③ 未开始 / 预计到达的审批节点：展示预计人数、人员与来源（算不出如实说明）
+  if (nodeType === 'APPROVAL') {
+    const assignees = pNode?.predictedAssignees || [];
+    const srcLabel = SOURCE_LABEL[pNode?.assigneeSource] || '';
+    const strategyName = STRATEGY_LABEL[pNode?.signStrategy || node.strategy] || '';
+    return `${header}
+      <div class="popover-section">
+        <div class="popover-section-title"><span>预测信息</span>${srcLabel ? `<span class="pill muted">${esc(srcLabel)}</span>` : ''}</div>
+        <div class="popover-note">${esc(pNode?.summary || (node.assignees?.length ? `配置审批人 ${node.assignees.length} 人${strategyName ? `（${strategyName}）` : ''}` : '暂无法预测审批人'))}</div>
+        ${assignees.length ? `<div class="popover-assignee-chips">${assignees.map((id) =>
+          `<span class="popover-chip">处理人 ${esc(id)}</span>`).join('')}</div>` : ''}
+      </div>`;
+  }
+
+  // ④ 网关节点：展示预计分支与来源（缺变量如实说明）
+  if (nodeType === 'EXCLUSIVE_GATEWAY' || nodeType === 'INCLUSIVE_GATEWAY' || nodeType === 'PARALLEL_GATEWAY') {
+    const srcLabel = SOURCE_LABEL[pNode?.routeSource] || '';
+    return `${header}
+      <div class="popover-section">
+        <div class="popover-section-title"><span>分支预测</span>${srcLabel ? `<span class="pill muted">${esc(srcLabel)}</span>` : ''}</div>
+        <div class="popover-note">${esc(pNode?.summary || (pNode?.predictedTargets?.length ? `预计流向：${pNode.predictedTargets.join('、')}` : '暂无法预测分支'))}</div>
+        ${pNode?.predictedTargets?.length ? `<div class="popover-assignee-chips">${pNode.predictedTargets.map((t) =>
+          `<span class="popover-chip">→ ${esc(t)}</span>`).join('')}</div>` : ''}
+      </div>`;
+  }
+
+  // ⑤ 其他节点（START / END / JOIN / SERVICE 等）
+  return `${header}
+    <div class="popover-section">
+      <div class="popover-note">${esc(pNode?.summary || (visual === 'COMPLETED' ? '该节点已流转完成。' : '当前节点暂无额外任务明细。'))}</div>
+    </div>`;
+}
+
+function mountRuntimeGraph(detailHost, view, defs) {
+  const host = detailHost.querySelector('#runtime-graph');
   if (!host || !data?.definition?.doc) {
     if (host) host.innerHTML = '<div class="empty-inline">没有可用的流程定义 JSON，无法绘制运行图。</div>';
     return;
   }
   diagram?.destroy();
   diagram = mountDiagram(host, data.definition.doc, {
-    onNodeClick: (node, info) => {
-      if (!node) return;
-      toast(`${node.name} · ${info.active ? (info.active.status || 'ACTIVE') : '未激活'}${info.taskCount ? ` · 待办 ${info.taskCount}` : ''}`);
+    renderNodePopover: (node, ctx) => renderNodePopoverHtml(node, ctx),
+    onPopoverBound: (popoverEl, closePopover) => {
+      popoverEl.querySelectorAll('[data-popover-task]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closePopover();
+          openTask(el.dataset.popoverTask);
+        });
+      });
+      popoverEl.querySelectorAll('[data-popover-instance]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closePopover();
+          openInstance(el.dataset.popoverInstance, view, defs);
+        });
+      });
     },
   });
   diagram.update({
     activeNodes: data.current,
     tasks: data.tasks,
     records: data.records,
+    preview: data.graphPreview,
+    subProcesses: data.subProcesses,
   });
 }
 
@@ -573,8 +734,9 @@ async function withdrawInstance(view, defs) {
 }
 
 function openStartModal(defs) {
-  const def = findDefinition(defId) || defs.find((d) => Number(d.status) !== 0);
+  const def = findDefinition(defId) || defs.find((d) => Number(d.status) !== 2);
   if (!def) { toast('没有可用流程定义', 'error'); return; }
+  if (Number(def.status) !== 1) { toast('该流程定义已停用，不能发起新实例', 'error'); return; }
   modal({
     title: `发起「${def.name || def.keyName}」`,
     width: '600px',

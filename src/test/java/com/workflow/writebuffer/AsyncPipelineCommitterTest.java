@@ -80,6 +80,7 @@ class AsyncPipelineCommitterTest {
                                                      boolean fail) {
         return new WalRepository() {
             @Override
+            /** 方法说明：批量追加变更集并返回分配的 LSN（测试桩）。 */
             public List<Long> appendBatch(int shardKey, List<ChangeSet> batch) {
                 appendEntered.countDown();
                 try {
@@ -104,6 +105,7 @@ class AsyncPipelineCommitterTest {
             }
 
             @Override
+            /** 方法说明：按分片与起始 LSN 查询未刷盘日志（测试替身）。 */
             public List<WalEntry> selectUnflushedSinceLsn(int shardKey, long sinceLsn) {
                 return List.of();
             }
@@ -121,16 +123,19 @@ class AsyncPipelineCommitterTest {
     /** 方法说明：测试用空落库实现；本测试只观察是否进入 WriteBuffer。 */
     private static final class NoOpSink implements StorageSink {
         @Override
+        /** 方法说明：空落库实现，故意不触发异步刷盘以观察入队时机。 */
         public void write(int shardKey, List<ChangeSet> batch) {
             // 测试故意不触发异步刷盘，避免干扰队列进入时机断言。
         }
 
         @Override
+        /** 方法说明：断言不会进入死信处理，被调用即抛出错误。 */
         public void moveToDeadLetter(ChangeSet changeSet, String errorDetail) {
             throw new AssertionError("test should not move a WAL record to dead letter");
         }
 
         @Override
+        /** 方法说明：返回分片已刷盘检查点（测试替身返回 0）。 */
         public long lastCheckpoint(int shardKey) {
             return 0L;
         }
