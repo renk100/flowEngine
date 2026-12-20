@@ -78,10 +78,11 @@
    ```
    - 80+ 环境门控用例（真实 DB/WAL/端到端）默认跳过；需要时通过环境变量显式启用（见 `src/test/java/com/workflow/acceptance/`）。
    - 改动核心路径（内核/提交器/落库链路）时，请同时运行：
+     - `python3 scripts/run_suite.py --group M --workers 4`（插件化复合端到端套件；扩展指南见 `docs/testing/extending-tests.md`）
      - `python3 scripts/api_functional_test.py`（全接口功能验证）
      - `python3 scripts/sustained_pressure_test.py --mode start --duration-s 60`（稳态压测）
    - 前端改动必跑 `node --check <modified.js>`；
-   - 依赖或启动路径改动必检查 JDK 27 运行日志无弃用/非法访问告警（如 `sun.misc.Unsafe`）；
+   - 依赖或启动路径改动必检查 JDK 27 运行日志无弃用/非法访问告警；
    - 若无法执行某项验证（如外部服务未启动），必须在回复/PR 中如实标注，绝不虚报。
 
 ---
@@ -107,6 +108,7 @@
 | 架构演进 | `docs/architecture/target-architecture.md` |
 | 生产运维 | `docs/operations/production-runbook.md` |
 | 测试计划 | `docs/testing/test-plan.md` |
+| 测试扩展指南 | `docs/testing/extending-tests.md` |
 
 提交 PR 流程：
 1. Fork 并新建分支（`feat/xxx`、`fix/xxx`）；

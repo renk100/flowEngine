@@ -19,9 +19,10 @@
 
 ## 测试与性能
 
-- [统一测试计划](testing/test-plan.md)：功能、接口、恢复与压测矩阵。
+- [统一测试计划](testing/test-plan.md)：四层金字塔、统一编号、复合叠加与恢复验收矩阵（v2.0）。
+- [测试扩展指南](testing/extending-tests.md)：人/AI 新增 L1/L2/L3 用例的模板、编号规范与性能约定。
 - [性能与故障恢复验收](testing/performance.md)：口径、结果与复测要求。
-- [接口/功能/压力脚本](../scripts/README.md)：不清库的真实 HTTP 测试工具。
+- [接口/功能/压力脚本](../scripts/README.md)：插件化真实 HTTP 套件 `run_suite.py` 及压测工具。
 - [隔离性能基准工程](../perf/README.md)：可清库的基准和流程形状测试。
 
 ## AI 与维护上下文

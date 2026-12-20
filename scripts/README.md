@@ -11,9 +11,10 @@
 
 | 脚本 | 用途 |
 |---|---|
+| `run_suite.py` / `test_suite/` | **推荐**：插件化、零第三方依赖、Keep-Alive 连接池、定义缓存、支持 `--workers N` 并发与 `--group`/`--tag`/`--case` 过滤的新一代端到端套件（详见 [`docs/testing/extending-tests.md`](../docs/testing/extending-tests.md)） |
 | `api_functional_test.py` | 全接口功能完整性测试（定义、实例、任务、批量、集群、异步、管理面） |
-| `functional_cases.py` | 用例驱动的端到端业务流程验证，支持 `--case uc01` 聚焦单用例 |
-| `test_definitions.py` | 公共模块：默认地址解析和动态部署等价测试定义，不单独执行 |
+| `functional_cases.py` | 旧版业务用例脚本（保留兼容，`--case uc01`）；新用例请添加到 `scripts/test_suite/cases/` |
+| `test_definitions.py` | 旧版脚本公共模块：默认地址解析和动态部署等价测试定义，不单独执行 |
 
 ### 压力与稳定性验证
 
@@ -35,6 +36,13 @@
 ## 常用示例
 
 ```bash
+# 插件化测试套件：查看全部用例（离线可用）
+python3 scripts/run_suite.py --list
+
+# 插件化测试套件：按组/标签并行运行并导出报告
+python3 scripts/run_suite.py --group M --workers 4 --report-md perf/results/suite.md
+python3 scripts/run_suite.py --tag recall,composite --base-url http://127.0.0.1:8080
+
 # 全接口功能测试
 python3 scripts/api_functional_test.py --base-url http://127.0.0.1:8080
 

@@ -799,6 +799,155 @@ class ComprehensiveApiEndToEndTest {
                 "或签第二个任务应明确返回 WF-3203 而不是自动跳过: " + results);
     }
 
+    // ==================== 场景 M-02：并行分支 + 异步子流程 + 兄弟汇聚 + 运行图 ====================
+
+    /** 方法说明：验证并行分支中异步不阻塞子流程启动后父流程直接推进完成，且父终态后子流程仍可独立收敛。 */
+    @Test
+    void parallelBranchWithAsyncSubProcessConvergesJoinAndGraphPreviewReflectsState() throws Exception {
+        String childJson = """
+                {
+                  "processDefId": 2601, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "childAp" }] },
+                    { "key": "childAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [88], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        String parentJson = """
+                {
+                  "processDefId": 2600, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "pg" }] },
+                    { "key": "pg", "type": "PARALLEL_GATEWAY", "edges": [{ "target": "asyncSub" }, { "target": "sibling" }] },
+                    { "key": "asyncSub", "type": "SUBPROCESS", "subProcessKeys": ["m02-async-child"],
+                      "completionCondition": "ALL", "waitForCompletion": false,
+                      "edges": [{ "target": "jg" }] },
+                    { "key": "sibling", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "jg" }] },
+                    { "key": "jg", "type": "JOIN_GATEWAY", "edges": [{ "target": "after" }] },
+                    { "key": "after", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [101], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2601L, "m02-async-child", 1, childJson);
+        registerDef(2600L, "m02-async-parent", 1, parentJson);
+
+        long parentId = startViaHttp(2600L, 1, Map.of());
+        flushAndWait();
+
+        // 1. 异步子流程已拉起，但父流程 jg 仅等待兄弟分支 sibling
+        List<Map<String, Object>> subs = getSubProcesses(parentId);
+        assertEquals(1, subs.size(), "异步子流程关系应已创建");
+        long childId = num(subs.getFirst().get("childInstanceId"));
+        assertEquals("RUNNING", getDetail(childId).get("status"));
+        assertEquals("WAITING", map(map(getGraphPreview(parentId).get("nodes")).get("jg")).get("state"));
+        assertNotEqualsActive("after", map(getGraphPreview(parentId).get("nodes")));
+
+        // 2. 完成兄弟分支即可汇聚放行至 after（不阻塞等待子流程）
+        approveTask(pendingTasksOfNode(parentId, "sibling").getFirst().id(), 100L, "m02-sib", "兄弟完成");
+        flushAndWait();
+        List<TaskRef> afterTasks = pendingTasksOfNode(parentId, "after");
+        assertEquals(1, afterTasks.size(), "异步子流程不应阻塞 Join 汇聚到 after");
+        assertEquals("ACTIVE", map(map(getGraphPreview(parentId).get("nodes")).get("after")).get("state"));
+
+        // 3. 父流程先终态 COMPLETED，此时异步子流程仍独立处于 RUNNING
+        approveTask(afterTasks.getFirst().id(), 101L, "m02-after", "父完成");
+        flushAndWait();
+        assertEquals("COMPLETED", getDetail(parentId).get("status"));
+        assertTrue(pendingTasksOf(parentId).isEmpty(), "终态父实例不得残留待办任务");
+        assertEquals("RUNNING", getDetail(childId).get("status"));
+
+        // 4. 随后完成异步子流程并派发完成事件，父状态不受污染且子关系收敛
+        approveTask(pendingTasksOfNode(childId, "childAp").getFirst().id(), 88L, "m02-child", "子完成");
+        drainSubProcessEvents();
+        assertEquals("COMPLETED", getDetail(childId).get("status"));
+        assertEquals("COMPLETED", getDetail(parentId).get("status"));
+    }
+
+    // ==================== 场景 M-03：FEEL 复合表达式 + 动态指派覆盖 + 跨节点 ALL_NODE_TASKS 撤回 ====================
+
+    /** 方法说明：验证 FEEL 复合条件被动态指派覆盖、跨节点全员撤回恢复双人待办及重审最新指派生效。 */
+    @Test
+    void feelExpressionWithDesignationOverrideAndCrossNodeAllTasksRecall() throws Exception {
+        String json = """
+                {
+                  "processDefId": 2700, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "ap1" }] },
+                    { "key": "ap1", "type": "APPROVAL", "strategy": "COUNTERSIGN",
+                      "recallStrategy": "ALL_NODE_TASKS", "assignees": [88, 100],
+                      "designations": [
+                        { "targetNodeKey": "gw1", "type": "GATEWAY_BRANCH", "required": false }
+                      ],
+                      "edges": [{ "target": "gw1" }] },
+                    { "key": "gw1", "type": "EXCLUSIVE_GATEWAY", "edges": [
+                        { "target": "highAp", "condition": "amount >= 1000 and level in [\\"P7\\", \\"P8\\"]" },
+                        { "target": "lowAp" }
+                      ] },
+                    { "key": "highAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [101], "edges": [{ "target": "end" }] },
+                    { "key": "lowAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [102], "edges": [{ "target": "end" }] },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2700L, "m03-feel-desig-recall", 1, json);
+
+        // 变量满足 FEEL 高额 P7 条件，但审批时显式指派 gw1 -> lowAp
+        long id = startViaHttp(2700L, 1, Map.of("amount", 2500, "level", "P7"));
+        List<TaskRef> ap1Tasks = pendingTasksOfNode(id, "ap1");
+        assertEquals(2, ap1Tasks.size());
+        long t88 = ap1Tasks.stream().filter(t -> t.assigneeId() == 88L).findFirst().orElseThrow().id();
+        long t100 = ap1Tasks.stream().filter(t -> t.assigneeId() == 100L).findFirst().orElseThrow().id();
+
+        approveTask(t88, 88L, "m03-88-1", "ok");
+        postJson("/api/v1/tasks/" + t100 + "/approve", Map.of(
+                "commandId", "m03-100-1",
+                "opinion", "覆写走 lowAp",
+                "designations", List.of(Map.of(
+                        "targetNodeKey", "gw1",
+                        "designationType", "GATEWAY_BRANCH",
+                        "values", List.of("lowAp")))),
+                100L);
+        flushAndWait();
+
+        assertEquals(1, pendingTasksOfNode(id, "lowAp").size(), "动态指派应覆盖 FEEL 条件命中 lowAp");
+        assertEquals("ACTIVE", map(map(getGraphPreview(id).get("nodes")).get("lowAp")).get("state"));
+        assertEquals("UNSTARTED", map(map(getGraphPreview(id).get("nodes")).get("highAp")).get("state"));
+
+        // 跨节点撤回（ALL_NODE_TASKS）：同时恢复 88 与 100 的待办，并作废下游 lowAp
+        postJson("/api/v1/tasks/" + t100 + "/recall", Map.of(
+                "commandId", "m03-recall-all",
+                "reason", "ALL_NODE_TASKS 复合撤回"), 100L);
+        flushAndWait();
+
+        List<TaskRef> restored = pendingTasksOfNode(id, "ap1");
+        assertEquals(2, restored.size(), "ALL_NODE_TASKS 应恢复 ap1 全部两名审批人任务");
+        assertEquals(Set.of(88L, 100L), restored.stream().map(TaskRef::assigneeId).collect(Collectors.toSet()));
+        assertTrue(pendingTasksOfNode(id, "lowAp").isEmpty(), "撤回后下游 lowAp 待办应已作废");
+
+        // 重审时更新指派为 highAp（多次指派以最新为准）并最终完成
+        long r88 = restored.stream().filter(t -> t.assigneeId() == 88L).findFirst().orElseThrow().id();
+        long r100 = restored.stream().filter(t -> t.assigneeId() == 100L).findFirst().orElseThrow().id();
+        approveTask(r88, 88L, "m03-88-2", "重审 ok");
+        postJson("/api/v1/tasks/" + r100 + "/approve", Map.of(
+                "commandId", "m03-100-2",
+                "opinion", "最新指派改走 highAp",
+                "designations", List.of(Map.of(
+                        "targetNodeKey", "gw1",
+                        "designationType", "GATEWAY_BRANCH",
+                        "values", List.of("highAp")))),
+                100L);
+        flushAndWait();
+
+        List<TaskRef> highTasks = pendingTasksOfNode(id, "highAp");
+        assertEquals(1, highTasks.size(), "多次指派应以最新指派 highAp 为准");
+        approveTask(highTasks.getFirst().id(), 101L, "m03-high", "完成");
+        flushAndWait();
+        assertEquals("COMPLETED", getDetail(id).get("status"));
+        assertTrue(pendingTasksOf(id).isEmpty(), "终态实例不得残留待办任务");
+    }
+
     // ==================== 辅助方法 ====================
 
     /** 方法说明：注册复刻拓扑所需的父流程与 3 个子流程测试定义。 */
