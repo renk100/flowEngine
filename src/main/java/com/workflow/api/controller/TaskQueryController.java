@@ -6,7 +6,9 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.api.dto.ApiResponse;
 import com.workflow.api.dto.TaskView;
+import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.NewTask;
+import com.workflow.changeset.NodeStatusChange;
 import com.workflow.changeset.TaskStatusChange;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.registry.ProcessDefinitionRegistry;
@@ -34,15 +36,19 @@ import java.time.LocalDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 import com.workflow.common.NodeIdCodec;
 
@@ -52,6 +58,8 @@ import com.workflow.common.NodeIdCodec;
 @RequestMapping("/api/v1")
 public class TaskQueryController {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TaskQueryController.class);
+    private static final Set<String> TERMINAL_INSTANCE_STATUSES = Set.of(
+            "COMPLETED", "REJECTED", "CANCELED", "TERMINATED");
 
     private final TaskInstanceMapper mapper;
     private final PendingChangeStore pendingChangeStore;
@@ -198,25 +206,198 @@ public class TaskQueryController {
         return descendants;
     }
 
-    /** 方法说明：一次读取数据库基线并叠加 WAL 已确认但尚未落库的任务变更。 */
+    /** 方法说明：一次读取数据库基线并叠加 WAL 已确认但尚未落库的任务变更（读库前先快照在途变更，消除读库期间 evict 竞态）。 */
     private List<TaskInstanceEntity> mergePending(Long instanceId) {
+        List<ChangeSet> preList = pendingChangeStore == null ? List.of() : pendingChangeStore.getAll(instanceId);
+        Map<Long, List<ChangeSet>> prePending = preList.isEmpty() ? Map.of() : Map.of(instanceId, preList);
         Map<Long, TaskInstanceEntity> tasks = new LinkedHashMap<>();
         mapper.selectByInstanceId(instanceId).forEach(task -> tasks.put(task.getId(), task));
         if (pendingChangeStore == null) {
             return List.copyOf(tasks.values());
         }
+        for (ChangeSet cs : preList) {
+            for (NewTask newTask : cs.getNewTasks()) {
+                tasks.computeIfAbsent(newTask.id(), ignored -> newTaskEntity(instanceId, newTask));
+            }
+        }
         PendingChangeSetIndex pending = PendingChangeSetIndex.from(pendingChangeStore, instanceId);
         for (NewTask newTask : pending.newTasks()) {
             tasks.computeIfAbsent(newTask.id(), ignored -> newTaskEntity(instanceId, newTask));
         }
-        for (TaskStatusChange change : pending.taskStatusChanges()) {
-            TaskInstanceEntity task = tasks.get(change.taskId());
-            if (task == null) continue;
-            task.setStatus(change.newStatus());
-            task.setVersion(change.expectedVersion() + 1L);
-            task.setFinishedAt(change.newStatus() == 0 ? null : LocalDateTime.now());
+        return overlayPendingStatuses(new ArrayList<>(tasks.values()), prePending);
+    }
+
+    /** 方法说明：将读库前快照（prePending）与读库后仍未刷盘（postPending）的任务/节点/实例终态变更按 LSN 升序叠加到任务视图；
+     * 通过单调版本门禁避免读库期间已刷盘驱逐导致的旧状态闪烁，也避免旧快照回滚更新后的 DB 状态。 */
+    private List<TaskInstanceEntity> overlayPendingStatuses(List<TaskInstanceEntity> source,
+                                                            Map<Long, List<ChangeSet>> prePending) {
+        if (pendingChangeStore == null || source.isEmpty()) {
+            return source;
         }
-        return List.copyOf(tasks.values());
+        Map<Long, List<ChangeSet>> safePre = prePending == null ? Map.of() : prePending;
+        Map<Long, List<ChangeSet>> postByInstance = new HashMap<>();
+        List<TaskInstanceEntity> result = new ArrayList<>(source.size());
+        Map<Long, List<TaskInstanceEntity>> copiedByInstance = new HashMap<>();
+        for (TaskInstanceEntity task : source) {
+            if (task == null) {
+                continue;
+            }
+            Long instId = task.getInstanceId();
+            if (instId == null) {
+                result.add(task);
+                continue;
+            }
+            List<ChangeSet> pre = safePre.getOrDefault(instId, List.of());
+            List<ChangeSet> post = postByInstance.computeIfAbsent(instId, pendingChangeStore::getAll);
+            if (pre.isEmpty() && post.isEmpty()) {
+                result.add(task);
+                continue;
+            }
+            TaskInstanceEntity copy = copyTask(task);
+            result.add(copy);
+            copiedByInstance.computeIfAbsent(instId, ignored -> new ArrayList<>()).add(copy);
+        }
+        if (copiedByInstance.isEmpty()) {
+            return source;
+        }
+        for (var entry : copiedByInstance.entrySet()) {
+            Long instId = entry.getKey();
+            List<TaskInstanceEntity> instTasks = entry.getValue();
+            Map<Long, TaskInstanceEntity> byTaskId = new HashMap<>();
+            for (TaskInstanceEntity t : instTasks) {
+                if (t.getId() != null) {
+                    byTaskId.put(t.getId(), t);
+                }
+            }
+            List<ChangeSet> pre = safePre.getOrDefault(instId, List.of());
+            List<ChangeSet> post = postByInstance.getOrDefault(instId, List.of());
+            // 合并 pre 与 post：有 LSN 的按 LSN 升序去重，无 LSN 的按引用去重保序（兼容单测无 LSN 构造）
+            TreeMap<Long, ChangeSet> orderedByLsn = new TreeMap<>();
+            List<ChangeSet> nullLsnChanges = new ArrayList<>();
+            Set<ChangeSet> seenNullLsn = Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<Long> postLsns = new HashSet<>();
+            Set<ChangeSet> postRefs = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (ChangeSet cs : pre) {
+                if (cs.getLsn() != null) {
+                    orderedByLsn.putIfAbsent(cs.getLsn(), cs);
+                } else if (seenNullLsn.add(cs)) {
+                    nullLsnChanges.add(cs);
+                }
+            }
+            for (ChangeSet cs : post) {
+                postRefs.add(cs);
+                if (cs.getLsn() != null) {
+                    postLsns.add(cs.getLsn());
+                    orderedByLsn.put(cs.getLsn(), cs);
+                } else if (seenNullLsn.add(cs)) {
+                    nullLsnChanges.add(cs);
+                }
+            }
+            List<ChangeSet> mergedChanges = new ArrayList<>(orderedByLsn.size() + nullLsnChanges.size());
+            mergedChanges.addAll(orderedByLsn.values());
+            mergedChanges.addAll(nullLsnChanges);
+
+            for (ChangeSet cs : mergedChanges) {
+                boolean stillInPost = postRefs.contains(cs) || (cs.getLsn() != null && postLsns.contains(cs.getLsn()));
+                Set<Long> freshTaskIds = new HashSet<>();
+                for (NewTask nt : cs.getNewTasks()) {
+                    freshTaskIds.add(nt.id());
+                }
+                for (TaskStatusChange change : cs.getTaskChanges()) {
+                    TaskInstanceEntity target = byTaskId.get(change.taskId());
+                    if (target == null) {
+                        continue;
+                    }
+                    Long currentVersion = target.getVersion();
+                    if (currentVersion == null || currentVersion <= change.expectedVersion()) {
+                        target.setStatus(change.newStatus());
+                        target.setVersion(change.expectedVersion() + 1L);
+                        target.setFinishedAt(change.newStatus() == 0 ? null : LocalDateTime.now());
+                    }
+                }
+                for (NodeStatusChange nc : cs.getNodeStatusChanges()) {
+                    if (nc.newStatus() == null || nc.newStatus().code == 0) {
+                        continue;
+                    }
+                    Long targetNodeId = nc.nodeId() != null ? nc.nodeId() : cs.getNodeId();
+                    if (targetNodeId == null) {
+                        continue;
+                    }
+                    for (TaskInstanceEntity t : instTasks) {
+                        if (Objects.equals(targetNodeId, t.getNodeId())
+                                && Objects.equals(0, t.getStatus())
+                                && !freshTaskIds.contains(t.getId())
+                                && (stillInPost || t.getVersion() == null || t.getVersion() == 0L)) {
+                            t.setStatus(4);
+                            t.setFinishedAt(LocalDateTime.now());
+                        }
+                    }
+                }
+                if (cs.getInstanceStatusChange() != null && cs.getInstanceStatusChange().newStatus() != null) {
+                    String statusUpper = cs.getInstanceStatusChange().newStatus().toUpperCase(Locale.ROOT);
+                    if (TERMINAL_INSTANCE_STATUSES.contains(statusUpper)) {
+                        for (TaskInstanceEntity t : instTasks) {
+                            if (Objects.equals(0, t.getStatus())
+                                    && (stillInPost || t.getVersion() == null || t.getVersion() == 0L)) {
+                                t.setStatus(4);
+                                t.setFinishedAt(LocalDateTime.now());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static TaskInstanceEntity copyTask(TaskInstanceEntity src) {
+        TaskInstanceEntity copy = new TaskInstanceEntity();
+        copy.setId(src.getId());
+        copy.setInstanceId(src.getInstanceId());
+        copy.setProcessDefId(src.getProcessDefId());
+        copy.setNodeId(src.getNodeId());
+        copy.setAssigneeId(src.getAssigneeId());
+        copy.setStatus(src.getStatus());
+        copy.setVersion(src.getVersion());
+        copy.setCreatedAt(src.getCreatedAt());
+        copy.setFinishedAt(src.getFinishedAt());
+        return copy;
+    }
+
+    private TaskInstanceEntity findPendingTaskById(Long taskId, Map<Long, List<ChangeSet>> prePending) {
+        if (taskId == null) {
+            return null;
+        }
+        if (pendingTaskFeed != null && pendingChangeStore != null) {
+            for (PendingTaskFeed.FeedTask item : pendingTaskFeed.entries()) {
+                if (!Objects.equals(item.taskId(), taskId)) {
+                    continue;
+                }
+                if (item.instanceId() > 0) {
+                    for (ChangeSet cs : pendingChangeStore.getAll(item.instanceId())) {
+                        for (NewTask nt : cs.getNewTasks()) {
+                            if (Objects.equals(nt.id(), taskId)) {
+                                return newTaskEntity(item.instanceId(), nt);
+                            }
+                        }
+                    }
+                }
+                return PendingTaskFeed.toEntity(item);
+            }
+        }
+        if (prePending != null && !prePending.isEmpty()) {
+            for (var entry : prePending.entrySet()) {
+                Long instId = entry.getKey();
+                for (ChangeSet cs : entry.getValue()) {
+                    for (NewTask nt : cs.getNewTasks()) {
+                        if (Objects.equals(nt.id(), taskId)) {
+                            return newTaskEntity(instId, nt);
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** 方法说明：构造尚未刷入数据库的新任务临时视图，不写入数据库。 */
@@ -269,12 +450,17 @@ public class TaskQueryController {
     /** 方法说明：按任务 ID 查询单条任务，供控台任务详情与 URL 深链打开。 */
     @GetMapping("/tasks/{taskId}")
     public ApiResponse<TaskView> getTask(@PathVariable Long taskId) {
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
         TaskInstanceEntity task = mapper.selectById(taskId);
+        if (task == null) {
+            task = findPendingTaskById(taskId, prePending);
+        }
         if (task == null) {
             return ApiResponse.error("WF-1404", "task not found: " + taskId, false);
         }
-        warmNodeKeyCache(List.of(task));
-        return ApiResponse.ok(toView(task, nodeKeyFor(task.getInstanceId(), task.getNodeId())));
+        TaskInstanceEntity overlaid = overlayPendingStatuses(List.of(task), prePending).getFirst();
+        warmNodeKeyCache(List.of(overlaid));
+        return ApiResponse.ok(toView(overlaid, nodeKeyFor(overlaid.getInstanceId(), overlaid.getNodeId())));
     }
 
     @GetMapping("/tasks")
@@ -284,6 +470,8 @@ public class TaskQueryController {
                                                       @RequestParam(required = false) Long processDefId,
                                                       @RequestParam(defaultValue = "100") int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 500));
+        // 读库前先快照 PendingChangeStore：消除“SELECT 读到旧 status=0 → WriteBuffer 刷盘并 evict → overlay 读空”的 TOCTOU 窗口
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
         // ① DB 基线：已落库任务（含历史），覆盖索引 + id 游标（beforeId）稳定翻页。
         // 按流程过滤走 process_instance JOIN；该路径不叠加 pending-feed（缺少实例级过滤依据），
         // 控台会提示 WAL 刷盘窗口内的任务可能在刷新后出现。
@@ -295,6 +483,12 @@ public class TaskQueryController {
         // ② 内存后置窗口补差：合并 pending-task 源中"WAL 已确认但尚未落库"的新任务
         if (processDefId == null) {
             mergePendingFeed(tasks, assigneeId, status, beforeId, safeLimit);
+        }
+        // ③ 叠加 PendingChangeStore 状态变更（任务审批/驳回/撤回、同节点兄弟作废、实例终态作废）并按 status 二次过滤，
+        //    确保异步 WriteBuffer 刷盘窗口内 /tasks 立即呈现最新状态
+        tasks = new ArrayList<>(overlayPendingStatuses(tasks, prePending));
+        if (status != null) {
+            tasks.removeIf(task -> !Objects.equals(task.getStatus(), status));
         }
         // 统一按 id 降序（Snowflake id 时间单调）：新任务优先输出
         List<TaskInstanceEntity> ordered = tasks.stream()

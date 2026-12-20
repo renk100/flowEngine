@@ -1,7 +1,7 @@
 /** 任务中心：按流程/处理人/状态查询任务，抽屉内完成审批、转办、加签、退回、跳审与撤回。 */
 import { get, post, toast, success, fail, safeGet } from './api.js';
 import { loadDefinitions, loadDefinition, findDefinition } from './data.js';
-import { navigate } from './router.js';
+import { navigate, parseHash, buildHash } from './router.js';
 import { setPage, modal, drawer, emptyState, icon, field, idChip, processMeta, defOptionLabel } from './ui.js';
 import {
   state, esc, fmtDate, relativeTime, statusPill, TASK_STATUS_NAME, commandId,
@@ -28,6 +28,7 @@ let filters = {
 let taskRows = [];
 let cursor = null;
 let loadingMore = false;
+let loadSeq = 0;
 
 export async function render(params = {}) {
   setPage('任务中心', '按流程、处理人和状态定位任务，并完成审批操作');
@@ -54,10 +55,11 @@ export async function render(params = {}) {
 }
 
 async function loadTasks(reset = false) {
-  if (loadingMore) return;
-  loadingMore = true;
+  if (!reset && loadingMore) return false;
+  const seq = ++loadSeq;
+  if (!reset) loadingMore = true;
   try {
-    if (reset) { taskRows = []; cursor = null; }
+    const prevCursor = reset ? null : cursor;
     let rows;
     if (filters.instanceId) {
       rows = await get(`/api/v1/instances/${filters.instanceId}/tasks?includeSubProcess=true`);
@@ -68,14 +70,22 @@ async function loadTasks(reset = false) {
       if (filters.processDefId) q.set('processDefId', filters.processDefId);
       if (filters.assigneeId) q.set('assigneeId', filters.assigneeId);
       if (filters.status !== '') q.set('status', filters.status);
-      if (cursor && !reset) q.set('beforeId', cursor);
+      if (prevCursor && !reset) q.set('beforeId', prevCursor);
       q.set('limit', filters.limit);
       rows = await get('/api/v1/tasks?' + q.toString());
-      if (Array.isArray(rows) && rows.length) cursor = rows[rows.length - 1].id;
     }
-    taskRows = reset ? rows : [...taskRows, ...rows];
+    if (seq !== loadSeq) return false;
+    const nextRows = Array.isArray(rows) ? rows : [];
+    if (reset) {
+      taskRows = nextRows;
+      cursor = !filters.instanceId && taskRows.length ? taskRows[taskRows.length - 1].id : null;
+    } else {
+      taskRows = [...taskRows, ...nextRows];
+      if (!filters.instanceId && nextRows.length) cursor = nextRows[nextRows.length - 1].id;
+    }
+    return true;
   } finally {
-    loadingMore = false;
+    if (!reset) loadingMore = false;
   }
 }
 
@@ -148,8 +158,8 @@ function renderPage(view, defs) {
     else if (action === 'mine') { filters.assigneeId = localStorage.getItem('flow.operatorId') || '88'; await rerender(); }
     else if (action === 'clear') { filters = { processDefId: '', assigneeId: '', status: '', instanceId: '', limit: 50 }; await rerender(); }
     else if (action === 'more') {
-      await loadTasks(false);
-      renderPage(view, defs);
+      const applied = await loadTasks(false);
+      if (applied && state.route === 'tasks') renderPage(view, defs);
     } else if (action === 'open-task') await openTask(el.dataset.id);
     else if (action === 'instance') navigate('instances', { instanceId: el.dataset.instance });
   }));
@@ -161,9 +171,58 @@ function renderPage(view, defs) {
 
 async function rerender() {
   const view = document.getElementById('view');
-  await loadTasks(true);
+  const applied = await loadTasks(true);
+  if (!applied || state.route !== 'tasks') return;
   const defs = await loadDefinitions();
+  if (state.route !== 'tasks') return;
   renderPage(view, defs);
+}
+
+const OPTIMISTIC_STATUS_BY_ACTION = {
+  approve: 1,
+  reject: 2,
+  transfer: 3,
+  'reject-to-node': 2,
+  'jump-to-node': 4,
+  withdraw: 4,
+  recall: 0,
+};
+
+function applyOptimisticTaskAction(action, task) {
+  if (!Object.prototype.hasOwnProperty.call(OPTIMISTIC_STATUS_BY_ACTION, action)) return;
+  const nextStatus = OPTIMISTIC_STATUS_BY_ACTION[action];
+  let changed = false;
+  if (action === 'withdraw') {
+    taskRows = taskRows.map((row) => {
+      if (String(row.instanceId) === String(task.instanceId) && Number(row.status) === 0) {
+        changed = true;
+        return { ...row, status: nextStatus };
+      }
+      return row;
+    });
+  } else {
+    taskRows = taskRows.map((row) => {
+      if (String(row.id) === String(task.id)) {
+        changed = true;
+        return { ...row, status: nextStatus };
+      }
+      return row;
+    });
+  }
+  if (!changed) return;
+  if (filters.status !== '') {
+    taskRows = taskRows.filter((row) => Number(row.status) === Number(filters.status));
+  }
+  const view = document.getElementById('view');
+  if (view) renderPage(view, state.defs || []);
+}
+
+function clearTaskIdFromHash() {
+  const { route, params } = parseHash();
+  if (route === 'tasks' && params.taskId) {
+    delete params.taskId;
+    history.replaceState(null, '', buildHash(route, params));
+  }
 }
 
 export async function openTask(taskOrId, { push = true, instanceId = null } = {}) {
@@ -283,20 +342,43 @@ function renderTaskDrawer(task, instance, definition, parentDef) {
     subtitle: `${task.nodeName || task.nodeDefKey || '审批任务'} · ${TASK_STATUS_NAME[task.status] || task.status}`,
     body,
     width: '1080px',
+    onClose: () => clearTaskIdFromHash(),
   });
   const root = drawerRef.body;
   root.querySelectorAll('[data-open-instance]').forEach((el) => el.addEventListener('click', () => {
     drawerRef.close();
     navigate('instances', { instanceId: el.dataset.openInstance });
   }));
-  root.querySelectorAll('[data-task-action]').forEach((el) => el.addEventListener('click', async () => {
+  let submitting = false;
+  const actionButtons = Array.from(root.querySelectorAll('[data-task-action]'));
+  actionButtons.forEach((el) => el.addEventListener('click', async () => {
+    if (submitting) return;
+    submitting = true;
     const action = el.dataset.taskAction;
+    const prevHtml = el.innerHTML;
+    actionButtons.forEach((btn) => { btn.disabled = true; });
+    el.textContent = '处理中…';
     try {
       await executeTaskAction(action, task, root);
-      drawerRef.close();
-      if (state.refresh) await state.refresh();
-      else await rerender();
-    } catch (error) { fail(error); }
+    } catch (error) {
+      fail(error);
+      el.innerHTML = prevHtml;
+      actionButtons.forEach((btn) => { btn.disabled = false; });
+      submitting = false;
+      return;
+    }
+    clearTaskIdFromHash();
+    drawerRef.close();
+    try {
+      if (state.route === 'tasks') {
+        applyOptimisticTaskAction(action, task);
+        await rerender();
+      } else if (state.refresh) {
+        await state.refresh({ action, task });
+      }
+    } catch (refreshError) {
+      fail(refreshError);
+    }
   }));
   return drawerRef;
 }

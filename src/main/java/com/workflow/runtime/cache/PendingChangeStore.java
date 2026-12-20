@@ -1,13 +1,18 @@
 /** 模块说明：实现运行时状态缓存，保存 ACK 后但尚未落库的 ChangeSet。 */
 package com.workflow.runtime.cache;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.workflow.changeset.ChangeSet;
 import com.workflow.changeset.InstanceStartChange;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -26,6 +31,11 @@ public class PendingChangeStore {
     private final ConcurrentHashMap<Long, ConcurrentSkipListMap<Long, ChangeSet>> pendingChanges = new ConcurrentHashMap<>();
     /** 未落库启动变更的 businessKey 二级索引（随 WriteBuffer 落库 evict 自动清理，无容量/TTL 驱逐）。 */
     private final ConcurrentHashMap<String, InstanceStartChange> pendingStartsByBusinessKey = new ConcurrentHashMap<>();
+    /** 每个实例已确认落库驱逐的最大 LSN（防止晚到的重复 update 重新塞回已刷盘变更）。 */
+    private final Cache<Long, Long> maxEvictedLsn = Caffeine.newBuilder()
+            .maximumSize(200_000)
+            .expireAfterWrite(Duration.ofMinutes(10))
+            .build();
 
     /** 方法说明：ACK 后写入最新 ChangeSet，并建立未落库 businessKey 索引供幂等与强一致查询复用。 */
     public void update(Long instanceId, ChangeSet changeSet) {
@@ -35,6 +45,12 @@ public class PendingChangeStore {
         long order = changeSet.getLsn() == null ? Long.MAX_VALUE : changeSet.getLsn();
         // 与 evict 共享同实例 compute 锁，避免刚索引尚未入桶或刚入桶即被清理的竞态
         pendingChanges.compute(instanceId, (key, existing) -> {
+            if (order != Long.MAX_VALUE) {
+                Long evicted = maxEvictedLsn.getIfPresent(instanceId);
+                if (evicted != null && order <= evicted) {
+                    return existing;
+                }
+            }
             ConcurrentSkipListMap<Long, ChangeSet> bucket =
                     existing == null ? new ConcurrentSkipListMap<>() : existing;
             bucket.put(order, changeSet);
@@ -70,6 +86,23 @@ public class PendingChangeStore {
                 ? List.of() : List.copyOf(new ArrayList<>(changes.values()));
     }
 
+    /** 方法说明：获取所有实例当前未刷盘变更的只读快照，供跨实例列表查询在读库前固定覆盖基线（消除读库期间 evict 竞态）。 */
+    public Map<Long, List<ChangeSet>> snapshotAll() {
+        if (pendingChanges.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<ChangeSet>> snapshot = new HashMap<>();
+        pendingChanges.forEach((instanceId, bucket) -> {
+            if (bucket != null && !bucket.isEmpty()) {
+                List<ChangeSet> copy = List.copyOf(new ArrayList<>(bucket.values()));
+                if (!copy.isEmpty()) {
+                    snapshot.put(instanceId, copy);
+                }
+            }
+        });
+        return snapshot;
+    }
+
     /** 方法说明：WriteBuffer flush 完成后清理缓存，同步摘除对应 businessKey 二级索引避免内存泄漏。 */
     public void evict(Long instanceId) {
         var removed = pendingChanges.remove(instanceId);
@@ -86,11 +119,20 @@ public class PendingChangeStore {
      * 无条件 remove 会把新变更一起删掉，导致强一致查询短暂回退到旧数据库状态。
      */
     public void evict(Long instanceId, long flushedLsn) {
-        pendingChanges.computeIfPresent(instanceId, (key, current) -> {
+        if (instanceId == null) {
+            return;
+        }
+        pendingChanges.compute(instanceId, (key, current) -> {
+            maxEvictedLsn.asMap().merge(instanceId, flushedLsn, Math::max);
+            if (current == null) {
+                return null;
+            }
             var flushedHead = current.headMap(flushedLsn, true);
             flushedHead.values().forEach(this::clearBusinessKeyIndex);
             flushedHead.clear();
-            if (current.isEmpty()) return null;
+            if (current.isEmpty()) {
+                return null;
+            }
             log.debug("运行时状态缓存按 LSN 清理 instanceId={} flushedLsn={} remaining={}",
                     instanceId, flushedLsn, current.size());
             return current;

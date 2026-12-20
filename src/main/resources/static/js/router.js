@@ -69,11 +69,14 @@ export async function renderRoute(route = parseHash().route, params = parseHash(
     });
     view.innerHTML = spinner();
     view.scrollTop = 0;
+    state.refresh = null;
     const renderer = routes.get(route) || routes.get('overview');
     currentCleanup = await renderer(params) || null;
-    state.refresh = async () => {
-      if (state.route === route) await renderRoute(route, parseHash().params);
-    };
+    if (!state.refresh) {
+      state.refresh = async () => {
+        if (state.route === route) await renderRoute(route, parseHash().params);
+      };
+    }
   } catch (error) {
     console.error(error);
     view.innerHTML = `<div class="error-state"><strong>页面加载失败</strong><p>${String(error?.message || error)}</p>

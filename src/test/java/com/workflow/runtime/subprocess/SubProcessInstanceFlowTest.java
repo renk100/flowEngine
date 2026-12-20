@@ -445,6 +445,50 @@ class SubProcessInstanceFlowTest {
                 "子流程恢复进入排他网关即使未命中条件也不应残留 WAITING 状态");
     }
 
+    @Test
+    /** 方法说明：子流程任务执行 JUMP_TO_NODE 跳回父流程节点时，子流程置 CANCELED、父流程不得误抑制回调并必须在目标节点创建待办任务。 */
+    void childJumpToParentNodeResumesParentAndCreatesTargetTasks() throws Exception {
+        String parentWithTerminatePolicy = "{\"processDefId\":" + PARENT_DEF_ID + ",\"version\":1,\"startNodeKey\":\"start\",\"nodes\":["
+                + "{\"key\":\"start\",\"type\":\"START\",\"edges\":[{\"target\":\"sub\"}]},"
+                + "{\"key\":\"sub\",\"type\":\"SUBPROCESS\",\"subProcessKeys\":[\"" + CHILD_KEY + "\"],"
+                + "\"completionCondition\":\"ALL\",\"onErrorPolicy\":\"TERMINATE_PARENT\",\"writebackVariables\":[\"result\"],"
+                + "\"edges\":[{\"target\":\"afterSub\"}]},"
+                + "{\"key\":\"afterSub\",\"type\":\"APPROVAL\",\"strategy\":\"OR_SIGN\",\"assignees\":[88],"
+                + "\"edges\":[{\"target\":\"jumpTarget\"},{\"target\":\"end\",\"trigger\":\"REJECT\"}]},"
+                + "{\"key\":\"jumpTarget\",\"type\":\"APPROVAL\",\"strategy\":\"OR_SIGN\",\"assignees\":[111],"
+                + "\"edges\":[{\"target\":\"end\"},{\"target\":\"end\",\"trigger\":\"REJECT\"}]},"
+                + "{\"key\":\"end\",\"type\":\"END\"}]}";
+        init(parentWithTerminatePolicy);
+        WorkflowInstanceView parent = startParent();
+        awaitSink(2);
+
+        long childTask = pendingTaskId(5001L);
+        Command jump = new Command();
+        jump.setCommandId("jump-child-to-parent");
+        jump.setAction(ActionType.JUMP_TO_NODE);
+        jump.setTaskId(childTask);
+        jump.setInstanceId(5001L);
+        jump.setTargetNodeDefKey("jumpTarget");
+        jump.setOperatorId(88L);
+        assertTrue(submitter.submit(jump), "子流程跳回父流程节点命令应被受理");
+        awaitSink(3);
+
+        assertEquals("CANCELED", service.detail(5001L).status(), "跳回主流程后子实例应为 CANCELED");
+
+        dispatchCompletionEvents();
+        awaitParentAt(parent.instanceId(), "jumpTarget");
+
+        assertEquals("RUNNING", service.detail(parent.instanceId()).status(),
+                "显式跳回主流程不得被 TERMINATE_PARENT 终止");
+        assertEquals(TokenState.ACTIVE, sink.lastTokenOf(parent.instanceId()).tokenState(),
+                "父流程跳审恢复后应为 ACTIVE");
+        ChangeSet resumeChangeSet = sink.changeSets().stream()
+                .filter(cs -> cs.getInstanceId().equals(parent.instanceId()))
+                .filter(cs -> !cs.getNewTasks().isEmpty())
+                .reduce((a, b) -> b).orElseThrow();
+        assertTrue(resumeChangeSet.getNewTasks().size() >= 1, "父流程目标节点 jumpTarget 必须创建新任务");
+    }
+
     /** 记录型 StorageSink：把 ChangeSet 应用到内存仓库并保存全部变更集供断言。 */
     private class RecordingSink implements StorageSink {
         private final List<ChangeSet> changeSets = new CopyOnWriteArrayList<>();
@@ -503,6 +547,15 @@ class SubProcessInstanceFlowTest {
                     instanceRepository.saveCurrentNode(new com.workflow.instance.CurrentNodeView(
                             current.instanceId(), current.nodeId(), current.nodeDefKey(),
                             current.status(), current.activatedAt()));
+                }
+                if (changeSet.getInstanceStatusChange() != null) {
+                    var sc = changeSet.getInstanceStatusChange();
+                    instanceRepository.findById(changeSet.getInstanceId()).ifPresent(existing ->
+                            instanceRepository.saveInstance(new WorkflowInstanceView(
+                                    existing.instanceId(), existing.processDefId(), existing.definitionVersion(),
+                                    existing.rootTokenId(), sc.newStatus(), existing.startedBy(), existing.variables(),
+                                    existing.startedAt(), LocalDateTime.now(), existing.parentProcessInstanceId(),
+                                    existing.parentActivityId(), existing.subProcessDepth())));
                 }
                 changeSet.getSubProcessRelationChanges().forEach(relation -> {
                     if ("CREATED".equals(relation.status())) {

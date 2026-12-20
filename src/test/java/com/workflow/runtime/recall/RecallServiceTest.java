@@ -919,6 +919,64 @@ class RecallServiceTest {
     }
 
     @Test
+    /** 方法说明：模拟旧实例重启扫描把子流程关系标为 RECALLED 后，撤回跳审必须恢复关系为 CREATED，重新跳审回父流程必须正常唤醒父节点并生成任务。 */
+    void recallChildJumpWhenRelationWasMarkedRecalledRestoresRelationAndAllowsReJump() {
+        registerDef(261L, "subReJump", """
+                {"processDefId":261,"version":1,"startNodeKey":"start","nodes":[
+                  {"key":"start","type":"START","edges":[{"target":"approve"}]},
+                  {"key":"approve","type":"APPROVAL","strategy":"OR_SIGN","assignees":[201],
+                   "edges":[{"target":"end"},{"target":"end","trigger":"REJECT"}]},
+                  {"key":"end","type":"END"}
+                ]}""");
+        registerDef(260L, "mainReJump", """
+                {"processDefId":260,"version":1,"startNodeKey":"start","nodes":[
+                  {"key":"start","type":"START","edges":[{"target":"sub"}]},
+                  {"key":"sub","type":"SUBPROCESS","subProcessKeys":["subReJump"],
+                   "completionCondition":"ALL","onErrorPolicy":"WAIT","edges":[{"target":"afterSub"}]},
+                  {"key":"afterSub","type":"APPROVAL","strategy":"OR_SIGN","assignees":[301],
+                   "edges":[{"target":"approval_6"},{"target":"end","trigger":"REJECT"}]},
+                  {"key":"approval_6","type":"APPROVAL","strategy":"OR_SIGN","assignees":[401],
+                   "edges":[{"target":"end"},{"target":"end","trigger":"REJECT"}]},
+                  {"key":"end","type":"END"}
+                ]}""");
+
+        long parentId = start(260L, Map.of()).instanceId();
+        flushAll();
+        long childId = relationMapper.findByParentInstance(parentId).getFirst().getChildInstanceId();
+        long childTask = taskForAssignee(childId, OP_201);
+
+        // 1) 第一次跨流程跳审到 approval_6，但不投递完成事件（模拟修复前被误丢弃）
+        act(childId, childTask, OP_201, ActionType.JUMP_TO_NODE, null, "approval_6", null);
+        flushAll();
+        assertEquals("CANCELED", queryService.queryStatus(childId).orElseThrow().status());
+
+        // 2) 模拟重启扫描 submitResumeRecovered 将 CANCELED 子流程关系收敛为 RECALLED
+        relationMapper.markTerminal(childId, "RECALLED", LocalDateTime.now());
+        assertEquals("RECALLED", relationMapper.findByChildInstance(childId).getStatus());
+
+        // 3) 撤回子流程的 JUMP_TO_NODE -> 必须复活子流程并将父子关系恢复为 CREATED
+        RecallResult recalled = recall(childTask, OP_201, "撤回跳审");
+        assertTrue(recalled.recalled());
+        assertEquals("RUNNING", queryService.queryStatus(childId).orElseThrow().status());
+        flushAll();
+        assertEquals("CREATED", relationMapper.findByChildInstance(childId).getStatus(),
+                "父仍 WAITING 且关系已为 RECALLED 时，撤回子流程跳审必须将关系恢复为 CREATED");
+
+        // 4) 重新跳审至 approval_6 并派发完成事件 -> 父流程必须正常唤醒并在 approval_6 创建待办
+        act(childId, childTask, OP_201, ActionType.JUMP_TO_NODE, null, "approval_6", null);
+        flushAll();
+        assertEquals("CANCELED", queryService.queryStatus(childId).orElseThrow().status());
+        dispatchCompletionEventsForChild(childId);
+        flushAll();
+
+        assertEquals("RUNNING", queryService.queryStatus(parentId).orElseThrow().status());
+        assertEquals(List.of("approval_6"), currentNodeKeys(parentId),
+                "重新跳审后父流程必须推进到 approval_6");
+        long targetTask = taskForAssignee(parentId, 401L);
+        assertTrue(isTaskInFeed(targetTask), "approval_6 必须创建待办任务");
+    }
+
+    @Test
     /** 方法说明：F-01 验证跨分片撤回中途失败时的逆向自动补偿（分支 A 子取消后父失败自动恢复子为 RUNNING；分支 B 父回滚后子失败自动恢复父为 B）。 */
     void crossInstanceRecallAutomaticallyCompensatesWhenSecondPhaseFails() {
         registerDef(251L, "subComp", """

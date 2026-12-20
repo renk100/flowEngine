@@ -868,6 +868,10 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 executionTokenCache.put(instanceId, instanceKeyToken);
             }
         }
+        // WAL/同步持久化确认后统一发布内存态：状态缓存、任务路由、待办源、节点 Holder、终态清理。
+        // 必须在非 durablePipeline 路径投递 WriteBuffer 之前执行，确保 pendingChangeStore.update 先于 flush/evict。
+        // 命令路径与异步续跑路径共用（见 processOne），保证两条路径的内存发布语义一致。
+        publishCommittedState(instanceId, context.nodeState, updatedToken, result, changeSet, lsn);
         if (!context.durablePipelineSubmitted && writeBuffer != null && changeSet != null) {
             WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);
             if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {
@@ -876,9 +880,6 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         instanceId, lsn, shardKey);
             }
         }
-        // WAL/同步持久化确认后统一发布内存态：状态缓存、任务路由、待办源、节点 Holder、终态清理。
-        // 命令路径与异步续跑路径共用（见 processOne），保证两条路径的内存发布语义一致。
-        publishCommittedState(instanceId, context.nodeState, updatedToken, result, changeSet, lsn);
         // 异步模式（ASYNC）：决策单元已提交，把"Token 已推进但节点未激活"的激活意图
         // 交给异步驱动后台续跑——下游自动链与本次请求解耦，请求即刻返回。
         if (mode == TransitionMode.ASYNC

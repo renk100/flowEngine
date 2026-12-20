@@ -95,8 +95,9 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         this.objectMapper = objectMapper == null ? tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build() : objectMapper;
     }
 
-    /** 跨实例退回/跳转时待写入的实例终态（REJECTED/CANCELED）；每次执行前重置。 */
-    private String changeSetMarker;
+    /** 动作规划结果：同时携带跨实例退回/跳转时的实例终态，避免单例执行器使用可变实例字段。 */
+    private record ActionPlan(List<PlannedAction> actions, String parentReturnInstanceStatus) {
+    }
 
     /** 方法说明：执行审批节点命令批次，并输出 ChangeSet 与 Kernel 调度信号。
      *  核心逻辑：
@@ -124,7 +125,8 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         List<Command> approvalCommands = command.commands().stream()
                 .filter(item -> item.getAction() == ActionType.APPROVE || item.getAction() == ActionType.REJECT)
                 .toList();
-        plannedActions.addAll(actionPlannedActions(command, nodeDef));
+        ActionPlan actionPlan = actionPlannedActions(command, nodeDef);
+        plannedActions.addAll(actionPlan.actions());
         List<Command> effectiveCommands = new ArrayList<>(approvalCommands);
         // ④ 展开节点级超时批次为逐个任务命令，AUTO_APPROVE/AUTO_REJECT 折算成真实审批动作，
         //    与人工审批同一路径求值（保证签核策略对"超时通过"同样生效）
@@ -154,8 +156,8 @@ public class ApprovalNodeExecutor implements NodeExecutor {
         //    跨实例退回/跳转同样以实例终态收口（REJECTED/CANCELED），控制权交回主流程。
         if (command.commands().stream().anyMatch(item -> item.getAction() == ActionType.WITHDRAW)) {
             changeSet.setInstanceStatusChange(new InstanceStatusChange("RUNNING", "CANCELED"));
-        } else if (changeSetMarker != null) {
-            changeSet.setInstanceStatusChange(new InstanceStatusChange("RUNNING", changeSetMarker));
+        } else if (actionPlan.parentReturnInstanceStatus() != null) {
+            changeSet.setInstanceStatusChange(new InstanceStatusChange("RUNNING", actionPlan.parentReturnInstanceStatus()));
         }
         // ⑧ 附加能力：节点级超时调度登记 / 生命周期事件 / 审计 / 命令携带变量落库 / 条件线覆盖默认出口
         appendTimeoutSchedule(changeSet, command, nodeDef, freshActivation);
@@ -427,9 +429,9 @@ public class ApprovalNodeExecutor implements NodeExecutor {
      *  - JUMP_TO_NODE/REJECT_TO_NODE：作废/驳回源任务 → 节点置 JUMPED → 激活目标节点
      *    （跳转/退回的本质 = 结束当前节点并激活指定节点）。
      *  - WITHDRAW：节点置 VOIDED（实例 CANCELED 由 execute 里统一补 InstanceStatusChange）。 */
-    private List<PlannedAction> actionPlannedActions(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
+    private ActionPlan actionPlannedActions(NodeExecutionCommand command, ExecutionGraphNode nodeDef) {
         List<PlannedAction> plannedActions = new ArrayList<>();
-        changeSetMarker = null;
+        String parentReturnInstanceStatus = null;
         for (Command item : command.commands()) {
             ActionType action = item.getAction();
             if (action == ActionType.ADD_SIGN || action == ActionType.TRANSFER) {
@@ -461,7 +463,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 //     而是把子实例置终态，由终态事件携带父目标节点、恢复链把父 Token 移动到该节点。
                 if (item.getExtra().containsKey(
                         SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET)) {
-                    changeSetMarker = action == ActionType.JUMP_TO_NODE ? "CANCELED" : "REJECTED";
+                    parentReturnInstanceStatus = action == ActionType.JUMP_TO_NODE ? "CANCELED" : "REJECTED";
                 } else {
                     plannedActions.add(PlannedAction.activateTargetNode(item.getTargetNodeDefKey(), nodeDef.defaultChainDepth()));
                 }
@@ -470,7 +472,7 @@ public class ApprovalNodeExecutor implements NodeExecutor {
                 plannedActions.add(PlannedAction.terminateNode(NodeStatus.VOIDED));
             }
         }
-        return plannedActions;
+        return new ActionPlan(plannedActions, parentReturnInstanceStatus);
     }
 
     /** 方法说明：解析动作源任务；未指定时仅允许节点恰好有一个待办任务。 */

@@ -1482,10 +1482,127 @@ public class WorkflowInstanceService {
     }
 
     /**
-     * 方法说明：按流程定义查询最近实例，供运行控台建立实例选择卡片。
+     * 方法说明：按流程定义查询最近实例，供运行控台建立实例选择卡片（读库前后快照 PendingChangeStore 并叠加 Holder，
+     * 确保异步 WriteBuffer 刷盘窗口内新建与终态实例均实时可见）。
      */
     public List<WorkflowInstanceView> listByProcessDefId(Long processDefId) {
-        return repository.findByProcessDefId(processDefId);
+        if (processDefId == null) {
+            return repository.findByProcessDefId(null);
+        }
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null
+                ? Map.of() : pendingChangeStore.snapshotAll();
+        List<WorkflowInstanceView> dbRows = repository.findByProcessDefId(processDefId);
+        Map<Long, List<ChangeSet>> postPending = pendingChangeStore == null
+                ? Map.of() : pendingChangeStore.snapshotAll();
+        if (prePending.isEmpty() && postPending.isEmpty() && nodeStateContainerManager == null) {
+            return dbRows;
+        }
+        Map<Long, WorkflowInstanceView> merged = new LinkedHashMap<>();
+        for (WorkflowInstanceView row : dbRows) {
+            if (row != null && row.instanceId() != null) {
+                merged.put(row.instanceId(), row);
+            }
+        }
+        mergePendingStartedInstances(merged, processDefId, prePending);
+        mergePendingStartedInstances(merged, processDefId, postPending);
+
+        List<WorkflowInstanceView> overlaid = new ArrayList<>(merged.size());
+        for (WorkflowInstanceView view : merged.values()) {
+            Long instId = view.instanceId();
+            String effectiveStatus = resolveEffectiveInstanceStatus(
+                    instId, view.status(), prePending.getOrDefault(instId, List.of()),
+                    postPending.getOrDefault(instId, List.of()));
+            if (Objects.equals(effectiveStatus, view.status())) {
+                overlaid.add(view);
+            } else {
+                LocalDateTime finishedAt = isTerminalInstanceStatus(effectiveStatus)
+                        ? (view.finishedAt() != null ? view.finishedAt() : LocalDateTime.now())
+                        : null;
+                overlaid.add(new WorkflowInstanceView(
+                        view.instanceId(), view.processDefId(), view.definitionVersion(),
+                        view.rootTokenId(), effectiveStatus, view.startedBy(), view.variables(),
+                        view.startedAt(), finishedAt, view.parentProcessInstanceId(),
+                        view.parentActivityId(), view.subProcessDepth(), view.businessKey()));
+            }
+        }
+        int limit = Math.max(dbRows.size(), 200);
+        return overlaid.stream()
+                .sorted(Comparator.comparing(WorkflowInstanceView::instanceId,
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(limit)
+                .toList();
+    }
+
+    private void mergePendingStartedInstances(Map<Long, WorkflowInstanceView> merged,
+                                              Long processDefId,
+                                              Map<Long, List<ChangeSet>> pendingMap) {
+        if (pendingMap == null || pendingMap.isEmpty()) {
+            return;
+        }
+        for (var entry : pendingMap.entrySet()) {
+            Long instId = entry.getKey();
+            if (instId == null || merged.containsKey(instId)) {
+                continue;
+            }
+            for (ChangeSet cs : entry.getValue()) {
+                var start = cs.getInstanceStartChange();
+                if (start != null && Objects.equals(processDefId, start.processDefId())) {
+                    merged.putIfAbsent(instId, new WorkflowInstanceView(
+                            start.instanceId(), start.processDefId(), start.definitionVersion(),
+                            start.rootTokenId(), start.status(), start.startedBy(), start.variables(),
+                            start.startedAt(), isTerminalInstanceStatus(start.status()) ? LocalDateTime.now() : null,
+                            start.parentProcessInstanceId(), start.parentActivityId(),
+                            start.subProcessDepth(), start.businessKey()));
+                    break;
+                }
+            }
+        }
+    }
+
+    private String resolveEffectiveInstanceStatus(Long instanceId,
+                                                  String baselineStatus,
+                                                  List<ChangeSet> preChanges,
+                                                  List<ChangeSet> postChanges) {
+        for (int i = postChanges.size() - 1; i >= 0; i--) {
+            var sc = postChanges.get(i).getInstanceStatusChange();
+            if (sc != null && sc.newStatus() != null) {
+                return sc.newStatus();
+            }
+        }
+        if (nodeStateContainerManager != null && instanceId != null) {
+            Optional<String> holderStatus = nodeStateContainerManager.status(instanceId);
+            if (holderStatus.isPresent() && holderStatus.get() != null) {
+                return holderStatus.get();
+            }
+        }
+        if (!preChanges.isEmpty()) {
+            com.workflow.changeset.InstanceStatusChange firstPre = null;
+            com.workflow.changeset.InstanceStatusChange lastPre = null;
+            for (ChangeSet cs : preChanges) {
+                var sc = cs.getInstanceStatusChange();
+                if (sc != null && sc.newStatus() != null) {
+                    if (firstPre == null) {
+                        firstPre = sc;
+                    }
+                    lastPre = sc;
+                }
+            }
+            if (firstPre != null && (firstPre.oldStatus() == null
+                    || firstPre.oldStatus().equalsIgnoreCase(baselineStatus))) {
+                return lastPre.newStatus();
+            }
+        }
+        return baselineStatus;
+    }
+
+    private static boolean isTerminalInstanceStatus(String status) {
+        if (status == null) {
+            return false;
+        }
+        return "COMPLETED".equalsIgnoreCase(status)
+                || "REJECTED".equalsIgnoreCase(status)
+                || "CANCELED".equalsIgnoreCase(status)
+                || "TERMINATED".equalsIgnoreCase(status);
     }
 
     /**

@@ -75,6 +75,7 @@ export async function api(path, options = {}) {
   try {
     const response = await fetch(API_BASE + path, {
       credentials: 'same-origin',
+      cache: 'no-store',
       ...options,
       headers,
       signal: controller.signal,

@@ -478,12 +478,29 @@ public class RecallService {
                 if (waitingParent == null) {
                     throw new RecallNotAllowedException("父流程已离开子流程等待节点，无法从子流程撤回 parentInstanceId=" + parentId);
                 }
+                SubProcessRelationEntity restoredFromRel = null;
+                if (rel != null && !"CREATED".equalsIgnoreCase(rel.getStatus())) {
+                    String restoreStatus = "RECALLED".equalsIgnoreCase(rel.getStatus())
+                            ? "COMPENSATED_CREATED" : "REOPENED";
+                    ChangeSet parentCs = new ChangeSet();
+                    parentCs.setInstanceId(parentId);
+                    parentCs.setNodeId(waitingParent.currentNodeKey() != null
+                            ? NodeIdCodec.nodeIdFor(waitingParent.tokenId(), waitingParent.currentNodeKey())
+                            : rel.getParentNodeId());
+                    parentCs.addSubProcessRelationChange(relationWithStatus(rel, restoreStatus, null));
+                    submitter.commitAndPublishRecall(new RecallCommitRequest(
+                            parentId, parentCs, List.of(), List.of(), null,
+                            false, List.of(), List.of(), List.of(), false, null));
+                    restoredFromRel = rel;
+                    log.info("子流程撤回时恢复非 CREATED 子流程关系 parentInstanceId={} childInstanceId={} relationRestoredFrom={} restoreStatus={}",
+                            parentId, childId, rel.getStatus(), restoreStatus);
+                }
                 if (subProcessCoordinator != null) {
                     subProcessCoordinator.suppressCompletion(childId, childTerminalLsn);
                 }
                 if (parentCompensations != null) {
                     parentCompensations.add(ParentRevivalCompensation.suppressedOnly(
-                            parentId, childId, childTerminalLsn));
+                            parentId, childId, childTerminalLsn, restoredFromRel));
                 }
                 log.info("子流程回调尚未被父流程消费，已抑制旧完成回调 LSN 并锁定父等待态 parentInstanceId={} childInstanceId={} lsn={}",
                         parentId, childId, childTerminalLsn);
@@ -648,6 +665,28 @@ public class RecallService {
                 subProcessCoordinator.clearSuppressedCompletion(comp.childId(), comp.childTerminalLsn());
             }
             if (comp.suppressedOnly()) {
+                SubProcessRelationEntity prevRel = comp.previousRelation();
+                if (prevRel != null && !"CREATED".equalsIgnoreCase(prevRel.getStatus())) {
+                    try {
+                        submitter.executeInInstanceShard(comp.parentId(),
+                                commandId + "-compensate-parent-rel-" + comp.childId(), () -> {
+                            ChangeSet relCompCs = new ChangeSet();
+                            relCompCs.setInstanceId(comp.parentId());
+                            relCompCs.setNodeId(prevRel.getParentNodeId());
+                            LocalDateTime restoredCompletedAt = prevRel.getCompletedAt() != null
+                                    ? prevRel.getCompletedAt() : LocalDateTime.now();
+                            relCompCs.addSubProcessRelationChange(
+                                    relationWithStatus(prevRel, prevRel.getStatus(), restoredCompletedAt));
+                            submitter.commitAndPublishRecall(new RecallCommitRequest(
+                                    comp.parentId(), relCompCs, List.of(), List.of(), null,
+                                    false, List.of(), List.of(), List.of(), false, null));
+                            return true;
+                        });
+                    } catch (RuntimeException relCompError) {
+                        log.error("子流程复活失败后回退关系状态失败 parentInstanceId={} childInstanceId={} targetStatus={}",
+                                comp.parentId(), comp.childId(), prevRel.getStatus(), relCompError);
+                    }
+                }
                 continue;
             }
             ActionRecallRecord resume = comp.parentResume();
@@ -1482,8 +1521,13 @@ public class RecallService {
             List<CanceledChildCompensation> canceledDownstreamChildren) {
 
         static ParentRevivalCompensation suppressedOnly(long parentId, long childId, long childTerminalLsn) {
+            return suppressedOnly(parentId, childId, childTerminalLsn, null);
+        }
+
+        static ParentRevivalCompensation suppressedOnly(long parentId, long childId, long childTerminalLsn,
+                                                        SubProcessRelationEntity previousRelation) {
             return new ParentRevivalCompensation(parentId, childId, childTerminalLsn, true,
-                    null, null, List.of(), List.of(), List.of(), Map.of(), null, List.of(), List.of());
+                    null, null, List.of(), List.of(), List.of(), Map.of(), previousRelation, List.of(), List.of());
         }
     }
 

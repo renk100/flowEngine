@@ -5,7 +5,7 @@ import { navigate, buildHash } from './router.js';
 import { setPage, emptyState, icon, confirmDialog, modal, idChip, defOptionLabel, renderOperationTimeline, bindOperationTimeline } from './ui.js';
 import { mountDiagram } from './diagram.js';
 import {
-  esc, fmtDate, relativeTime, statusPill, TASK_STATUS_NAME, commandId, safeJsonParse,
+  state, esc, fmtDate, relativeTime, statusPill, TASK_STATUS_NAME, commandId, safeJsonParse,
   nodeLabel, prettyJson,
 } from './store.js';
 import { openTask } from './tasks.js';
@@ -22,8 +22,15 @@ let auditViewMode = 'timeline';
 let filterStatus = '';
 let filterKeyword = '';
 let diagram = null;
-let autoTimer = null;
+let followUpTimer = null;
 let currentHost = null;
+
+function clearFollowUp() {
+  if (followUpTimer) {
+    clearTimeout(followUpTimer);
+    followUpTimer = null;
+  }
+}
 
 export async function render(params = {}) {
   setPage('实例运行', '强一致实例详情、活跃节点运行图与父子流程追踪');
@@ -34,14 +41,18 @@ export async function render(params = {}) {
   filterStatus = '';
   filterKeyword = '';
   data = null;
+  clearFollowUp();
   const view = document.getElementById('view');
   view.innerHTML = '<div class="loading"><span class="spinner"></span>加载实例…</div>';
   try {
     const defs = await loadDefinitions();
     if (!defId && !instanceId && defs.length) defId = String(defs[0].id);
-    if (instanceId) await loadInstance(instanceId);
+    if (instanceId) await loadInstance(instanceId, { refreshList: true });
     else if (defId) await loadInstanceList();
     renderPage(view, defs);
+    state.refresh = async (ctx = {}) => {
+      if (state.route === 'instances') await refreshTargeted(view, defs, ctx);
+    };
   } catch (error) {
     fail(error);
     view.innerHTML = emptyState('实例加载失败', error.message, '<button class="btn primary" data-action="retry">重试</button>');
@@ -50,8 +61,7 @@ export async function render(params = {}) {
   return () => {
     diagram?.destroy();
     diagram = null;
-    if (autoTimer) clearInterval(autoTimer);
-    autoTimer = null;
+    clearFollowUp();
   };
 }
 
@@ -59,7 +69,105 @@ async function loadInstanceList() {
   instances = await get('/api/v1/definitions/' + defId + '/instances');
 }
 
-async function loadInstance(id) {
+function syncDetailIntoInstanceList(detail) {
+  if (!detail?.instanceId) return;
+  const idx = instances.findIndex((item) => String(item.instanceId) === String(detail.instanceId));
+  if (idx >= 0) {
+    instances[idx] = {
+      ...instances[idx],
+      status: detail.status,
+      finishedAt: detail.finishedAt,
+    };
+  } else if (String(detail.processDefId) === String(defId)) {
+    instances = [detail, ...instances];
+  }
+}
+
+function patchSidebarInstanceItem(view, detail, defs) {
+  if (!detail?.instanceId) return;
+  syncDetailIntoInstanceList(detail);
+  const host = view.querySelector('#instance-list');
+  if (!host) return;
+  const targetId = String(detail.instanceId);
+  host.querySelectorAll('.instance-item[data-instance]').forEach((el) => {
+    el.classList.toggle('active', String(el.dataset.instance) === targetId);
+  });
+  if (filterStatus && detail.status !== filterStatus) {
+    updateInstanceList(view, defs);
+    return;
+  }
+  const row = host.querySelector(`.instance-item[data-instance="${CSS.escape(targetId)}"]`);
+  if (!row) {
+    if (String(detail.processDefId) === String(defId)) {
+      updateInstanceList(view, defs);
+    }
+    return;
+  }
+  const dot = row.querySelector('.instance-status-dot');
+  if (dot) dot.className = `instance-status-dot ${detail.status}`;
+  const pill = row.querySelector('.pill');
+  if (pill) pill.outerHTML = statusPill(detail.status);
+}
+
+function renderDetailSection(view, defs) {
+  if (diagram) { diagram.destroy(); diagram = null; }
+  const detailHost = view.querySelector('#instance-detail');
+  if (!detailHost) {
+    renderPage(view, defs);
+    return;
+  }
+  detailHost.innerHTML = data
+    ? renderDetail()
+    : emptyState('选择一个实例', '左侧实例列表点击查看详情，或直接输入实例 ID。',
+      '<button class="btn ghost" data-action="search-id">按实例 ID 打开</button>');
+  if (data) bindDetail(detailHost, view, defs);
+  else detailHost.querySelector('[data-action="search-id"]')?.addEventListener('click', () => openInstanceSearch(view, defs));
+}
+
+async function refreshTargeted(view, defs, ctx = {}) {
+  clearFollowUp();
+  if (!instanceId) {
+    try {
+      await loadInstanceList();
+      updateInstanceList(view, defs);
+    } catch (error) { fail(error); }
+    return;
+  }
+  const targetId = instanceId;
+  const currentTab = tab;
+  try {
+    await loadInstance(targetId, { refreshList: false });
+    if (state.route !== 'instances' || instanceId !== targetId) return;
+    tab = currentTab;
+    patchSidebarInstanceItem(view, data.detail, defs);
+    renderDetailSection(view, defs);
+
+    // 若操作的是子流程任务且父实例仍 RUNNING，单次延迟 450ms 检查一次异步回调（无循环轮询）
+    const actedOnChild = ctx?.task && String(ctx.task.instanceId) !== String(targetId);
+    if (actedOnChild && data?.detail?.status === 'RUNNING') {
+      const prevStatus = data.detail.status;
+      const prevNodeKey = (data.current || []).map((n) => `${n.nodeDefKey || n.nodeId}:${n.status || ''}`).sort().join('|');
+      followUpTimer = setTimeout(async () => {
+        followUpTimer = null;
+        if (state.route !== 'instances' || instanceId !== targetId || data?.detail?.status !== 'RUNNING') return;
+        const st = await safeGet('/api/v1/instances/' + targetId + '/status', null);
+        if (st?.status && st.status !== prevStatus) {
+          await refreshTargeted(view, defs);
+          return;
+        }
+        const nodes = await safeGet('/api/v1/instances/' + targetId + '/current-nodes', null);
+        if (Array.isArray(nodes)) {
+          const nextNodeKey = nodes.map((n) => `${n.nodeDefKey || n.nodeId}:${n.status || ''}`).sort().join('|');
+          if (nextNodeKey !== prevNodeKey) {
+            await refreshTargeted(view, defs);
+          }
+        }
+      }, 450);
+    }
+  } catch (error) { fail(error); }
+}
+
+async function loadInstance(id, { refreshList = true } = {}) {
   instanceId = String(id);
   const [detail, current, tasks, auditLogs, records, variables, subProcesses, parent] = await Promise.all([
     get('/api/v1/instances/' + instanceId),
@@ -99,9 +207,10 @@ async function loadInstance(id) {
     parentDefinition,
   };
   defId = String(detail.processDefId);
-  if (!instances.some((item) => String(item.instanceId) === instanceId)) {
+  if (refreshList || !instances.some((item) => String(item.instanceId) === instanceId)) {
     try { await loadInstanceList(); } catch { /* detail can still render */ }
   }
+  syncDetailIntoInstanceList(detail);
   syncUrl();
 }
 
@@ -197,21 +306,32 @@ function renderPage(view, defs) {
   view.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', async () => {
     const action = el.dataset.action;
     if (action === 'refresh-list') {
-      try { await loadInstanceList(); renderPage(view, defs); } catch (error) { fail(error); }
+      try { await loadInstanceList(); updateInstanceList(view, defs); } catch (error) { fail(error); }
     } else if (action === 'reload') {
-      if (instanceId) await openInstance(instanceId, view, defs);
-      else { await loadInstanceList(); renderPage(view, defs); }
+      if (instanceId) await refreshTargeted(view, defs);
+      else { try { await loadInstanceList(); updateInstanceList(view, defs); } catch (error) { fail(error); } }
     } else if (action === 'start') openStartModal(defs);
     else if (action === 'search-id') openInstanceSearch(view, defs);
   }));
-  if (data) bindDetail(view, defs);
+  const detailHost = view.querySelector('#instance-detail');
+  if (data && detailHost) bindDetail(detailHost, view, defs);
 }
 
 async function openInstance(id, view, defs) {
+  clearFollowUp();
+  const prevDefId = defId;
   instanceId = String(id);
   try {
-    await loadInstance(instanceId);
-    renderPage(view, defs);
+    await loadInstance(instanceId, { refreshList: false });
+    if (defId !== prevDefId) {
+      const select = view.querySelector('#instance-def');
+      if (select) select.value = defId;
+      try { await loadInstanceList(); } catch { /* ignore */ }
+      updateInstanceList(view, defs);
+    } else {
+      patchSidebarInstanceItem(view, data.detail, defs);
+    }
+    renderDetailSection(view, defs);
   } catch (error) { fail(error); }
 }
 
@@ -381,41 +501,41 @@ function renderSubprocessTab() {
     </article>`).join('')}</div>`;
 }
 
-function bindDetail(view, defs) {
-  view.querySelectorAll('[data-tab]').forEach((el) => el.addEventListener('click', () => {
+function bindDetail(detailHost, view, defs) {
+  detailHost.querySelectorAll('[data-tab]').forEach((el) => el.addEventListener('click', () => {
     tab = el.dataset.tab;
     syncUrl();
-    renderPage(view, defs);
+    renderDetailSection(view, defs);
   }));
-  view.querySelectorAll('[data-goto-tab]').forEach((el) => el.addEventListener('click', () => {
+  detailHost.querySelectorAll('[data-goto-tab]').forEach((el) => el.addEventListener('click', () => {
     tab = el.dataset.gotoTab;
     syncUrl();
-    renderPage(view, defs);
+    renderDetailSection(view, defs);
   }));
-  view.querySelector('#include-sub-tasks')?.addEventListener('change', async (event) => {
+  detailHost.querySelector('#include-sub-tasks')?.addEventListener('change', async (event) => {
     includeSubTasks = event.target.checked;
-    await refreshDetail(view, defs);
+    await refreshTargeted(view, defs);
   });
-  view.querySelectorAll('[data-action="detail-refresh"]').forEach((el) => el.addEventListener('click', () => refreshDetail(view, defs)));
-  view.querySelector('[data-action="withdraw-instance"]')?.addEventListener('click', () => withdrawInstance(view, defs));
-  view.querySelectorAll('[data-parent]').forEach((el) => el.addEventListener('click', () => openInstance(el.dataset.parent, view, defs)));
-  view.querySelectorAll('[data-open-instance], [data-child-instance]').forEach((el) => el.addEventListener('click', () => {
+  detailHost.querySelectorAll('[data-action="detail-refresh"]').forEach((el) => el.addEventListener('click', () => refreshTargeted(view, defs)));
+  detailHost.querySelector('[data-action="withdraw-instance"]')?.addEventListener('click', () => withdrawInstance(view, defs));
+  detailHost.querySelectorAll('[data-parent]').forEach((el) => el.addEventListener('click', () => openInstance(el.dataset.parent, view, defs)));
+  detailHost.querySelectorAll('[data-open-instance], [data-child-instance]').forEach((el) => el.addEventListener('click', () => {
     openInstance(el.dataset.openInstance || el.dataset.childInstance, view, defs);
   }));
-  view.querySelectorAll('[data-task-row]').forEach((row) => row.addEventListener('click', (event) => {
+  detailHost.querySelectorAll('[data-task-row]').forEach((row) => row.addEventListener('click', (event) => {
     if (event.target.closest('button, a, [data-copy]') || window.getSelection()?.toString()) return;
     openTask(row.dataset.taskRow);
   }));
   if (tab === 'audit') {
-    bindOperationTimeline(view.querySelector('#detail-tab-body'), {
-      onFilter: (next) => { auditFilter = next; renderPage(view, defs); },
-      onOrder: (next) => { auditOrder = next; renderPage(view, defs); },
-      onViewMode: (next) => { auditViewMode = next; renderPage(view, defs); },
+    bindOperationTimeline(detailHost.querySelector('#detail-tab-body'), {
+      onFilter: (next) => { auditFilter = next; renderDetailSection(view, defs); },
+      onOrder: (next) => { auditOrder = next; renderDetailSection(view, defs); },
+      onViewMode: (next) => { auditViewMode = next; renderDetailSection(view, defs); },
       onOpenTask: (taskId) => openTask(taskId),
       onOpenInstance: (childId) => openInstance(childId, view, defs),
     });
   }
-  if (tab === 'graph') mountRuntimeGraph(view);
+  if (tab === 'graph') mountRuntimeGraph(detailHost);
 }
 
 function mountRuntimeGraph(view) {
@@ -439,17 +559,7 @@ function mountRuntimeGraph(view) {
 }
 
 async function refreshDetail(view, defs) {
-  const id = instanceId;
-  const currentTab = tab;
-  try {
-    await loadInstance(id);
-    tab = currentTab;
-    renderPage(view, defs);
-    if (autoTimer) clearInterval(autoTimer);
-    if (data?.detail?.status === 'RUNNING') {
-      autoTimer = setInterval(() => { if (document.querySelector('#runtime-graph')) mountRuntimeGraph(document.getElementById('view')); }, 8000);
-    }
-  } catch (error) { fail(error); }
+  await refreshTargeted(view, defs);
 }
 
 async function withdrawInstance(view, defs) {

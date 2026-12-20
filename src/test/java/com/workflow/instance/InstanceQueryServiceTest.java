@@ -300,4 +300,50 @@ class InstanceQueryServiceTest {
 
         assertEquals("RUNNING", service.queryStatus(1001L).orElseThrow().status());
     }
+
+    @Test
+    /** 方法说明：读库期间 PendingChangeStore 被 WriteBuffer 刷盘驱逐时，queryDetail 仍能从 prePending 或 Holder 读到 COMPLETED，且复活后立即恢复 RUNNING。 */
+    void queryDetailStaysConsistentAcrossEvictionAndRevival() {
+        ExecutionTokenRepository execRepo = TestDoubles.executionTokenRepository();
+        ExecutionTokenCache execCache = new L1ExecutionTokenCache(100);
+        PendingChangeStore pendingStore = new PendingChangeStore();
+        NodeStateContainerManager holders = new NodeStateContainerManager(10);
+
+        WorkflowInstanceView staleRunning = new WorkflowInstanceView(
+                1001L, 100L, 1, 9001L, "RUNNING", 88L, Map.of(), LocalDateTime.now(), null);
+        WorkflowInstanceView flushedCompleted = new WorkflowInstanceView(
+                1001L, 100L, 1, 9001L, "COMPLETED", 88L, Map.of(), LocalDateTime.now(), LocalDateTime.now());
+        java.util.concurrent.atomic.AtomicReference<WorkflowInstanceView> dbRow =
+                new java.util.concurrent.atomic.AtomicReference<>(staleRunning);
+
+        WorkflowInstanceRepository instanceRepo = new WorkflowInstanceRepository() {
+            @Override public void saveInstance(WorkflowInstanceView instance) { dbRow.set(instance); }
+            @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
+            @Override public void appendRecord(WorkflowRecordView record) { }
+            @Override public java.util.Optional<WorkflowInstanceView> findById(Long instanceId) {
+                pendingStore.evict(instanceId, 100L);
+                return java.util.Optional.ofNullable(dbRow.get());
+            }
+            @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
+        };
+
+        ChangeSet completeCs = new ChangeSet();
+        completeCs.setInstanceId(1001L);
+        completeCs.setLsn(100L);
+        completeCs.setInstanceStatusChange(new com.workflow.changeset.InstanceStatusChange("RUNNING", "COMPLETED"));
+        pendingStore.update(1001L, completeCs);
+
+        InstanceQueryService service = new InstanceQueryService(execRepo, execCache, pendingStore, instanceRepo, holders);
+        WorkflowInstanceView detail1 = service.queryDetail(1001L).orElseThrow();
+        assertEquals("COMPLETED", detail1.status());
+        assertTrue(detail1.finishedAt() != null, "终态详情应带 finishedAt");
+
+        // 模拟 DB 已落 COMPLETED，随后撤回复活发布 RUNNING 到 Holder -> queryDetail 立即返回 RUNNING
+        dbRow.set(flushedCompleted);
+        holders.publishStatus(1001L, "RUNNING");
+        WorkflowInstanceView detail2 = service.queryDetail(1001L).orElseThrow();
+        assertEquals("RUNNING", detail2.status());
+        assertEquals(null, detail2.finishedAt());
+    }
 }

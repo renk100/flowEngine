@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.LongSupplier;
 import com.workflow.resolver.CommandResolver;
@@ -121,6 +122,12 @@ public class SubProcessCoordinator implements AutoCloseable {
             Caffeine.newBuilder()
                     .maximumSize(100_000)
                     .build();
+    /** 已确认非子流程实例的负缓存：避免重启后普通实例终态重复回源实例表/关系表。 */
+    private final Cache<Long, Boolean> nonChildInstances =
+            Caffeine.newBuilder()
+                    .maximumSize(200_000)
+                    .expireAfterWrite(java.time.Duration.ofMinutes(30))
+                    .build();
 
     /** 已被撤回复活的“完成 WAL LSN”抑制窗：防止子流程刚撤回时，在途异步 SUB_PROCESS_COMPLETED 误唤醒父流程。 */
     private final Cache<Long, Long> suppressedCompletionLsn =
@@ -205,11 +212,13 @@ public class SubProcessCoordinator implements AutoCloseable {
 
     /** 方法说明：登记已启动或被撤回复活的子流程实例，保证后续再次完成时正确发出回调。 */
     public void registerChildInstance(long childInstanceId) {
+        nonChildInstances.invalidate(childInstanceId);
         childInstances.put(childInstanceId, Boolean.TRUE);
     }
 
     /** 方法说明：登记子流程被撤回复活：保留子流程标记、抑制旧 LSN 回调并在再次终态前阻断陈旧恢复。 */
     public void markChildRevived(long childInstanceId, long completedLsn) {
+        nonChildInstances.invalidate(childInstanceId);
         childInstances.put(childInstanceId, Boolean.TRUE);
         revivedChildrenPendingCompletion.put(childInstanceId, Boolean.TRUE);
         if (completedLsn > 0) {
@@ -233,7 +242,8 @@ public class SubProcessCoordinator implements AutoCloseable {
         suppressedCompletionLsn.asMap().remove(childInstanceId, completedLsn);
     }
 
-    private boolean isCompletionSuppressed(Long childInstanceId, Long triggerLsn) {
+    private boolean isCompletionSuppressed(Long parentInstanceId, Long childInstanceId, Long triggerLsn,
+                                           String childStatus, String parentReturnTarget) {
         if (revivedChildrenPendingCompletion.getIfPresent(childInstanceId) != null) {
             return true;
         }
@@ -241,7 +251,16 @@ public class SubProcessCoordinator implements AutoCloseable {
         if (suppressed != null && suppressed > 0 && triggerLsn != null && triggerLsn <= suppressed) {
             return true;
         }
-        if (isChildCurrentlyCanceled(childInstanceId)) {
+        if (isRelationRecalledInPending(parentInstanceId, childInstanceId)) {
+            return true;
+        }
+        // 仅当收到旧的 COMPLETED 回调（且非显式跨流程跳审/退回父节点）而子实例实际已被取消时才抑制；
+        // 子流程自身执行 JUMP_TO_NODE(->CANCELED) 跳回主流程或用户手动 WITHDRAW 时 childStatus 为 TERMINATED，
+        // 不得被误判为“父撤回取消的旧完成回调”。
+        boolean hasParentReturnTarget = parentReturnTarget != null && !parentReturnTarget.isBlank();
+        if (!hasParentReturnTarget
+                && "COMPLETED".equalsIgnoreCase(childStatus)
+                && isChildCurrentlyCanceled(childInstanceId)) {
             return true;
         }
         // 跨进程重启/Caffeine 淘汰兜底：回源撤回台账校验该 triggerLsn 是否属于已撤回的旧完成周期
@@ -249,6 +268,47 @@ public class SubProcessCoordinator implements AutoCloseable {
                 && triggerLsn != null
                 && triggerLsn > 0
                 && recallRecordStore.isCompletionLsnRecalled(childInstanceId, triggerLsn);
+    }
+
+    /** 检查父实例尚未刷盘的变更中该子流程关系最新状态是否为 RECALLED（防异步窗口内被误恢复）。 */
+    private boolean isRelationRecalledInPending(Long parentInstanceId, Long childInstanceId) {
+        if (pendingChangeStore == null || parentInstanceId == null || childInstanceId == null) {
+            return false;
+        }
+        List<ChangeSet> pending = pendingChangeStore.getAll(parentInstanceId);
+        for (int i = pending.size() - 1; i >= 0; i--) {
+            List<SubProcessRelationChange> relChanges = pending.get(i).getSubProcessRelationChanges();
+            for (int j = relChanges.size() - 1; j >= 0; j--) {
+                SubProcessRelationChange rel = relChanges.get(j);
+                if (Objects.equals(childInstanceId, rel.childInstanceId())) {
+                    return "RECALLED".equalsIgnoreCase(rel.status());
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 叠加父实例 PendingChangeStore 中尚未刷盘的子流程关系变更，避免撤回恢复(COMPENSATED_CREATED/REOPENED)窗口内读到旧 DB 状态 RECALLED。 */
+    private String resolveEffectiveRelationStatus(Long parentInstanceId, SubProcessRelationEntity relation) {
+        String effective = relation == null ? null : relation.getStatus();
+        if (pendingChangeStore == null || parentInstanceId == null || relation == null
+                || relation.getChildInstanceId() == null) {
+            return effective;
+        }
+        Long childId = relation.getChildInstanceId();
+        for (ChangeSet cs : pendingChangeStore.getAll(parentInstanceId)) {
+            for (SubProcessRelationChange relChange : cs.getSubProcessRelationChanges()) {
+                if (Objects.equals(childId, relChange.childInstanceId())) {
+                    if ("REOPENED".equalsIgnoreCase(relChange.status())
+                            || "COMPENSATED_CREATED".equalsIgnoreCase(relChange.status())) {
+                        effective = "CREATED";
+                    } else if (relChange.status() != null) {
+                        effective = relChange.status();
+                    }
+                }
+            }
+        }
+        return effective;
     }
 
     private boolean isChildCurrentlyCanceled(Long childInstanceId) {
@@ -393,6 +453,7 @@ public class SubProcessCoordinator implements AutoCloseable {
      */
     public void launchChildren(List<StartSubProcessRequest> pending) {
         for (StartSubProcessRequest request : pending) {
+            nonChildInstances.invalidate(request.instanceId());
             childInstances.put(request.instanceId(), Boolean.TRUE);
             try {
                 if (workflowInstanceService == null) {
@@ -522,12 +583,16 @@ public class SubProcessCoordinator implements AutoCloseable {
     public ResumeDecision prepareResume(Command command, WorkflowInstanceView parentView) {
         Long childInstanceId = asLong(command.getExtra().get(EXTRA_CHILD_INSTANCE_ID));
         Long triggerLsn = asLong(command.getExtra().get(EXTRA_CHILD_TRIGGER_LSN));
-        if (childInstanceId != null && isCompletionSuppressed(childInstanceId, triggerLsn)) {
+        String childStatus = String.valueOf(command.getExtra().getOrDefault(EXTRA_CHILD_STATUS, "COMPLETED"));
+        String parentReturnTarget = String.valueOf(
+                command.getExtra().getOrDefault(EXTRA_PARENT_RETURN_TARGET, ""));
+        Long parentInstanceId = parentView != null ? parentView.instanceId() : command.getInstanceId();
+        if (childInstanceId != null && isCompletionSuppressed(
+                parentInstanceId, childInstanceId, triggerLsn, childStatus, parentReturnTarget)) {
             log.debug("忽略已被撤回复活的子流程旧完成回调 childInstanceId={} triggerLsn={}",
                     childInstanceId, triggerLsn);
             return new ResumeDecision(null, "", false, Map.of());
         }
-        String childStatus = String.valueOf(command.getExtra().getOrDefault(EXTRA_CHILD_STATUS, "COMPLETED"));
         SubProcessRelationEntity relation = childInstanceId == null ? null
                 : relationMapper.findByChildInstance(childInstanceId);
         if (relation == null) {
@@ -539,7 +604,8 @@ public class SubProcessCoordinator implements AutoCloseable {
                     childInstanceId, parentView == null ? null : parentView.instanceId(), retryAttempt(command));
             return new ResumeDecision(null, "", false, Map.of());
         }
-        if ("RECALLED".equalsIgnoreCase(relation.getStatus())) {
+        String effectiveStatus = resolveEffectiveRelationStatus(relation.getParentInstanceId(), relation);
+        if ("RECALLED".equalsIgnoreCase(effectiveStatus)) {
             log.debug("子流程关系已被标记为 RECALLED，忽略完成恢复命令 childInstanceId={} parentInstanceId={}",
                     childInstanceId, relation.getParentInstanceId());
             return new ResumeDecision(null, "", false, Map.of());
@@ -560,27 +626,25 @@ public class SubProcessCoordinator implements AutoCloseable {
         Map<Long, String> statuses = new HashMap<>();
         relationMapper.findByParentNode(relation.getParentInstanceId(), relation.getParentNodeId())
                 .forEach(row -> {
-                    if (!"RECALLED".equals(row.getStatus())) {
-                        statuses.put(row.getChildInstanceId(), row.getStatus());
+                    String rowStatus = resolveEffectiveRelationStatus(relation.getParentInstanceId(), row);
+                    if (!"RECALLED".equalsIgnoreCase(rowStatus)) {
+                        statuses.put(row.getChildInstanceId(), rowStatus);
                     }
                 });
         statuses.put(terminal.childInstanceId(), terminal.status());
 
+        // 显式退回/跳转到主流程：优先于异常策略（如 TERMINATE_PARENT）和完成条件，控制权交回父流程目标节点
+        if (!parentReturnTarget.isBlank()) {
+            Map<String, Object> writeback = resolveWriteback(terminal, parentView);
+            return new ResumeDecision(terminal, parentReturnTarget, false, writeback);
+        }
         boolean terminateParent = evaluate(terminal, statuses);
         if (terminateParent) {
             return new ResumeDecision(terminal, "", true, Map.of());
         }
-        // 显式退回/跳转到主流程：父目标节点优先于完成条件（控制权交回父流程是命令语义本身）
-        String parentReturnTarget = String.valueOf(
-                command.getExtra().getOrDefault(EXTRA_PARENT_RETURN_TARGET, ""));
-        String moveTo;
-        if (!parentReturnTarget.isBlank()) {
-            moveTo = parentReturnTarget;
-        } else {
-            moveTo = evaluateConditionSatisfied(terminal, statuses)
-                    ? resolveNextNode(parentView, relation.getParentNodeDefKey())
-                    : "";
-        }
+        String moveTo = evaluateConditionSatisfied(terminal, statuses)
+                ? resolveNextNode(parentView, relation.getParentNodeDefKey())
+                : "";
         Map<String, Object> writeback = resolveWriteback(terminal, parentView);
         return new ResumeDecision(terminal, moveTo, false, writeback);
     }
@@ -682,16 +746,52 @@ public class SubProcessCoordinator implements AutoCloseable {
         if (instanceId == null || changeSet == null) {
             return;
         }
-        // 非子流程实例（绝大多数）直接跳过，零 DB；内存未命中回退实例表确认（有界淘汰后仍正确）。
-        if (childInstances.getIfPresent(instanceId) == null) {
+        boolean hasParentTarget = parentTargetNodeKey != null && !parentTargetNodeKey.isBlank();
+        if (!hasParentTarget && childInstances.getIfPresent(instanceId) == null) {
+            if (nonChildInstances.getIfPresent(instanceId) != null) {
+                return;
+            }
+            WorkflowInstanceView instance = instanceRepository == null
+                    ? null : instanceRepository.findById(instanceId).orElse(null);
+            if (instance != null) {
+                if (instance.parentProcessInstanceId() != null && instance.parentActivityId() != null) {
+                    childInstances.put(instanceId, Boolean.TRUE);
+                    emitCompletionEvent(instanceId, terminalStatus, changeSet,
+                            instance.parentProcessInstanceId(), instance.parentActivityId(), parentTargetNodeKey);
+                } else {
+                    nonChildInstances.put(instanceId, Boolean.TRUE);
+                }
+                return;
+            }
+            // 实例行尚未刷盘时的兜底：回源父子关系表确认是否属于子流程
+            SubProcessRelationEntity relation = relationMapper == null
+                    ? null : relationMapper.findByChildInstance(instanceId);
+            if (relation != null && relation.getParentInstanceId() != null && relation.getParentNodeId() != null) {
+                childInstances.put(instanceId, Boolean.TRUE);
+                emitCompletionEvent(instanceId, terminalStatus, changeSet,
+                        relation.getParentInstanceId(), relation.getParentNodeId(), parentTargetNodeKey);
+            }
             return;
         }
-        WorkflowInstanceView instance = instanceRepository.findById(instanceId).orElse(null);
-        if (instance == null) {
+        WorkflowInstanceView instance = instanceRepository == null
+                ? null : instanceRepository.findById(instanceId).orElse(null);
+        if (instance != null && instance.parentProcessInstanceId() != null && instance.parentActivityId() != null) {
+            nonChildInstances.invalidate(instanceId);
+            childInstances.put(instanceId, Boolean.TRUE);
+            emitCompletionEvent(instanceId, terminalStatus, changeSet,
+                    instance.parentProcessInstanceId(), instance.parentActivityId(), parentTargetNodeKey);
             return;
         }
-        emitCompletionEvent(instanceId, terminalStatus, changeSet,
-                instance.parentProcessInstanceId(), instance.parentActivityId(), parentTargetNodeKey);
+        if (hasParentTarget || childInstances.getIfPresent(instanceId) != null) {
+            SubProcessRelationEntity relation = relationMapper == null
+                    ? null : relationMapper.findByChildInstance(instanceId);
+            if (relation != null && relation.getParentInstanceId() != null && relation.getParentNodeId() != null) {
+                nonChildInstances.invalidate(instanceId);
+                childInstances.put(instanceId, Boolean.TRUE);
+                emitCompletionEvent(instanceId, terminalStatus, changeSet,
+                        relation.getParentInstanceId(), relation.getParentNodeId(), parentTargetNodeKey);
+            }
+        }
     }
 
     /** 方法说明：按已知父链路直接发出子流程终态事件（启动即终态等实例行尚未落库的场景）。 */
@@ -786,6 +886,7 @@ public class SubProcessCoordinator implements AutoCloseable {
 
     /** 方法说明：补启动单个孤儿关系；父实例视图缺失或启动失败只记日志，不中断整轮扫描。 */
     private int startOrphan(SubProcessRelationEntity orphan) {
+        nonChildInstances.invalidate(orphan.getChildInstanceId());
         childInstances.put(orphan.getChildInstanceId(), Boolean.TRUE);
         try {
             WorkflowInstanceView parentView = instanceRepository.findById(orphan.getParentInstanceId())

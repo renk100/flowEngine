@@ -452,6 +452,116 @@ class SubProcessCoordinatorTest {
         assertEquals("sub", decision.moveTo(), "父目标节点必须覆盖默认下一跳");
     }
 
+    @Test
+    /** 方法说明：子流程因跨流程跳审(JUMP_TO_NODE)置为 CANCELED 时，携带 parentTargetNodeKey 的 TERMINATED 回调不得被抑制。 */
+    void parentReturnTargetNotSuppressedWhenChildCanceledByJump() {
+        var manager = new com.workflow.runtime.cache.NodeStateContainerManager(100, null, null);
+        manager.publishStatus(5001L, "CANCELED");
+        coordinator.setNodeStateContainerManager(manager);
+        relationMapper.seed(relation(5001L, "CREATED"));
+
+        Command resume = resume(5001L, "TERMINATED");
+        resume.getExtra().put(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET, "approval_6");
+
+        var decision = coordinator.prepareResume(resume, parentView);
+
+        assertFalse(decision.keepWaiting());
+        assertFalse(decision.terminateParent());
+        assertEquals("approval_6", decision.moveTo(), "跨流程跳审回调应正常唤醒父流程并跳转至目标节点");
+    }
+
+    @Test
+    /** 方法说明：即使异常策略为 TERMINATE_PARENT，子流程显式跳审/退回主流程仍优先跳转到目标节点而非终止父流程。 */
+    void parentReturnTargetOverridesTerminateParentErrorPolicy() {
+        relationMapper.seed(relationPolicy(5001L, SubProcessErrorPolicy.TERMINATE_PARENT, "CREATED"));
+
+        Command resume = resume(5001L, "TERMINATED");
+        resume.getExtra().put(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET, "approval_6");
+
+        var decision = coordinator.prepareResume(resume, parentView);
+
+        assertFalse(decision.keepWaiting());
+        assertFalse(decision.terminateParent(), "显式返回主流程节点优先于 TERMINATE_PARENT 异常策略");
+        assertEquals("approval_6", decision.moveTo());
+    }
+
+    @Test
+    /** 方法说明：子流程被撤回取消后，无 parentTargetNodeKey 的旧 COMPLETED 回调仍必须被抑制。 */
+    void staleCompletedCallbackStillSuppressedWhenChildCanceledByRecall() {
+        var manager = new com.workflow.runtime.cache.NodeStateContainerManager(100, null, null);
+        manager.publishStatus(5001L, "CANCELED");
+        coordinator.setNodeStateContainerManager(manager);
+        relationMapper.seed(relation(5001L, "CREATED"));
+
+        Command resume = resume(5001L, "COMPLETED");
+
+        var decision = coordinator.prepareResume(resume, parentView);
+
+        assertEquals(null, decision.terminalRelation(), "旧 COMPLETED 回调仍应被抑制");
+        assertEquals("", decision.moveTo());
+        assertFalse(decision.terminateParent());
+    }
+
+    @Test
+    /** 方法说明：模拟 JVM 重启后 childInstances 内存缓存为空时，maybeEmitCompletionEvent 仍能回源实例表发出完成事件。 */
+    void maybeEmitCompletionEventFallsBackToRepositoryAfterRestart() {
+        long restartedChildId = 9501L;
+        var repo = new com.workflow.instance.WorkflowInstanceRepository() {
+            @Override public void saveInstance(WorkflowInstanceView instance) { }
+            @Override public void saveCurrentNode(com.workflow.instance.CurrentNodeView node) { }
+            @Override public void appendRecord(com.workflow.instance.WorkflowRecordView record) { }
+            @Override public Optional<WorkflowInstanceView> findById(Long id) {
+                if (id.equals(restartedChildId)) {
+                    return Optional.of(new WorkflowInstanceView(
+                            restartedChildId, 200L, 1, 9502L, "CANCELED", 88L,
+                            Map.of(), LocalDateTime.now(), LocalDateTime.now(),
+                            7001L, 42L, 1));
+                }
+                return Optional.empty();
+            }
+            @Override public List<com.workflow.instance.CurrentNodeView> findCurrentNodes(Long id) { return List.of(); }
+            @Override public List<com.workflow.instance.WorkflowRecordView> findRecords(Long id) { return List.of(); }
+        };
+        SubProcessCoordinator restarted = new SubProcessCoordinator(
+                coordinator.definitionRepositoryForTest(), registry, new SubProcessResolverRegistry(),
+                relationMapper, repo, new InMemoryFormVariableMapper(),
+                childIds::incrementAndGet, 8,
+                tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build());
+
+        ChangeSet cs = new ChangeSet();
+        cs.setInstanceId(restartedChildId);
+        restarted.maybeEmitCompletionEvent(restartedChildId, "CANCELED", cs, null);
+
+        assertEquals(1, cs.getEventChanges().size(), "重启后缓存未命中仍应回源实例表发出 SUB_PROCESS_COMPLETED");
+        assertEquals(SubProcessCoordinator.EVENT_SUB_PROCESS_COMPLETED, cs.getEventChanges().getFirst().eventType());
+    }
+
+    @Test
+    /** 方法说明：DB 仍为 RECALLED 但 PendingChangeStore 中已有 COMPENSATED_CREATED 时，prepareResume 必须识别有效状态为 CREATED 并正常唤醒父流程。 */
+    void prepareResumeRespectsPendingCompensatedCreatedOverStaleDbRecalled() {
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        coordinator.setPendingChangeStore(pendingStore);
+        relationMapper.seed(relation(5001L, "RECALLED"));
+
+        ChangeSet restoreCs = new ChangeSet();
+        restoreCs.setInstanceId(7001L);
+        restoreCs.setLsn(200L);
+        restoreCs.addSubProcessRelationChange(new com.workflow.changeset.SubProcessRelationChange(
+                5001L, 7001L, 7002L, 42L, "sub", 5001L, 200L, 1, "childFlow",
+                SubProcessCompletionCondition.ALL, 1, SubProcessErrorPolicy.WAIT, List.of(),
+                "COMPENSATED_CREATED", LocalDateTime.now(), null));
+        pendingStore.update(7001L, restoreCs);
+
+        Command resume = resume(5001L, "TERMINATED");
+        resume.getExtra().put(SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET, "approval_6");
+
+        var decision = coordinator.prepareResume(resume, parentView);
+
+        assertFalse(decision.keepWaiting());
+        assertFalse(decision.terminateParent());
+        assertEquals("approval_6", decision.moveTo(), "PendingChangeStore 中的 COMPENSATED_CREATED 应覆盖 DB 旧态 RECALLED");
+    }
+
     /** 子定义 200（start→end）：用于区分"目标在子定义内/只在父定义中"。 */
     private com.workflow.definition.model.CompiledDefinition childDefinition() {
         return registry.find(200L, 1).orElseThrow();

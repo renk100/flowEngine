@@ -324,6 +324,54 @@ class WorkflowInstanceServiceTest {
     }
 
     @Test
+    /** 方法说明：listByProcessDefId 叠加未刷盘新实例与终态变更，且在读库期间发生 evict 时仍不回退到旧 RUNNING。 */
+    void listByProcessDefIdOverlaysPendingStartAndTerminalStatusAcrossEviction() {
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        WorkflowInstanceView staleRunning = new WorkflowInstanceView(
+                1001L, 700L, 1, 9001L, "RUNNING", 88L, Map.of(),
+                java.time.LocalDateTime.now(), null);
+        WorkflowInstanceRepository repo = new WorkflowInstanceRepository() {
+            @Override public void saveInstance(WorkflowInstanceView instance) { }
+            @Override public void saveCurrentNode(CurrentNodeView currentNode) { }
+            @Override public void appendRecord(WorkflowRecordView record) { }
+            @Override public java.util.Optional<WorkflowInstanceView> findById(Long instanceId) {
+                return java.util.Optional.of(staleRunning);
+            }
+            @Override public List<CurrentNodeView> findCurrentNodes(Long instanceId) { return List.of(); }
+            @Override public List<WorkflowRecordView> findRecords(Long instanceId) { return List.of(); }
+            @Override public List<WorkflowInstanceView> findByProcessDefId(Long processDefId) {
+                pendingStore.evict(1001L, 100L);
+                return List.of(staleRunning);
+            }
+        };
+        ChangeSet completeCs = new ChangeSet();
+        completeCs.setInstanceId(1001L);
+        completeCs.setLsn(100L);
+        completeCs.setInstanceStatusChange(new com.workflow.changeset.InstanceStatusChange("RUNNING", "COMPLETED"));
+        pendingStore.update(1001L, completeCs);
+
+        ChangeSet startCs = new ChangeSet();
+        startCs.setInstanceId(1002L);
+        startCs.setLsn(101L);
+        startCs.setInstanceStartChange(new com.workflow.changeset.InstanceStartChange(
+                1002L, 700L, 1, 9002L, "RUNNING", Map.of(), java.time.LocalDateTime.now(), 88L));
+        pendingStore.update(1002L, startCs);
+
+        WorkflowInstanceService service = new WorkflowInstanceService(
+                repo, new AtomicLong(2000L)::incrementAndGet, new AtomicLong(9500L)::incrementAndGet,
+                new InMemoryProcessDefinitionRegistry(), TestDoubles.executionTokenRepository(),
+                null, null, pendingStore);
+
+        List<WorkflowInstanceView> list = service.listByProcessDefId(700L);
+        assertEquals(2, list.size());
+        assertEquals(1002L, list.get(0).instanceId());
+        assertEquals("RUNNING", list.get(0).status());
+        assertEquals(1001L, list.get(1).instanceId());
+        assertEquals("COMPLETED", list.get(1).status());
+        assertTrue(list.get(1).finishedAt() != null);
+    }
+
+    @Test
     /** 方法说明：新实例没有既有实例内顺序依赖，MySQL 强一致等待不应占用分片 Worker。 */
     void mysqlStrongStartMayBypassWorkerOnlyWhenExplicitlyEnabled() {
         SerialShardExecutor workers = new SerialShardExecutor(

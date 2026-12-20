@@ -745,6 +745,195 @@ class ApiControllerContractTest {
         verify(taskMapper, never()).selectByInstanceId(any());
     }
 
+    @Test
+    /** 方法说明：异步刷盘窗口内 DB 仍返回待办(status=0)时，/tasks 与 /tasks/{id} 必须叠加 PendingChangeStore 的任务审批与同节点兄弟作废状态。 */
+    void taskListAndDetailOverlayPendingTaskAndNodeStatuses() throws Exception {
+        TaskInstanceMapper mapper = mock(TaskInstanceMapper.class);
+        TaskInstanceEntity approvedTask = task(501L, 901L, 8001L, 88L, 0, 0L);
+        TaskInstanceEntity siblingTask = task(502L, 901L, 8001L, 89L, 0, 0L);
+        when(mapper.selectAll(org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenReturn(List.of(siblingTask, approvedTask));
+        when(mapper.selectAll(eq(0), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenReturn(List.of(siblingTask, approvedTask));
+        when(mapper.selectById(501L)).thenReturn(approvedTask);
+
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        ChangeSet cs = new ChangeSet();
+        cs.setInstanceId(901L);
+        cs.setNodeId(8001L);
+        cs.setLsn(100L);
+        cs.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+        cs.setNodeStatusChange(new com.workflow.changeset.NodeStatusChange(
+                com.workflow.common.enums.NodeStatus.PENDING,
+                com.workflow.common.enums.NodeStatus.APPROVED,
+                0L, "ap1", 8001L));
+        pendingStore.update(901L, cs);
+
+        MockMvc mvc = standalone(new TaskQueryController(mapper, pendingStore, null, null, null, new PendingTaskFeed()));
+
+        // 全量列表：501 立即显示已通过(1)，同节点兄弟 502 立即显示已作废(4)
+        mvc.perform(get("/api/v1/tasks?limit=20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.id == 501)].status").value(1))
+                .andExpect(jsonPath("$.data[?(@.id == 502)].status").value(4));
+
+        // 待办过滤(status=0)：两条任务均已离开待办态，列表立即为空
+        mvc.perform(get("/api/v1/tasks?status=0&limit=20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(0));
+
+        // 单条任务详情：立即显示最新状态(1)
+        mvc.perform(get("/api/v1/tasks/501"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value(1));
+    }
+
+    @Test
+    /** 方法说明：读库期间 WriteBuffer 恰好完成刷盘并 evict 时，列表、待办过滤、详情与实例任务查询仍必须保持 status=1。 */
+    void taskQueriesStayConsistentWhenWriteBufferEvictsDuringDbRead() throws Exception {
+        TaskInstanceMapper mapper = mock(TaskInstanceMapper.class);
+        TaskInstanceEntity stalePending = task(501L, 901L, 8001L, 88L, 0, 0L);
+
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        ChangeSet cs = new ChangeSet();
+        cs.setInstanceId(901L);
+        cs.setNodeId(8001L);
+        cs.setLsn(100L);
+        cs.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+
+        when(mapper.selectAll(org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 100L);
+                    return List.of(stalePending);
+                });
+        when(mapper.selectAll(eq(0), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 100L);
+                    return List.of(stalePending);
+                });
+        when(mapper.selectById(501L))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 100L);
+                    return stalePending;
+                });
+        when(mapper.selectByInstanceId(901L))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 100L);
+                    return List.of(stalePending);
+                });
+
+        MockMvc mvc = standalone(new TaskQueryController(mapper, pendingStore, null, null, null, new PendingTaskFeed()));
+
+        pendingStore.update(901L, cs);
+        mvc.perform(get("/api/v1/tasks?limit=20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.id == 501)].status").value(1));
+
+        // evict 后再更新同一已驱逐 LSN（100L）不应复活；使用新 LSN（101L）继续验证各端点
+        ChangeSet cs101 = new ChangeSet();
+        cs101.setInstanceId(901L);
+        cs101.setNodeId(8001L);
+        cs101.setLsn(101L);
+        cs101.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+        when(mapper.selectAll(eq(0), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 101L);
+                    return List.of(stalePending);
+                });
+        pendingStore.update(901L, cs101);
+        mvc.perform(get("/api/v1/tasks?status=0&limit=20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(0));
+
+        ChangeSet cs102 = new ChangeSet();
+        cs102.setInstanceId(901L);
+        cs102.setNodeId(8001L);
+        cs102.setLsn(102L);
+        cs102.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+        when(mapper.selectById(501L))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 102L);
+                    return stalePending;
+                });
+        pendingStore.update(901L, cs102);
+        mvc.perform(get("/api/v1/tasks/501"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value(1));
+
+        ChangeSet cs103 = new ChangeSet();
+        cs103.setInstanceId(901L);
+        cs103.setNodeId(8001L);
+        cs103.setLsn(103L);
+        cs103.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+        when(mapper.selectByInstanceId(901L))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 103L);
+                    return List.of(stalePending);
+                });
+        pendingStore.update(901L, cs103);
+        mvc.perform(get("/api/v1/instances/901/tasks"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.id == 501)].status").value(1));
+    }
+
+    @Test
+    /** 方法说明：读库前快照含旧版本变更（expectedVersion=0 -> status=1）而 DB 已推进到更高版本（version=2, status=0）时，绝不回滚 DB 新状态。 */
+    void taskOverlayDoesNotRollbackNewerDbVersionFromPreSnapshot() throws Exception {
+        TaskInstanceMapper mapper = mock(TaskInstanceMapper.class);
+        TaskInstanceEntity recalledInDb = task(501L, 901L, 8001L, 88L, 0, 2L);
+
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        ChangeSet staleApprove = new ChangeSet();
+        staleApprove.setInstanceId(901L);
+        staleApprove.setNodeId(8001L);
+        staleApprove.setLsn(100L);
+        staleApprove.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+        staleApprove.setNodeStatusChange(new com.workflow.changeset.NodeStatusChange(
+                com.workflow.common.enums.NodeStatus.PENDING,
+                com.workflow.common.enums.NodeStatus.APPROVED,
+                0L, "ap1", 8001L));
+        pendingStore.update(901L, staleApprove);
+
+        when(mapper.selectAll(org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.isNull(), eq(20)))
+                .thenAnswer(invocation -> {
+                    pendingStore.evict(901L, 100L);
+                    return List.of(recalledInDb);
+                });
+
+        MockMvc mvc = standalone(new TaskQueryController(mapper, pendingStore, null, null, null, new PendingTaskFeed()));
+        mvc.perform(get("/api/v1/tasks?limit=20"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.id == 501)].status").value(0))
+                .andExpect(jsonPath("$.data[?(@.id == 501)].version").value(2));
+    }
+
+    @Test
+    /** 方法说明：PendingChangeStore 驱逐某 LSN 后拒绝同一/更小 LSN 的晚到重复 update，但接受更高 LSN 的新变更。 */
+    void pendingChangeStoreRejectsLateUpdateForEvictedLsn() {
+        var pendingStore = new com.workflow.runtime.cache.PendingChangeStore();
+        ChangeSet cs100 = new ChangeSet();
+        cs100.setInstanceId(901L);
+        cs100.setLsn(100L);
+        cs100.getTaskChanges().add(new com.workflow.changeset.TaskStatusChange(501L, 0, 1, 0L));
+
+        pendingStore.evict(901L, 100L);
+        pendingStore.update(901L, cs100);
+        org.junit.jupiter.api.Assertions.assertTrue(pendingStore.getAll(901L).isEmpty());
+
+        ChangeSet cs99 = new ChangeSet();
+        cs99.setInstanceId(901L);
+        cs99.setLsn(99L);
+        pendingStore.update(901L, cs99);
+        org.junit.jupiter.api.Assertions.assertTrue(pendingStore.getAll(901L).isEmpty());
+
+        ChangeSet cs101 = new ChangeSet();
+        cs101.setInstanceId(901L);
+        cs101.setLsn(101L);
+        pendingStore.update(901L, cs101);
+        org.junit.jupiter.api.Assertions.assertEquals(1, pendingStore.getAll(901L).size());
+        org.junit.jupiter.api.Assertions.assertEquals(101L, pendingStore.getAll(901L).getFirst().getLsn());
+    }
+
     private MockMvc standaloneApproval(ApprovalController controller) {
         return standaloneApproval(controller, false);
     }

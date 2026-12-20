@@ -266,14 +266,14 @@ public class InstanceQueryService {
      * 内存优先：未落库 ChangeSet 已带启动变更（InstanceStartChange）时直接构建视图，
      * 免一次 DB 基线查询；缓存清空（已 flush）后自然回退 DB。 */
     public Optional<WorkflowInstanceView> queryDetail(Long instanceId) {
-        List<ChangeSet> pendingChanges = pendingChangeStore.getAll(instanceId);
-        Optional<InstanceStartChange> startChange = pendingChanges.stream()
+        List<ChangeSet> prePending = pendingChangeStore.getAll(instanceId);
+        Optional<InstanceStartChange> startChange = prePending.stream()
                 .map(ChangeSet::getInstanceStartChange)
                 .filter(Objects::nonNull)
                 .findFirst();
         if (startChange.isPresent()) {
             var start = startChange.get();
-            String status = latestInstanceStatus(start.status(), pendingChanges);
+            String status = latestInstanceStatus(start.status(), prePending);
             return Optional.of(new WorkflowInstanceView(start.instanceId(), start.processDefId(),
                     start.definitionVersion(), start.rootTokenId(), status, start.startedBy(),
                     start.variables(), start.startedAt(),
@@ -282,20 +282,76 @@ public class InstanceQueryService {
                     start.businessKey()));
         }
         Optional<WorkflowInstanceView> baseline = instanceRepository.findById(instanceId);
-        if (baseline.isPresent()) {
-            WorkflowInstanceView instance = baseline.get();
-            String status = latestInstanceStatus(instance.status(), pendingChanges);
-            if (status.equals(instance.status())) {
-                return baseline;
+        List<ChangeSet> postPending = pendingChangeStore.getAll(instanceId);
+        if (baseline.isEmpty()) {
+            Optional<InstanceStartChange> postStart = postPending.stream()
+                    .map(ChangeSet::getInstanceStartChange)
+                    .filter(Objects::nonNull)
+                    .findFirst();
+            if (postStart.isPresent()) {
+                var start = postStart.get();
+                String status = latestInstanceStatus(start.status(), postPending);
+                return Optional.of(new WorkflowInstanceView(start.instanceId(), start.processDefId(),
+                        start.definitionVersion(), start.rootTokenId(), status, start.startedBy(),
+                        start.variables(), start.startedAt(),
+                        isTerminalStatus(status) ? LocalDateTime.now() : null,
+                        start.parentProcessInstanceId(), start.parentActivityId(), start.subProcessDepth(),
+                        start.businessKey()));
             }
-            return Optional.of(new WorkflowInstanceView(instance.instanceId(), instance.processDefId(),
-                    instance.definitionVersion(), instance.rootTokenId(), status, instance.startedBy(),
-                    instance.variables(), instance.startedAt(),
-                    isTerminalStatus(status) ? LocalDateTime.now() : instance.finishedAt(),
-                    instance.parentProcessInstanceId(), instance.parentActivityId(), instance.subProcessDepth(),
-                    instance.businessKey()));
+            return Optional.empty();
         }
-        return Optional.empty();
+        WorkflowInstanceView instance = baseline.get();
+        String status = resolveDetailStatus(instanceId, instance.status(), prePending, postPending);
+        if (Objects.equals(status, instance.status())) {
+            return baseline;
+        }
+        LocalDateTime finishedAt = isTerminalStatus(status)
+                ? (instance.finishedAt() != null ? instance.finishedAt() : LocalDateTime.now())
+                : null;
+        return Optional.of(new WorkflowInstanceView(instance.instanceId(), instance.processDefId(),
+                instance.definitionVersion(), instance.rootTokenId(), status, instance.startedBy(),
+                instance.variables(), instance.startedAt(), finishedAt,
+                instance.parentProcessInstanceId(), instance.parentActivityId(), instance.subProcessDepth(),
+                instance.businessKey()));
+    }
+
+    /** 方法说明：按“读库后在途变更 → Holder 快照 → 读库前在途变更(oldStatus 匹配)”解析强一致实例状态。 */
+    private String resolveDetailStatus(Long instanceId,
+                                       String baselineStatus,
+                                       List<ChangeSet> prePending,
+                                       List<ChangeSet> postPending) {
+        String postStatus = postPending.reversed().stream()
+                .map(ChangeSet::getInstanceStatusChange)
+                .filter(Objects::nonNull)
+                .map(InstanceStatusChange::newStatus)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
+        if (postStatus != null) {
+            return postStatus;
+        }
+        Optional<String> holderStatus = nodeStateContainerManager == null
+                ? Optional.empty()
+                : nodeStateContainerManager.status(instanceId).filter(Objects::nonNull);
+        if (holderStatus.isPresent()) {
+            return holderStatus.get();
+        }
+        InstanceStatusChange firstPre = null;
+        InstanceStatusChange lastPre = null;
+        for (ChangeSet cs : prePending) {
+            InstanceStatusChange sc = cs.getInstanceStatusChange();
+            if (sc != null && sc.newStatus() != null) {
+                if (firstPre == null) {
+                    firstPre = sc;
+                }
+                lastPre = sc;
+            }
+        }
+        if (firstPre != null && (firstPre.oldStatus() == null
+                || firstPre.oldStatus().equalsIgnoreCase(baselineStatus))) {
+            return lastPre.newStatus();
+        }
+        return baselineStatus;
     }
 
     /** 方法说明：按 LSN 读取尚未落库的最新实例状态，避免异步窗口查询回退到旧状态。 */

@@ -589,6 +589,7 @@ public class WorkflowEngineConfiguration {
             StorageSink storageSink,
             WalGroupCommitDispatcher walDispatcher,
             WriteBuffer writeBuffer,
+            PendingChangeStore pendingChangeStore,
             SnowflakeGenerator snowflakeGenerator,
             EngineMetrics metrics,
             @Value("${workflow.storage-commit-channel-count:4}") int channelCount,
@@ -602,7 +603,7 @@ public class WorkflowEngineConfiguration {
             @Value("${workflow.storage-ack-mode:ASYNC}") String ackMode) {
         if ("ASYNC".equalsIgnoreCase(ackMode)) {
             return new AsyncPipelineCommitter(walDispatcher, writeBuffer,
-                    () -> snowflakeGenerator.next(nodeId), metrics);
+                    () -> snowflakeGenerator.next(nodeId), metrics, pendingChangeStore);
         }
         MySqlGroupCommitter.BatchingMode selectedMode;
         try {

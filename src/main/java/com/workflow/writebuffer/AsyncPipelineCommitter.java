@@ -2,6 +2,7 @@
 package com.workflow.writebuffer;
 
 import com.workflow.changeset.ChangeSet;
+import com.workflow.runtime.cache.PendingChangeStore;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.wal.WalGroupCommitDispatcher;
 import org.slf4j.Logger;
@@ -24,12 +25,13 @@ public final class AsyncPipelineCommitter implements DurableCommitter {
     private final WriteBuffer writeBuffer;
     private final LongSupplier lsnGenerator;
     private final EngineMetrics metrics;
+    private final PendingChangeStore pendingChangeStore;
 
     /** 方法说明：创建 WAL 与异步 MySQL 共用的高吞吐提交器。 */
     public AsyncPipelineCommitter(WalGroupCommitDispatcher walDispatcher,
                                  WriteBuffer writeBuffer,
                                  LongSupplier lsnGenerator) {
-        this(walDispatcher, writeBuffer, lsnGenerator, null);
+        this(walDispatcher, writeBuffer, lsnGenerator, null, null);
     }
 
     /** 方法说明：创建带 WAL Future 等待指标的高吞吐提交器。 */
@@ -37,6 +39,15 @@ public final class AsyncPipelineCommitter implements DurableCommitter {
                                  WriteBuffer writeBuffer,
                                  LongSupplier lsnGenerator,
                                  EngineMetrics metrics) {
+        this(walDispatcher, writeBuffer, lsnGenerator, metrics, null);
+    }
+
+    /** 方法说明：创建带 WAL Future 等待指标与在途变更登记的高吞吐提交器（确保 update 严格先于 WriteBuffer.offer）。 */
+    public AsyncPipelineCommitter(WalGroupCommitDispatcher walDispatcher,
+                                 WriteBuffer writeBuffer,
+                                 LongSupplier lsnGenerator,
+                                 EngineMetrics metrics,
+                                 PendingChangeStore pendingChangeStore) {
         if (walDispatcher == null || writeBuffer == null || lsnGenerator == null) {
             throw new IllegalArgumentException("walDispatcher, writeBuffer and lsnGenerator are required");
         }
@@ -44,6 +55,7 @@ public final class AsyncPipelineCommitter implements DurableCommitter {
         this.writeBuffer = writeBuffer;
         this.lsnGenerator = lsnGenerator;
         this.metrics = metrics;
+        this.pendingChangeStore = pendingChangeStore;
     }
 
     @Override
@@ -56,6 +68,10 @@ public final class AsyncPipelineCommitter implements DurableCommitter {
         long submittedNanos = System.nanoTime();
         CompletableFuture<Long> walFuture = walDispatcher.submit(changeSet);
         CompletableFuture<Long> result = walFuture.thenApply(durableLsn -> {
+            // 必须在投递 WriteBuffer 之前登记 PendingChangeStore，消除 flush+evict 抢跑导致的读空窗口。
+            if (pendingChangeStore != null && changeSet.getInstanceId() != null) {
+                pendingChangeStore.update(changeSet.getInstanceId(), changeSet);
+            }
             // 只有 WAL Future 完成后才允许数据库消费者看到记录，避免 DB 先于 WAL 成功。
             WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);
             if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {
