@@ -9,19 +9,37 @@ export async function render() {
   setPage('总览', '流程定义、实例与待办任务一屏掌握');
   const view = document.getElementById('view');
   view.innerHTML = '<div class="loading"><span class="spinner"></span>正在汇总控制台数据…</div>';
-  const [defsResult, tasksResult, intentsResult, feedResult] = await Promise.allSettled([
+  const [defsResult, statsResult, recentTasksResult] = await Promise.allSettled([
     loadDefinitions(true),
-    get('/api/v1/tasks?status=0&limit=200'),
-    get('/api/v1/admin/activation-intents?status=4'),
-    get('/api/v1/tasks/pending-feed?limit=1'),
+    get('/api/v1/overview/stats'),
+    get('/api/v1/tasks?status=0&limit=8'),
   ]);
   const defs = defsResult.status === 'fulfilled' ? defsResult.value : [];
-  const tasks = tasksResult.status === 'fulfilled' ? tasksResult.value : [];
-  const failedIntents = intentsResult.status === 'fulfilled' ? intentsResult.value : [];
-  const feed = feedResult.status === 'fulfilled' ? feedResult.value : { size: 0 };
+  const stats = statsResult.status === 'fulfilled' && statsResult.value ? statsResult.value : {
+    instanceRunning: 0,
+    instanceCompleted: 0,
+    instanceTerminated: 0,
+    instanceCanceled: 0,
+    instanceRejected: 0,
+    instanceAbnormal: 0,
+    instanceTotal: 0,
+    taskPending: 0,
+    taskApproved: 0,
+    taskRejected: 0,
+    taskTransferred: 0,
+    taskVoided: 0,
+    taskTimeoutHandled: 0,
+    taskCompleted: 0,
+    taskTotal: 0,
+    failedActivationIntents: 0,
+    pendingFeedSize: 0,
+  };
+  const tasks = recentTasksResult.status === 'fulfilled' ? recentTasksResult.value : [];
   const activeDefs = defs.filter((d) => Number(d.status) !== 0);
   const recentTasks = [...tasks].sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 8);
   const recentDefs = [...activeDefs].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 6);
+  const failedIntentsCount = Number(stats.failedActivationIntents || 0);
+  const abnormalInstanceCount = Number(stats.instanceAbnormal || 0);
 
   view.innerHTML = `
     <div class="page-stack">
@@ -47,15 +65,19 @@ export async function render() {
 
       <section class="stat-grid">
         ${statCard('流程定义', activeDefs.length, `共 ${defs.length} 个版本 · ${new Set(activeDefs.map((d) => d.keyName)).size} 个 Key`, 'flow')}
-        ${statCard('待办任务', tasks.length, tasks.length >= 200 ? '最近 200 条（可能还有更多）' : '当前待办任务', 'task', 'tone-blue')}
-        ${statCard('失败续跑意图', failedIntents.length, failedIntents.length ? '需要管理员介入' : '异步续跑正常', 'bolt', failedIntents.length ? 'tone-red' : 'tone-green')}
-        ${statCard('本地待办索引', feed?.size ?? 0, 'WAL 已确认、DB 未刷盘任务', 'layers')}
+        ${statCard('在途流程实例', stats.instanceRunning, `总计 ${stats.instanceTotal} 个实例`, 'bolt', 'tone-blue')}
+        ${statCard('已完成流程实例', stats.instanceCompleted, `终止 ${stats.instanceTerminated} · 取消 ${stats.instanceCanceled} · 驳回 ${stats.instanceRejected}`, 'layers', 'tone-green')}
+        ${statCard('异常流程实例', abnormalInstanceCount, abnormalInstanceCount ? '存在待处理异常标志' : '实例运行正常', 'admin', abnormalInstanceCount ? 'tone-red' : 'tone-green')}
+        ${statCard('待办任务', stats.taskPending, '数据库全量统计（下方显示最近 8 条）', 'task', 'tone-blue')}
+        ${statCard('已完成任务', stats.taskCompleted, `通过 ${stats.taskApproved} · 驳回 ${stats.taskRejected} · 作废 ${stats.taskVoided}`, 'task', 'tone-green')}
+        ${statCard('失败续跑意图', failedIntentsCount, failedIntentsCount ? '需要管理员介入' : '异步续跑正常', 'bolt', failedIntentsCount ? 'tone-red' : 'tone-green')}
+        ${statCard('本地待办索引', stats.pendingFeedSize ?? 0, 'WAL 已确认、DB 未刷盘任务', 'layers')}
       </section>
 
-      ${failedIntents.length ? `
+      ${failedIntentsCount ? `
         <section class="alert-card danger">
           <div class="alert-icon">${icon('admin')}</div>
-          <div><strong>${failedIntents.length} 条异步续跑意图已耗尽重试</strong>
+          <div><strong>${failedIntentsCount} 条异步续跑意图已耗尽重试</strong>
             <p>ASYNC 流程的下游节点可能停在“决策已提交但未激活”状态，请到运维干预页检查并重试。</p></div>
           <button class="btn danger small" data-go="admin">去处理</button>
         </section>` : ''}

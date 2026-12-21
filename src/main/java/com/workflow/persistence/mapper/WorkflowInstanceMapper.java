@@ -238,4 +238,21 @@ public interface WorkflowInstanceMapper {
             + "</foreach>"
             + ")</script>")
     int batchUpdateStatusesIfCurrent(@Param("items") List<?> items);
+
+    /** 流程实例按状态分组计数行。 */
+    record StatusCountRow(Integer status, long count) { }
+
+    /** 方法说明：按租户精确统计各状态流程实例数量（强制命中覆盖索引，避免全表回表扫描）。 */
+    @Select("SELECT status, COUNT(*) AS count FROM process_instance "
+            + "FORCE INDEX (idx_instance_tenant_status) "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "GROUP BY status")
+    List<StatusCountRow> countByStatus();
+
+    /** 方法说明：按租户精确统计存在待处理异常标志（has_pending_error=1）的流程实例数量。 */
+    @Select("SELECT COUNT(*) FROM instance_flag f "
+            + "INNER JOIN process_instance p ON p.id = f.instance_id "
+            + "WHERE f.has_pending_error = 1 "
+            + "AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}'")
+    long countAbnormalInstances();
 }

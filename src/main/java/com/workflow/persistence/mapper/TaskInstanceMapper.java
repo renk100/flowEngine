@@ -121,14 +121,17 @@ public interface TaskInstanceMapper {
     List<TaskInstanceEntity> selectByAssignee(@Param("assigneeId") Long assigneeId, @Param("status") Integer status,
                                               @Param("beforeId") Long beforeId, @Param("limit") int limit);
 
-    /** 方法说明：查询全量任务，可按状态过滤（0 待办 / 非 0 已完成）；语义同 selectByAssignee（id 序 + 键集游标）。 */
+    /** 方法说明：查询全量任务，可按状态过滤（0 待办 / 非 0 已完成）；FORCE INDEX 走租户有序索引 + LIMIT 提前终止。 */
     @Select("<script>"
             + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
             + "FROM task_instance "
-            + "<where>"
-            + "<if test='status != null'> AND status=#{status} </if> AND tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
-            + "<if test='beforeId != null'> AND id &lt; #{beforeId} </if>"
-            + "</where> "
+            + "<choose>"
+            + "<when test='status != null'>FORCE INDEX (idx_task_tenant_status_id)</when>"
+            + "<otherwise>FORCE INDEX (idx_task_tenant_id)</otherwise>"
+            + "</choose> "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "<if test='status != null'>AND status=#{status} </if>"
+            + "<if test='beforeId != null'>AND id &lt; #{beforeId} </if>"
             + "ORDER BY id DESC LIMIT #{limit}"
             + "</script>")
     List<TaskInstanceEntity> selectAll(@Param("status") Integer status,
@@ -216,4 +219,14 @@ public interface TaskInstanceMapper {
             + "WHERE status=0 AND instance_id IN "
             + "<foreach collection='instanceIds' item='iid' open='(' separator=',' close=')'>#{iid}</foreach></script>")
     int batchVoidPendingByInstances(@Param("instanceIds") List<Long> instanceIds);
+
+    /** 任务按状态分组计数行。 */
+    record StatusCountRow(Integer status, long count) { }
+
+    /** 方法说明：按租户精确统计各状态任务数量（强制命中覆盖索引，不受列表 LIMIT 截断）。 */
+    @Select("SELECT status, COUNT(*) AS count FROM task_instance "
+            + "FORCE INDEX (idx_task_tenant_status_id) "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "GROUP BY status")
+    List<StatusCountRow> countByStatus();
 }

@@ -90,4 +90,11 @@ public interface ActivationIntentMapper {
     @Update("UPDATE activation_intent SET status=0, attempt_count=0, last_error=NULL, "
             + "next_retry_at=NULL, updated_at=NOW() WHERE id=#{id} AND status=4")
     int resetForRetry(@Param("id") Long id);
+
+    /** 方法说明：按租户和状态精确统计激活意图数量（不受列表 LIMIT 200 截断）。 */
+    @Select("SELECT COUNT(*) FROM activation_intent ai "
+            + "INNER JOIN process_instance p ON p.id = ai.instance_id "
+            + "WHERE ai.status = #{status} "
+            + "AND p.tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}'")
+    long countByStatus(@Param("status") int status);
 }

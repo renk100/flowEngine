@@ -810,11 +810,16 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                         command.getExtra().put("delegationRuleId", meta.delegationRuleId());
                     }
                 } else if (meta.delegatorId() != null && meta.delegatorId() > 0L) {
-                    // 已派发的代理任务只能由原审批人或第一跳代理人处理；
-                    // 不得再把“代理人的任务”当作新的委托源，防止 A -> B -> C 链式越权。
-                    log.warn("委托授权拒绝（禁止链式代理） tenantId={} actorUserId={} principalUserId={} delegateUserId={} action={}",
-                            tenantId, operatorId, meta.delegatorId(), principalId, action);
-                    throw new DelegationForbiddenException("委托任务仅允许原审批人或第一跳代理人处理，禁止链式转委托");
+                    // 已派发的代理任务只能由原审批人或第一跳代理人处理，禁止 A -> B -> C 链式越权；
+                    // 非严格归属模式下，允许经由 PermissionPolicy 显式授权的白名单管理员代为处置（不写委托审计字段）。
+                    if (!strictTaskOwnership && permissionPolicy != null
+                            && permissionPolicy.canExecute(operatorId, action)) {
+                        permissionGranted = true;
+                    } else {
+                        log.warn("委托授权拒绝（禁止链式代理） tenantId={} actorUserId={} principalUserId={} delegateUserId={} action={}",
+                                tenantId, operatorId, meta.delegatorId(), principalId, action);
+                        throw new DelegationForbiddenException("委托任务仅允许原审批人或第一跳代理人处理，禁止链式转委托");
+                    }
                 } else if (operatorId == principalId) {
                     // Case A：原审批人亲自处理——先检查是否存在生效中的独占委托规则
                     Optional<DelegationRule> blocking = delegationResolver.findBlockingExclusiveRule(

@@ -5,6 +5,7 @@ import com.workflow.api.dto.BatchConfirmResult;
 import com.workflow.api.dto.BatchTaskItemResult;
 import com.workflow.api.dto.Command;
 import com.workflow.common.enums.ActionType;
+import com.workflow.delegation.DelegationForbiddenException;
 import com.workflow.instance.WorkflowInstanceNotFoundException;
 import com.workflow.persistence.entity.TaskInstanceEntity;
 import com.workflow.runtime.kernel.LoopGuardExceededException;
@@ -12,6 +13,7 @@ import com.workflow.runtime.kernel.WorkflowInstanceTerminalException;
 import com.workflow.runtime.kernel.WorkflowNodeTerminalException;
 import com.workflow.runtime.ownership.InstanceNotLocalException;
 import com.workflow.runtime.token.ExecutionTokenConflictException;
+import com.workflow.tenant.TenantContext;
 import com.workflow.wal.WalCapacityExceededException;
 import com.workflow.writebuffer.RetryableStorageException;
 import org.slf4j.Logger;
@@ -131,11 +133,16 @@ public class BatchTaskApprovalService implements AutoCloseable {
             runGroup(allGroups.getFirst(), action, batchCommandId, operatorId, opinion,
                     immutableVars, resolvedRoutes, resultsByTaskId);
         } else {
+            // 跨线程透传调用方租户上下文，避免 batch-approval-* 工作线程丢失租户并回退到 legacy
+            String callerTenant = TenantContext.currentOrLegacy();
             List<CompletableFuture<Void>> futures = new ArrayList<>(allGroups.size());
             for (List<Long> group : allGroups) {
-                futures.add(CompletableFuture.runAsync(() ->
+                futures.add(CompletableFuture.runAsync(() -> {
+                    try (TenantContext.Scope ignored = TenantContext.open(callerTenant)) {
                         runGroup(group, action, batchCommandId, operatorId, opinion,
-                                immutableVars, resolvedRoutes, resultsByTaskId), executor));
+                                immutableVars, resolvedRoutes, resultsByTaskId);
+                    }
+                }, executor));
             }
             // 等待全部分组完成（单条异常已在 runGroup 内隔离捕获，此处不会因业务失败中断其他分组）
             CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
@@ -289,6 +296,10 @@ public class BatchTaskApprovalService implements AutoCloseable {
                 message = "该任务已不属于当前活跃节点，可能已流转或作废";
             }
             return BatchTaskItemResult.fail(taskId, instanceId, nodeId, "WF-1001", message, false);
+        }
+        if (error instanceof DelegationForbiddenException) {
+            return BatchTaskItemResult.fail(taskId, instanceId, nodeId, "WF-3403",
+                    !rawMsg.isBlank() ? rawMsg : "当前操作人无权执行该审批动作", false);
         }
         if (error instanceof SecurityException) {
             return BatchTaskItemResult.fail(taskId, instanceId, nodeId, "WF-3403",
