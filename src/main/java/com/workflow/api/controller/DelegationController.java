@@ -281,6 +281,33 @@ public class DelegationController {
             }
         }
 
+        // ④ 若按流程定义过滤，提前批量回查缺失 processDefId 的实例，消除循环内 N+1 查询
+        if (rule.processDefinitionId() != null && workflowInstanceMapper != null) {
+            java.util.Set<Long> missingInstIds = new java.util.HashSet<>();
+            for (TaskInstanceEntity task : candidates.values()) {
+                if (nonPendingIds.contains(task.getId()) || !Objects.equals(task.getStatus(), 0)) {
+                    continue;
+                }
+                if (task.getDelegatorId() != null || task.getDelegationPeerTaskId() != null) {
+                    continue;
+                }
+                if (task.getProcessDefId() == null && task.getInstanceId() != null
+                        && !instDefMap.containsKey(task.getInstanceId())) {
+                    missingInstIds.add(task.getInstanceId());
+                }
+            }
+            if (!missingInstIds.isEmpty()) {
+                List<ProcessInstanceEntity> loaded = workflowInstanceMapper.findInstancesByIds(new ArrayList<>(missingInstIds));
+                if (loaded != null) {
+                    for (ProcessInstanceEntity inst : loaded) {
+                        if (inst != null && inst.getId() != null && inst.getProcessDefId() != null) {
+                            instDefMap.putIfAbsent(inst.getId(), inst.getProcessDefId());
+                        }
+                    }
+                }
+            }
+        }
+
         int synced = 0;
         for (TaskInstanceEntity task : candidates.values()) {
             if (nonPendingIds.contains(task.getId()) || !Objects.equals(task.getStatus(), 0)) {
@@ -294,11 +321,6 @@ public class DelegationController {
                 Long defId = task.getProcessDefId();
                 if (defId == null && task.getInstanceId() != null) {
                     defId = instDefMap.get(task.getInstanceId());
-                    if (defId == null && workflowInstanceMapper != null) {
-                        defId = workflowInstanceMapper.findInstanceById(task.getInstanceId())
-                                .map(ProcessInstanceEntity::getProcessDefId)
-                                .orElse(null);
-                    }
                 }
                 if (!Objects.equals(rule.processDefinitionId(), defId)) {
                     continue;
@@ -453,6 +475,15 @@ public class DelegationController {
                     if (audit.delegatorId() == null) {
                         continue;
                     }
+                    if (delegatorId != null && !delegatorId.equals(audit.delegatorId())) {
+                        continue;
+                    }
+                    if (operatorId != null && !Objects.equals(operatorId, audit.operatorId())) {
+                        continue;
+                    }
+                    if (delegationRuleId != null && !Objects.equals(delegationRuleId, audit.delegationRuleId())) {
+                        continue;
+                    }
                     long ownerId = cs.getInstanceId() != null ? cs.getInstanceId() : instId;
                     if (audit.delegationRuleId() != null) {
                         boolean belongsToTenant = ruleTenantMatch.computeIfAbsent(
@@ -467,15 +498,6 @@ public class DelegationController {
                         if (!belongsToTenant) {
                             continue;
                         }
-                    }
-                    if (delegatorId != null && !delegatorId.equals(audit.delegatorId())) {
-                        continue;
-                    }
-                    if (operatorId != null && !Objects.equals(operatorId, audit.operatorId())) {
-                        continue;
-                    }
-                    if (delegationRuleId != null && !Objects.equals(delegationRuleId, audit.delegationRuleId())) {
-                        continue;
                     }
                     long id = AuditIdCodec.deterministicId(
                             cs.getLsn(), ownerId, audit.nodeId(), audit.taskId(),
@@ -541,6 +563,7 @@ public class DelegationController {
             }
         }
         Map<Long, DefMeta> defMetaMap = new HashMap<>();
+        Map<Long, Map<Long, String>> nodeKeyByInstance = new HashMap<>();
         List<DelegationAuditView> views = new ArrayList<>(rows.size());
         for (AuditLogEntity row : rows) {
             ProcessInstanceEntity inst = instMap.get(row.getInstanceId());
@@ -549,13 +572,17 @@ public class DelegationController {
             DefMeta meta = defId == null ? null : defMetaMap.computeIfAbsent(defId, this::loadDefMeta);
             String nodeKey = null;
             String nodeName = null;
-            if (meta != null && row.getNodeId() != null && row.getNodeId() != 0L) {
-                for (Map.Entry<String, String> e : meta.nodeNames().entrySet()) {
-                    if (NodeIdCodec.nodeIdFor(row.getInstanceId(), e.getKey()) == row.getNodeId()) {
-                        nodeKey = e.getKey();
-                        nodeName = e.getValue();
-                        break;
+            if (meta != null && row.getNodeId() != null && row.getNodeId() != 0L && row.getInstanceId() != null) {
+                Map<Long, String> idToKey = nodeKeyByInstance.computeIfAbsent(row.getInstanceId(), iid -> {
+                    Map<Long, String> m = HashMap.newHashMap(meta.nodeNames().size());
+                    for (String k : meta.nodeNames().keySet()) {
+                        m.put(NodeIdCodec.nodeIdFor(iid, k), k);
                     }
+                    return m;
+                });
+                nodeKey = idToKey.get(row.getNodeId());
+                if (nodeKey != null) {
+                    nodeName = meta.nodeNames().get(nodeKey);
                 }
             }
             views.add(new DelegationAuditView(

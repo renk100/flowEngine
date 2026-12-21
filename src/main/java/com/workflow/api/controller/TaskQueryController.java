@@ -348,20 +348,24 @@ public class TaskQueryController {
             mergedChanges.addAll(orderedByLsn.values());
             mergedChanges.addAll(nullLsnChanges);
 
+            LocalDateTime now = null;
             for (ChangeSet cs : mergedChanges) {
                 boolean stillInPost = postRefs.contains(cs) || (cs.getLsn() != null && postLsns.contains(cs.getLsn()));
-                Set<Long> freshTaskIds = new HashSet<>();
-                for (NewTask nt : cs.getNewTasks()) {
-                    freshTaskIds.add(nt.id());
-                }
-                for (NewTask nt : cs.getNewTasks()) {
-                    TaskInstanceEntity target = byTaskId.get(nt.id());
-                    if (target == null) {
-                        continue;
+                List<NewTask> newTasks = cs.getNewTasks();
+                Set<Long> freshTaskIds;
+                if (newTasks.isEmpty()) {
+                    freshTaskIds = Set.of();
+                } else {
+                    freshTaskIds = HashSet.newHashSet(newTasks.size());
+                    for (NewTask nt : newTasks) {
+                        freshTaskIds.add(nt.id());
+                        TaskInstanceEntity target = byTaskId.get(nt.id());
+                        if (target != null) {
+                            if (nt.delegatorId() != null) target.setDelegatorId(nt.delegatorId());
+                            if (nt.delegationRuleId() != null) target.setDelegationRuleId(nt.delegationRuleId());
+                            if (nt.delegationPeerTaskId() != null) target.setDelegationPeerTaskId(nt.delegationPeerTaskId());
+                        }
                     }
-                    if (nt.delegatorId() != null) target.setDelegatorId(nt.delegatorId());
-                    if (nt.delegationRuleId() != null) target.setDelegationRuleId(nt.delegationRuleId());
-                    if (nt.delegationPeerTaskId() != null) target.setDelegationPeerTaskId(nt.delegationPeerTaskId());
                 }
                 for (var link : cs.getTaskPeerLinkChanges()) {
                     TaskInstanceEntity target = byTaskId.get(link.taskId());
@@ -379,7 +383,14 @@ public class TaskQueryController {
                     if (currentVersion == null || currentVersion <= change.expectedVersion()) {
                         target.setStatus(change.newStatus());
                         target.setVersion(change.expectedVersion() + 1L);
-                        target.setFinishedAt(change.newStatus() == 0 ? null : LocalDateTime.now());
+                        if (change.newStatus() == 0) {
+                            target.setFinishedAt(null);
+                        } else {
+                            if (now == null) {
+                                now = LocalDateTime.now();
+                            }
+                            target.setFinishedAt(now);
+                        }
                     }
                 }
                 // 节点进入非 PENDING 状态时，将同节点未终结且不在新任务中的待办作废
@@ -397,7 +408,10 @@ public class TaskQueryController {
                                 && !freshTaskIds.contains(t.getId())
                                 && (stillInPost || t.getVersion() == null || t.getVersion() == 0L)) {
                             t.setStatus(4);
-                            t.setFinishedAt(LocalDateTime.now());
+                            if (now == null) {
+                                now = LocalDateTime.now();
+                            }
+                            t.setFinishedAt(now);
                         }
                     }
                 }
@@ -409,7 +423,10 @@ public class TaskQueryController {
                             if (Objects.equals(0, t.getStatus())
                                     && (stillInPost || t.getVersion() == null || t.getVersion() == 0L)) {
                                 t.setStatus(4);
-                                t.setFinishedAt(LocalDateTime.now());
+                                if (now == null) {
+                                    now = LocalDateTime.now();
+                                }
+                                t.setFinishedAt(now);
                             }
                         }
                     }
@@ -917,11 +934,7 @@ public class TaskQueryController {
                         InstanceDefRef ref = resolveInstanceDef(pt.getInstanceId());
                         ptDefId = ref == null ? null : ref.processDefId();
                     }
-                    final Long resolvedDefId = ptDefId;
-                    DelegationRule matched = pRules.stream()
-                            .filter(r -> r.processDefinitionId() == null || Objects.equals(r.processDefinitionId(), resolvedDefId))
-                            .findFirst()
-                            .orElse(null);
+                    DelegationRule matched = findMatchingDelegationRule(pRules, ptDefId);
                     if (matched != null) {
                         seenIds.add(pt.getId());
                         delegatedAdditions.add(pt);
@@ -953,11 +966,7 @@ public class TaskQueryController {
                 List<DelegationRule> exRules = exclusiveCache.computeIfAbsent(
                         task.getAssigneeId(),
                         pid -> delegationResolver.findActiveExclusiveRulesForPrincipal(tenantId, pid));
-                final Long viewDefId = view.processDefId();
-                DelegationRule blocking = exRules.stream()
-                        .filter(r -> r.processDefinitionId() == null || Objects.equals(r.processDefinitionId(), viewDefId))
-                        .findFirst()
-                        .orElse(null);
+                DelegationRule blocking = findMatchingDelegationRule(exRules, view.processDefId());
                 if (blocking != null) {
                     view = view.withExclusiveLock(blocking.delegateUserId(), blocking.id());
                 }
@@ -965,6 +974,16 @@ public class TaskQueryController {
             views.add(view);
         }
         return ApiResponse.ok(views);
+    }
+
+    /** 方法说明：从规则列表中查找首条匹配流程定义（或全局通配）的委托规则。 */
+    private static DelegationRule findMatchingDelegationRule(List<DelegationRule> rules, Long processDefId) {
+        for (DelegationRule rule : rules) {
+            if (rule.processDefinitionId() == null || Objects.equals(rule.processDefinitionId(), processDefId)) {
+                return rule;
+            }
+        }
+        return null;
     }
 
     /** 方法说明：若任务原审批人被生效中的独占委托锁定，返回带锁定信息的视图。 */
@@ -1124,22 +1143,25 @@ public class TaskQueryController {
         if (candidates.isEmpty()) {
             return;
         }
-        // 识别哪些候选确实存在于 PendingChangeStore 的未刷盘新任务中，并收集其完整实体
+        // 识别哪些候选确实存在于 PendingChangeStore 的未刷盘新任务中（按实例索引缓存避免重复扫描），并收集其完整实体
         Map<Long, TaskInstanceEntity> pendingEntities = new HashMap<>();
         List<Long> dbCheckIds = new ArrayList<>();
+        Map<Long, Map<Long, NewTask>> pendingNewTasksByInstance = new HashMap<>();
         for (PendingTaskFeed.FeedTask item : candidates) {
             TaskInstanceEntity pendingEntity = null;
             if (pendingChangeStore != null && item.instanceId() > 0) {
-                for (var cs : pendingChangeStore.getAll(item.instanceId())) {
-                    for (NewTask newTask : cs.getNewTasks()) {
-                        if (Objects.equals(item.taskId(), newTask.id())) {
-                            pendingEntity = newTaskEntity(item.instanceId(), newTask);
-                            break;
+                Map<Long, NewTask> taskMap = pendingNewTasksByInstance.computeIfAbsent(item.instanceId(), iid -> {
+                    Map<Long, NewTask> indexed = new HashMap<>();
+                    for (var cs : pendingChangeStore.getAll(iid)) {
+                        for (NewTask newTask : cs.getNewTasks()) {
+                            indexed.putIfAbsent(newTask.id(), newTask);
                         }
                     }
-                    if (pendingEntity != null) {
-                        break;
-                    }
+                    return indexed;
+                });
+                NewTask matched = taskMap.get(item.taskId());
+                if (matched != null) {
+                    pendingEntity = newTaskEntity(item.instanceId(), matched);
                 }
             }
             if (pendingEntity != null) {

@@ -32,7 +32,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.workflow.common.ShardHash;
 import java.util.LinkedHashMap;
-import java.util.Objects;
 import java.util.HashMap;
 import java.sql.SQLTransientException;
 
@@ -420,7 +419,7 @@ public class WriteBuffer implements AutoCloseable {
                 if (!batch.isEmpty()) {
                     batches.put(shardKey, batch);
                     remainingChangeSets -= batch.size();
-                    remainingWork -= batch.stream().mapToInt(this::estimateWriteWork).sum();
+                    remainingWork -= sumWriteWork(batch);
                 }
             }
             if (batches.isEmpty()) {
@@ -443,26 +442,29 @@ public class WriteBuffer implements AutoCloseable {
             if (metrics != null) {
                 metrics.writeBufferQueueDepth(queuedCount());
             }
-            int batchSize = batches.values().stream().mapToInt(List::size).sum();
+            int batchSize = 0;
+            for (List<ChangeSet> b : batches.values()) {
+                batchSize += b.size();
+            }
             // 单事务批量落库成功后按分片推进检查点并清理缓存；失败则退回分片级隔离路径
             try {
                 sink.writeBatches(batches);
                 for (Map.Entry<Integer, List<ChangeSet>> entry : batches.entrySet()) {
-                    long maxLsn = entry.getValue().stream()
-                            .map(ChangeSet::getLsn)
-                            .filter(Objects::nonNull)
-                            .mapToLong(Long::longValue)
-                            .max().orElse(0L);
+                    long maxLsn = maxLsn(entry.getValue());
                     recordFlushedCheckpoint(entry.getKey(), maxLsn);
                     evictFlushed(entry.getValue());
                 }
                 if (metrics != null) {
                     metrics.bufferFlushed(batchSize);
                 }
-                log.debug("WriteBuffer 受控跨分片批量落库成功 shardCount={} batchSize={} workUnits={}",
-                        batches.size(), batchSize,
-                        batches.values().stream().flatMap(List::stream)
-                                .mapToInt(this::estimateWriteWork).sum());
+                if (log.isDebugEnabled()) {
+                    int workUnits = 0;
+                    for (List<ChangeSet> b : batches.values()) {
+                        workUnits += sumWriteWork(b);
+                    }
+                    log.debug("WriteBuffer 受控跨分片批量落库成功 shardCount={} batchSize={} workUnits={}",
+                            batches.size(), batchSize, workUnits);
+                }
             } catch (Exception error) {
                 // MyBatis Sink 的跨分片事务失败后，按分片重新执行原有隔离逻辑。
                 for (Map.Entry<Integer, List<ChangeSet>> entry : batches.entrySet()) {
@@ -523,12 +525,33 @@ public class WriteBuffer implements AutoCloseable {
             List<ChangeSet> drained = queue.drainBounded(
                     maxChangeSets - batch.size(), Math.max(0, maxWork - work), this::estimateWriteWork);
             batch.addAll(drained);
-            int drainedWork = drained.stream().mapToInt(this::estimateWriteWork).sum();
+            int drainedWork = sumWriteWork(drained);
             totalQueued.addAndGet(-drained.size());
             totalQueuedWork.addAndGet(-drainedWork);
         }
         refreshBackpressureState(shardKey);
         return batch;
+    }
+
+    /** 方法说明：累计批次内全部 ChangeSet 的估算写入工作量。 */
+    private int sumWriteWork(List<ChangeSet> batch) {
+        int sum = 0;
+        for (ChangeSet cs : batch) {
+            sum += estimateWriteWork(cs);
+        }
+        return sum;
+    }
+
+    /** 方法说明：提取批次内最大的有效 WAL LSN，无有效 LSN 时返回 0。 */
+    private static long maxLsn(List<ChangeSet> batch) {
+        long max = 0L;
+        for (ChangeSet cs : batch) {
+            Long lsn = cs.getLsn();
+            if (lsn != null && lsn > max) {
+                max = lsn;
+            }
+        }
+        return max;
     }
 
     /** 方法说明：估算一个 ChangeSet 对 MySQL 事务产生的控制更新和实体写入工作量。 */
@@ -557,7 +580,7 @@ public class WriteBuffer implements AutoCloseable {
             if (retry != null) {
                 totalQueued.addAndGet(-retry.size());
                 if (crossShardBatching) {
-                    totalQueuedWork.addAndGet(-retry.stream().mapToInt(this::estimateWriteWork).sum());
+                    totalQueuedWork.addAndGet(-sumWriteWork(retry));
                 }
                 batch.addAll(retry);
             }
@@ -567,7 +590,7 @@ public class WriteBuffer implements AutoCloseable {
                 List<ChangeSet> drained = queue.drain(queue.count());
                 totalQueued.addAndGet(-drained.size());
                 if (crossShardBatching) {
-                    totalQueuedWork.addAndGet(-drained.stream().mapToInt(this::estimateWriteWork).sum());
+                    totalQueuedWork.addAndGet(-sumWriteWork(drained));
                 }
                 batch.addAll(drained);
             }
@@ -607,11 +630,7 @@ public class WriteBuffer implements AutoCloseable {
         }
         try {
             sink.write(shardKey, liveBatch);
-            long maxLsn = liveBatch.stream()
-                    .map(ChangeSet::getLsn)
-                    .filter(Objects::nonNull)
-                    .mapToLong(Long::longValue)
-                    .max().orElse(0L);
+            long maxLsn = maxLsn(liveBatch);
             recordFlushedCheckpoint(shardKey, maxLsn);
             if (metrics != null) {
                 metrics.bufferFlushed(liveBatch.size());
@@ -657,7 +676,7 @@ public class WriteBuffer implements AutoCloseable {
         });
         totalQueued.addAndGet(batch.size());
         if (crossShardBatching) {
-            totalQueuedWork.addAndGet(batch.stream().mapToInt(this::estimateWriteWork).sum());
+            totalQueuedWork.addAndGet(sumWriteWork(batch));
         }
         refreshBackpressureState(shardKey);
     }

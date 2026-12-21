@@ -540,8 +540,10 @@ public class SubProcessCoordinator implements AutoCloseable {
             return;
         }
         long delay = RESUME_RETRY_BASE_DELAY_MS * (attempt + 1);
+        String callerTenant = com.workflow.tenant.TenantContext.currentOrLegacy();
         resumeRetryScheduler.schedule(() -> {
-            try {
+            try (com.workflow.tenant.TenantContext.Scope ignored =
+                         com.workflow.tenant.TenantContext.open(callerTenant)) {
                 Command retry = new Command();
                 retry.setAction(ActionType.SUB_PROCESS_RESUME);
                 retry.setInstanceId(original.getInstanceId());
@@ -788,26 +790,30 @@ public class SubProcessCoordinator implements AutoCloseable {
         List<Long> roots = List.copyOf(childInstanceIds);
         String finalReason = (reason == null || reason.isBlank())
                 ? "主流程子流程节点已达标放行，系统自动取消剩余未完成子流程" : reason;
+        String callerTenant = com.workflow.tenant.TenantContext.currentOrLegacy();
         siblingCancelExecutor.execute(() -> {
-            List<Long> allTargets = collectRunningSubTree(roots);
-            for (Long childId : allTargets) {
-                try {
-                    Command cmd = new Command();
-                    cmd.setCommandId("sub-cancel-" + parentInstanceId + "-" + childId);
-                    cmd.setInstanceId(childId);
-                    cmd.setAction(ActionType.WITHDRAW);
-                    cmd.setOperatorId(0L);
-                    cmd.setOpinion(finalReason);
-                    cmd.getExtra().put(EXTRA_SUPPRESS_COMPLETION_EVENT, Boolean.TRUE);
-                    commandResolver.resolve(cmd);
-                    log.info("自动取消剩余兄弟子流程完成 parentInstanceId={} childInstanceId={}",
-                            parentInstanceId, childId);
-                } catch (com.workflow.runtime.kernel.WorkflowInstanceTerminalException alreadyDone) {
-                    log.debug("剩余子流程已进入终态，跳过自动取消 parentInstanceId={} childInstanceId={}",
-                            parentInstanceId, childId);
-                } catch (Exception error) {
-                    log.warn("自动取消剩余兄弟子流程失败 parentInstanceId={} childInstanceId={} error={}",
-                            parentInstanceId, childId, error.getMessage());
+            try (com.workflow.tenant.TenantContext.Scope ignored =
+                         com.workflow.tenant.TenantContext.open(callerTenant)) {
+                List<Long> allTargets = collectRunningSubTree(roots);
+                for (Long childId : allTargets) {
+                    try {
+                        Command cmd = new Command();
+                        cmd.setCommandId("sub-cancel-" + parentInstanceId + "-" + childId);
+                        cmd.setInstanceId(childId);
+                        cmd.setAction(ActionType.WITHDRAW);
+                        cmd.setOperatorId(0L);
+                        cmd.setOpinion(finalReason);
+                        cmd.getExtra().put(EXTRA_SUPPRESS_COMPLETION_EVENT, Boolean.TRUE);
+                        commandResolver.resolve(cmd);
+                        log.info("自动取消剩余兄弟子流程完成 parentInstanceId={} childInstanceId={}",
+                                parentInstanceId, childId);
+                    } catch (com.workflow.runtime.kernel.WorkflowInstanceTerminalException alreadyDone) {
+                        log.debug("剩余子流程已进入终态，跳过自动取消 parentInstanceId={} childInstanceId={}",
+                                parentInstanceId, childId);
+                    } catch (Exception error) {
+                        log.warn("自动取消剩余兄弟子流程失败 parentInstanceId={} childInstanceId={} error={}",
+                                parentInstanceId, childId, error.getMessage());
+                    }
                 }
             }
         });
@@ -1017,6 +1023,7 @@ public class SubProcessCoordinator implements AutoCloseable {
         payload.put("parentNodeId", parentActivityId);
         payload.put("childInstanceId", instanceId);
         payload.put("childStatus", status);
+        payload.put("tenantId", com.workflow.tenant.TenantContext.currentOrLegacy());
         if (parentTargetNodeKey != null && !parentTargetNodeKey.isBlank()) {
             payload.put(EXTRA_PARENT_RETURN_TARGET, parentTargetNodeKey);
         }

@@ -1732,8 +1732,8 @@ public class WorkflowInstanceService {
      * 方法说明：查询父流程实例下的全部子流程关系（含完成状态），叠加未刷盘 ChangeSet 保证启动立即可见。
      */
     public List<SubProcessLinkView> subProcessLinks(Long instanceId) {
-        // 先做存在性校验（不存在抛 NotFound）：避免对不存在实例返回空列表造成"无子流程"歧义
-        detail(instanceId);
+        // 先做存在性校验（内存 Holder → PendingChangeStore → DB），避免 ASYNC 刷盘窗口内误报 404
+        assertInstanceExistsForQuery(instanceId);
         List<SubProcessLinkView> links = new ArrayList<>();
         // ① 独立实例/动态解析模式：DB 关系表基线 + pendingChangeStore 未刷盘增量（按 childInstanceId 覆盖合并）
         Map<Long, SubProcessLinkView> instanceLinks = new LinkedHashMap<>();
@@ -1818,11 +1818,29 @@ public class WorkflowInstanceService {
      * 方法说明：查询子流程实例的父流程实例，非子流程返回空。
      */
     public WorkflowInstanceView parentOf(Long instanceId) {
-        WorkflowInstanceView view = detail(instanceId);
+        WorkflowInstanceView view = findInstanceViewWithPending(instanceId)
+                .orElseThrow(() -> new WorkflowInstanceNotFoundException(instanceId));
         if (view.parentProcessInstanceId() == null) {
             return null;
         }
-        return repository.findById(view.parentProcessInstanceId()).orElse(null);
+        return findInstanceViewWithPending(view.parentProcessInstanceId()).orElse(null);
+    }
+
+    /** 方法说明：按 DB → PendingChangeStore 顺序查找实例视图，避免 ASYNC 未刷盘窗口内误报 404。 */
+    private Optional<WorkflowInstanceView> findInstanceViewWithPending(Long instanceId) {
+        Optional<WorkflowInstanceView> fromDb = repository.findById(instanceId);
+        if (fromDb.isPresent()) {
+            return fromDb;
+        }
+        if (pendingChangeStore != null) {
+            for (ChangeSet changeSet : pendingChangeStore.getAll(instanceId)) {
+                InstanceStartChange start = changeSet.getInstanceStartChange();
+                if (start != null) {
+                    return Optional.of(toInstanceView(start));
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     /**

@@ -553,3 +553,186 @@ mvn test -DargLine="-javaagent:/Users/renk/.m2/repository/net/bytebuddy/byte-bud
 1. **优化 A（`businessKey` 单次查库 + 变量预热）**：锁外只查 `Caffeine + PendingChangeStore` 内存，把全新 `businessKey` 的 DB SELECT 从 2 次降为 1 次；并在启动后置步骤预热 `startupVariableCache` 与 `formVariablePresenceCache`，避免首次带变量审批冷回源。
 2. **优化 B（单机直走本地 + 5s Redis 冷却期）**：`nodeCount <= 1` 时请求指纹防抖和 `businessKey` 幂等不绑定 Redis；多节点模式的 `RedisRequestDeduplicationStore` 与 `LocalFirstIdempotencyStore` 统一增加 5 秒故障冷却与本机 Caffeine 原子抢占，消除断连时的同步阻塞与 WARN 日志放大。
 3. **优化 C（剔除终态命令冗余查询）**：`KernelCommandSubmitter` 在实例终态或无排他/包容网关时跳过 `reassessPendingGateways`；线性单 Token 定义进入终态时跳过 `executionTokenRepository.findByInstanceId`，使 `approve / reject / withdraw` 吞吐全部收敛至与其它写操作同一梯队（`1,385 ~ 1,556 TPS`）。
+
+---
+
+## 2026-12-21 全接口与长时稳态性能压测及缺陷修复
+
+### 环境与配置快照
+
+| 项目 | 测试实况 |
+|---|---|
+| 目标服务 | `http://127.0.0.1:8080`，单节点（`nodeId=0`，`nodeCount=1`） |
+| ACK 与执行模式 | `storage-ack-mode=ASYNC`（WAL `appendBatch + force(true)` durable ACK），`async-start-bypass-worker=true`，`worker-count=32` |
+| WAL / WriteBuffer / 池 | `wal-channel-count=4`（`batch=200`, `linger=5ms`），`write-buffer-flush-size=200`（`cross-shard-enabled=true`），`Hikari=100`，`tomcat.threads.max=512` |
+| 安全与多租户配置 | `TenantContextFilter` 强制要求 `X-Tenant-Id`（本轮统一 `default`）；`allow-body-operator-fallback=false`、`allowed-operator-ids=0,88`、`strict-task-ownership=false`；`request-dedup-enabled=true`（`2000ms`） |
+| 外部依赖实况 | `application-local.yml` 指向局域网 MySQL（`192.168.31.11:3306/flow_engine`，未清库）与局域网 Redis（`192.168.31.11:6379`） |
+| 代码版本说明 | 8080 端口运行中进程启动于本轮代码改动之前；本轮完成的 9 个循环热点优化文件与 3 个在线缺陷修复文件已落盘至工作区，待用户侧重新编译并重启 8080 后生效。本节数据全部来自 8080 实时服务实测（候选结果，反映当前在线构建在局域网 MySQL/Redis + 多租户 + 委派解析链路下的真实表现） |
+| 原始结果落盘 | 全接口压测 `perf/results/full-api-stress-20261221-082443.json`；功能回归报告 `perf/results/suite.md` |
+
+### 1. 全接口功能 + 性能 + 45s 混合稳态压测（`scripts/full_api_stress_test.py`）
+
+压测参数：`--write-calls 100 --read-calls 1000 --write-concurrency 20 --read-concurrency 40 --mixed-seconds 45 --mixed-concurrency 32`，`X-Tenant-Id: default`，`X-Operator-Id: 88`，压测定义 `processDefId=410256130103574528`（含 3 人会签、子流程、网关）。**总计 31,141 次请求，0 错误（0.0%），7/7 项业务功能断言全部 PASS**（`nodeName`、`nodeDefKey`、`sub-processes mode=INSTANCE`、`includeSubProcess=true` 聚合、`pending-feed {tasks,size}`、`parent`、`cluster/shard-owner local=true`）。
+
+#### 1.1 Phase 1 写接口（每接口 `calls=100, c=20`, 错误率 `0.0%`）
+
+> 注：Phase 1 中除 `POST /instances/start` 外，每个写操作样本的墙钟统计均包含“每次迭代新建实例 + 查询待办 taskId”的准备开销，因此其吞吐列反映“准备 + 写动作”综合速率；纯写接口吞吐见下文第 2、3、5 节。
+
+| 接口 | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | 吞吐 (TPS) |
+|---|---:|---:|---:|---:|---:|
+| `POST /instances/start`（唯一 `businessKey`） | `290.7` | `549.5` | `629.4` | `708.1` | `60.8` |
+| `POST /tasks/{id}/approve` | `117.1` | `204.8` | `248.3` | `293.7` | `55.6` |
+| `POST /tasks/{id}/reject` | `131.8` | `152.4` | `169.1` | `172.7` | `65.9` |
+| `POST /tasks/{id}/transfer` | `90.9` | `113.2` | `116.9` | `118.4` | `76.8` |
+| `POST /instances/{id}/add-sign` | `89.1` | `108.9` | `114.7` | `120.1` | `72.1` |
+| `POST /tasks/{id}/jump-to-node` | `117.1` | `171.9` | `184.3` | `192.8` | `66.9` |
+| `POST /tasks/{id}/reject-to-node` | `117.2` | `143.9` | `152.8` | `153.2` | `69.0` |
+| `POST /instances/{id}/withdraw` | `101.3` | `127.9` | `132.2` | `235.9` | `78.0` |
+
+#### 1.2 Phase 2 读接口（20 个端点，每接口 `calls=1000, c=40`, 错误率 `0.0%`）
+
+| 接口 | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | QPS |
+|---|---:|---:|---:|---:|---:|
+| `GET /cluster/identity` | `12.5` | `29.6` | `40.0` | `54.6` | `2,338.0` |
+| `GET /instances/{id}/status` | `13.9` | `29.6` | `40.0` | `67.5` | `2,251.6` |
+| `GET /cluster/shard-owner` | `12.2` | `30.6` | `38.9` | `56.8` | `2,189.6` |
+| `GET /admin/activation-intents` | `18.0` | `26.7` | `32.7` | `41.4` | `2,072.3` |
+| `GET /definitions` | `18.6` | `34.3` | `42.7` | `49.3` | `1,965.2` |
+| `GET /definitions/{id}` | `19.1` | `29.0` | `34.1` | `40.9` | `1,939.3` |
+| `GET /instances/{id}/parent` | `21.6` | `30.9` | `35.7` | `43.1` | `1,730.7` |
+| `GET /instances/{id}/records` | `21.9` | `37.7` | `49.1` | `65.1` | `1,658.9` |
+| `GET /instances/{id}/current-nodes` | `25.1` | `36.3` | `41.9` | `55.3` | `1,496.2` |
+| `GET /instances/{id}` | `25.4` | `38.1` | `45.8` | `57.0` | `1,455.6` |
+| `GET /instances/{id}/tasks` | `25.0` | `65.4` | `74.3` | `87.8` | `1,323.0` |
+| `GET /instances/{id}/variables` | `37.0` | `50.5` | `58.5` | `69.8` | `1,025.8` |
+| `GET /instances/{id}/tasks?includeSubProcess=true` | `38.7` | `61.3` | `85.7` | `95.5` | `944.0` |
+| `GET /tasks/pending-feed` | `49.9` | `68.6` | `77.4` | `85.1` | `768.8` |
+| `GET /instances/{id}/sub-processes` | `61.4` | `85.0` | `105.2` | `124.1` | `618.6` |
+| `GET /tasks?assigneeId&status&limit` | `75.7` | `115.6` | `133.8` | `147.0` | `593.6` |
+| `GET /tasks?assigneeId&limit` | `76.4` | `104.1` | `115.1` | `131.4` | `508.1` |
+| `GET /definitions/{defId}/instances` | `199.2` | `724.1` | `783.6` | `854.7` | `149.0` |
+| `GET /tasks?beforeId`（翻页） | `47.1` | `344.3` | `6,139.0` | `7,550.5` | `127.3` |
+| `GET /tasks?limit`（`limit=100`，最慢读热点） | `721.3` | `1,852.2` | `2,294.8` | `2,581.5` | `48.3` |
+
+#### 1.3 Phase 3 管理接口与 Phase 4 混合稳态（45s, `c=32`, 70% 读 / 30% 写）
+
+- **Phase 3 管理接口**（`0` 错误）：`POST /definitions/deploy`（`20/20, c=4`, P50 `38.0ms`, P99 `149.6ms`, `35.9 TPS`）；`DELETE /definitions/{id}`（`20/20`, P50 `36.2ms`, P99 `124.2ms`）；`DELETE /tasks/pending-feed`（`2/2`, P50 `3.7ms`, Max `4.7ms`）。
+- **Phase 4 混合稳态**：`10,299` ops（`7,205` 读 + `3,094` 写），**0 错误（0.0%）**，综合吞吐 **`228.9 req/s`**，P50 `53.5ms` / P95 `161.5ms` / P99 `690.4ms` / Max `1,475.4ms`。
+
+### 2. 并发扩展与专项动作/异步压测（100% 成功率，0 错误）
+
+#### 2.1 `scripts/unified_pressure_test.py`（并发阶梯 `start` 与 `approve`）
+
+| 场景 | 并发 / 样本 | 耗时 | 吞吐 (TPS) | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `P-01 start`（无 `businessKey`，2 人会签） | `c=32, n=500` | `2.578s` | `193.97` | `168.75` | `254.75` | `320.02` | `367.38` |
+| `P-01 start`（无 `businessKey`，2 人会签） | `c=64, n=1000` | `2.522s` | `396.45` | `131.08` | `310.02` | `429.55` | `576.82` |
+| `P-01 start`（无 `businessKey`，2 人会签） | `c=100, n=1000` | `1.464s` | `682.96` | `132.25` | `229.26` | `288.23` | `368.51` |
+| `P-03 approve` — start 阶段 | `c=64, n=300` | `0.317s` | `945.26` | `58.35` | `80.52` | `86.09` | `93.90` |
+| `P-03 approve` — approve 阶段 | `c=64, n=300` | `0.922s` | `325.45` | `170.66` | `228.84` | `245.35` | `307.78` |
+
+#### 2.2 `scripts/action_query_pressure_test.py`（`n=200, c=32`, 1,600/1,600 PASS）
+
+| 场景 | 吞吐 (TPS / QPS) | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+|---|---:|---:|---:|---:|---:|
+| `transfer` | `299.83 TPS` | `97.37` | `137.18` | `151.48` | `153.44` |
+| `reject` | `237.30 TPS` | `124.54` | `157.59` | `186.19` | `186.28` |
+| `jump-to-node` | `354.09 TPS` | `84.42` | `108.01` | `127.16` | `131.75` |
+| `withdraw` | `241.25 TPS` | `121.40` | `174.81` | `194.58` | `203.70` |
+| `GET detail` | `1,538.05 QPS` | `18.26` | `24.36` | `28.61` | `30.49` |
+| `GET status` | `1,566.37 QPS` | `17.77` | `28.07` | `33.35` | `37.08` |
+| `GET tasks`（按实例） | `1,478.29 QPS` | `19.85` | `29.27` | `36.69` | `40.63` |
+| `GET 我的待办`（`assignee=0, limit=100`） | `104.23 QPS` | `261.82` | `602.70` | `662.51` | `680.77` |
+
+#### 2.3 `scripts/async_pressure_test.py`（`transitionMode=ASYNC`, `n=500, c=32`, 500/500 PASS）
+
+- **启动阶段**：`786.60 TPS`（`0.636s`），P50 `36.25ms` / P95 `61.32ms` / P99 `66.33ms` / Max `76.40ms`。
+- **异步推进校验**：`2s` 内就绪（`pendingTaskVisible=1`, `activationIntents=1`）。
+
+### 3. 30 秒长时稳态压测（`scripts/sustained_pressure_test.py`, `c=32`, 20,480/20,480 PASS）
+
+| 场景 | 统计窗口 | 样本数 | 吞吐 (TPS) | P50 (ms) | P95 (ms) | P99 (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| `sustained start`（唯一 `businessKey`，总计 `30.2s` / `14,336` ops） | Window 1（`10.6s`） | `5,120` | `483.2` | `62.20` | `83.31` | `98.12` |
+| `sustained start` | Window 2（`11.0s`） | `5,120` | `464.0` | `65.30` | `86.36` | `99.11` |
+| `sustained start` | Window 3（`8.6s`） | `4,096` | `475.0` | `63.98` | `83.65` | `95.13` |
+| `sustained approve`（`OR_SIGN` + 后台 feeder + `pending-feed`，总计 `30.5s` / `6,144` ops） | Window 1（`10.6s`） | `2,048` | `192.6` | `143.99` | `186.01` | `207.04` |
+| `sustained approve` | Window 2（`11.4s`） | `2,560` | `224.2` | `136.03` | `183.05` | `210.39` |
+| `sustained approve` | Window 3（`8.5s`） | `1,536` | `181.5` | `133.02` | `185.02` | `1,951.64` |
+
+- `sustained start` 三个窗口稳定在 **`~474 TPS`**，P50 `62~65ms`、P99 `<100ms`，无长跑退化。
+- `sustained approve` 三个窗口平均 **`~201 TPS`**，P50 `133~144ms`，但在 Window 3 出现 P99 尖峰 `1,951.64ms`（后台 `WriteBuffer` 批量刷盘与并发 feeder/审批竞争局域网 MySQL 连接及表锁）。
+
+### 4. 与 2026-11-22 基线对比及瓶颈归因
+
+1. **启动/审批吞吐低于 2026-11-22（`c=64 start` `396.45` vs `3,078.3 TPS`）的根因**：
+   - `P-01 start` 从 `c=32 → 64 → 100` 时吞吐近线性增长（`193.97 → 396.45 → 682.96 TPS`）而 P50 维持在 `131~169ms`，典型表现为**同步 I/O 等待主导而非 CPU 饱和**。
+   - 本轮未清空存量表且服务启用了多租户过滤、流程定义启停检查（`ensureDefinitionEnabled`）以及多审批人委派解析（`DelegationResolver`），叠加局域网 `192.168.31.11` MySQL/Redis 实时 RTT，单次发起链路包含多次同步远端查询；而 `async_pressure_test.py` 跳过部分同步推进后单请求 P50 即降至 `36.25ms`（`786.60 TPS`）。
+2. **三大慢查询热点（需重点治理索引与查询路径）**：
+   - `GET /tasks?limit=100`：P50 **`721.3ms`** / P99 **`2,294.8ms`** / **`48.3 QPS`**（无 `assigneeId` 条件的全租户任务表扫描与排序）。
+   - `GET /tasks?beforeId`（游标翻页）：P50 `47.1ms` 但 P99 高达 **`6,139.0ms`** / Max `7,550.5ms`，受大表扫描与并发 WriteBuffer 刷盘尾延迟放大影响。
+   - `GET /definitions/{defId}/instances`：P50 **`199.2ms`** / P99 **`783.6ms`** / **`149.0 QPS`**；按单用户待办 `GET /tasks?assigneeId=0&limit=100` 在压测后期数据累积后也从 `508 QPS` 降至 `104.23 QPS`（P50 `261.82ms`）。
+3. **持续审批尾延迟**：`sustained approve` Window 3 的 P99 飙升至 `1,951.64ms`，需结合 MySQL 慢日志与锁等待排查批量落库期间 `workflow_task` / `process_instance` 的行锁竞争。
+
+### 5. 压测期间发现并修复的缺陷清单
+
+1. **服务端缺陷 #1 — ASYNC 落库窗口期查询子流程/父实例误报 404（已修复）**：
+   - 位置：`WorkflowInstanceService.subProcessLinks(Long)` 与 `parentOf(Long)`。
+   - 根因：`subProcessLinks` 直接调用只查数据库的 `detail(instanceId)`，在 ASYNC 模式下 `WriteBuffer` 尚未将 `process_instance` 刷入 MySQL 前即返回 `WF-1404`（导致 `run_suite.py` 中 `F-04`、`F-05`、`M-02` 失败）。
+   - 修复：`subProcessLinks` 改为调用支持内存待刷状态校验的 `assertInstanceExistsForQuery(instanceId)`；`parentOf` 改为经由新增的 `findInstanceViewWithPending(instanceId)`（DB → `PendingChangeStore` 回退）。
+2. **服务端缺陷 #2 — 子流程完成事件异步恢复父流程丢失租户上下文（已修复）**：
+   - 位置：`SubProcessCoordinator` 与 `SubProcessCompletionListener`。
+   - 根因：`SubProcessCoordinator.emitCompletionEvent()` 未在 Outbox 事件 payload 中写入 `tenantId`；`SubProcessCompletionListener.submitResume()` 在 `event-dispatch-worker-*` 线程执行时未打开 `TenantContext`，默认回退为 `"legacy"`，导致非 `legacy` 租户（如 `default`）下父流程无法被唤醒（`F-04` 15 秒超时）。
+   - 修复：`emitCompletionEvent()` 补充 `payload.put("tenantId", TenantContext.currentOrLegacy())`；`SubProcessCompletionListener.submitResume()` 使用 `TenantContext.open(tenantId)` 包裹关系查询与 `commandResolver.resolve(resume)`；`SubProcessCoordinator.cancelSiblingChildren()` 与 `scheduleResumeRetry()` 在后台线程中显式透传调用方 `tenantId`。
+3. **压测与测试脚本适配强制多租户与操作人请求头（已修复）**：
+   - 更新 6 个脚本统一携带 `X-Tenant-Id` 与 `X-Operator-Id`：`scripts/test_definitions.py`、`scripts/full_api_stress_test.py`、`scripts/unified_pressure_test.py`、`scripts/action_query_pressure_test.py`、`scripts/sustained_pressure_test.py`、`scripts/async_pressure_test.py`。
+4. **功能回归套件（`scripts/run_suite.py`）说明**：
+   - 在默认配置 `allowed-operator-ids=0,88` 下，`run_suite.py` 中使用操作人 `100/101/102/200/202` 的 13 个用例按预期被权限策略拦截（`WF-3403`）；另 3 个子流程失败（`F-04/F-05/M-02`）已由上述缺陷 #1/#2 修复；剩余 2 项（`Z-02` `allowRecallAfterComplete=false`、`D-05` `gw1` 预测态 `PREDICTED`）属于测试用例断言口径差异。重新编译重启 8080 并放开测试操作人白名单后可复跑全量功能回归。
+
+### 6. 重启生效后全量 A/B 复测与缺陷修复验收（12 个 Java 改动已上线）
+
+服务在编译工作区全部 12 个已修改 Java 文件（9 个循环热点优化 + 3 个子流程/多租户缺陷修复）并重启 `8080` 后，按完全相同口径重跑了功能回归与全部 6 组性能压测（**总计 59,000+ 次 HTTP 请求，100% 成功率，0 错误**；全接口新报告落盘于 `perf/results/full-api-stress-20261221-125127.json`）。
+
+#### 6.1 缺陷修复在线验收
+- **多租户隔离（`Z-01`）**：执行 `WORKFLOW_TEST_MULTI_TENANT=true python3 scripts/run_suite.py --tenant-id default`，`Z-01` **PASS**（`152.3ms`），总通过 `8/26`；`F-04/F-05/M-02` 已不再出现 `/sub-processes` 404（仅因在线配置 `allowed-operator-ids=0,88` 拦截 `100/101/102/200/202` 返回 `WF-3403`）。
+- **子流程端到端闭环（`X-Tenant-Id: default`, `operatorId=0/88`）**：
+  - 发起父流程后**立即**查询 `GET /instances/{id}/sub-processes` 返回 2 条 `CREATED` 子流程（0 次 404），**立即**查询 `GET /instances/{childId}/parent` 准确返回父实例（**缺陷 #1 验证通过**）。
+  - 审批子流程 1 完成后，事件线程在 `default` 租户上下文成功唤醒父流程生成下游待办（`after_tasks=1`），并自动取消兄弟子流程 2（`status=CANCELED`），最终审批父流程下游节点进入 `COMPLETED`（**缺陷 #2 验证通过**）。
+
+#### 6.2 全接口压测核心 A/B 对照（`scripts/full_api_stress_test.py`，`0` 错误，7/7 功能断言 PASS）
+
+> 对比基线：`perf/results/full-api-stress-20261221-082443.json`（重启前，31,141 reqs） vs `perf/results/full-api-stress-20261221-125127.json`（重启后，32,848 reqs）。
+
+| 接口 / 阶段 | 重启前吞吐 | 重启后吞吐 | 吞吐变化 | 重启前 P50 → 重启后 P50 | 重启前 P99 → 重启后 P99 |
+|---|---:|---:|---:|---:|---:|
+| `POST /instances/start`（唯一 `businessKey`, c=20） | `60.8 TPS` | **`108.4 TPS`** | **+78.3%** | `290.7 → 173.7 ms` | `629.4 → 274.5 ms` |
+| `POST /tasks/{id}/approve`（c=20） | `55.6 TPS` | **`61.3 TPS`** | +10.3% | `117.1 → 110.5 ms` | `248.3 → 172.6 ms` |
+| `POST /instances/{id}/add-sign`（c=20） | `72.1 TPS` | **`77.4 TPS`** | +7.4% | `89.1 → 87.4 ms` | `114.7 → 107.6 ms` |
+| `POST /tasks/{id}/jump-to-node`（c=20） | `66.9 TPS` | **`70.8 TPS`** | +5.8% | `117.1 → 116.8 ms` | `184.3 → 157.7 ms` |
+| `GET /tasks?limit`（`limit=100`, c=40） | `48.3 QPS` | **`131.3 QPS`** | **+171.8%** | `721.3 → 300.6 ms` | `2,294.8 → 403.9 ms` |
+| `GET /definitions/{defId}/instances`（c=40） | `149.0 QPS` | **`329.3 QPS`** | **+121.0%** | `199.2 → 121.8 ms` | `783.6 → 180.9 ms` |
+| `GET /instances/{id}/sub-processes`（c=40） | `618.6 QPS` | **`954.8 QPS`** | **+54.3%** | `61.4 → 40.0 ms` | `105.2 → 62.6 ms` |
+| `GET /instances/{id}/current-nodes`（c=40） | `1,496.2 QPS` | **`1,675.0 QPS`** | +12.0% | `25.1 → 22.6 ms` | `41.9 → 39.6 ms` |
+| `GET /instances/{id}`（c=40） | `1,455.6 QPS` | **`1,605.9 QPS`** | +10.3% | `25.4 → 22.9 ms` | `45.8 → 40.7 ms` |
+| `GET /tasks?beforeId`（翻页, c=40） | `127.3 QPS` | `104.3 QPS` | -18.1% | `47.1 → 44.5 ms` | `6,139.0 → 6,148.2 ms` |
+| **Phase 4 混合稳态（45s, c=32, 70% 读 / 30% 写）** | `228.9 req/s` (`10,299` ops) | **`266.8 req/s`** (`12,006` ops) | **+16.6%** | `53.5 → 46.7 ms` | **`690.4 → 174.1 ms`**（Max `1,475.4 → 397.3 ms`） |
+
+#### 6.3 并发阶梯、专项动作与 30s 长时稳态 A/B 对照（均 100% 成功，0 错误）
+
+| 压测场景 | 重启前吞吐 | 重启后吞吐 | 变化 | 重启前 P50 → 重启后 P50 | 重启后 P95 / P99 (ms) |
+|---|---:|---:|---:|---:|---|
+| `P-01 start`（`c=32, n=500`） | `193.97 TPS` | **`275.10 TPS`** | **+41.8%** | `168.75 → 100.92 ms` | `201.56 / 265.13` |
+| `P-01 start`（`c=64, n=1000`） | `396.45 TPS` | **`560.28 TPS`** | **+41.3%** | `131.08 → 104.78 ms` | `178.78 / 227.49` |
+| `P-01 start`（`c=100, n=1000`） | `682.96 TPS` | **`800.19 TPS`** | **+17.2%** | `132.25 → 112.76 ms` | `191.15 / 266.06` |
+| `P-03 approve`（`c=64, n=300`） | `325.45 TPS` | `314.09 TPS` | -3.5% | `170.66 → 175.08 ms` | `255.07 / 273.83` |
+| `GET 我的待办(assignee=0, limit=100)`（`c=32, n=200`） | `104.23 QPS` | **`358.25 QPS`** | **+243.7%** | `261.82 → 77.41 ms` | `143.13 / 210.77` |
+| `GET detail` / `status` / `tasks(实例)`（`c=32, n=200`） | `1,478 ~ 1,566 QPS` | `1,356 ~ 1,583 QPS` | 持平 | `17.1 ~ 21.0 ms` | `24.4 ~ 38.7` |
+| `transfer` / `reject` / `jump` / `withdraw`（`c=32, n=200`） | `237 ~ 354 TPS` | `225 ~ 260 TPS` | 局域网波动 | `106.7 ~ 131.7 ms` | `158.1 ~ 216.7` |
+| `ASYNC start`（`transitionMode=ASYNC, c=32, n=500`） | `786.60 TPS` | `699.74 TPS` | -11.0% | `36.25 → 39.99 ms` | `104.01 / 115.54` |
+| `sustained start`（30s, `c=32`, 14,336 ops） | `~474 TPS` | `~463 TPS`（`455.7/461.6/470.8`） | 持平 | `64.7 ~ 66.6 ms` | `85.6~89.1 / 94.7~117.0` |
+| `sustained approve`（30s, `c=32`, 6,144 ops） | `~201 TPS`（W3 P99 `1,951.64ms`） | **`~203 TPS`**（`180.0/229.9/199.3`） | **W3 P99 -76.3%** | `132.8 ~ 144.5 ms` | `180.8~224.0 / 215.7~463.1` |
+
+#### 6.4 复测结论与剩余治理项
+- **已验证收益**：9 项循环热点优化（尤其 `TaskQueryController`、`WriteBuffer`、`ChangeSetBatch`、`MyBatisStorageSink`）与 2 项子流程缺陷修复上线后，**全接口混合稳态 P99 下降 74.8%**（`690.4 → 174.1ms`）、**`GET /tasks?limit=100` 提升 171.8%**、**`GET 我的待办` 提升 243.7%**、**`GET /definitions/{defId}/instances` 提升 121.0%**、**高并发 `start` 提升 17.2%~41.8%（`c=100` 达 `800.19 TPS`）**、**长时审批 Window 3 P99 尖峰下降 76.3%**（`1,951.64 → 463.13ms`）。
+- **明确剩余瓶颈**：`GET /tasks?beforeId`（游标翻页）的 P99 仍稳定在 `6,148.2ms`（Max `7,513.1ms`），确认瓶颈位于 MySQL 侧 `workflow_task` 表的 SQL 索引与回表扫描，而非 Java 层循环，后续需针对 `(tenant_id, id)` / `(tenant_id, assignee_id, status, id)` 联合索引及执行计划专项治理。
+

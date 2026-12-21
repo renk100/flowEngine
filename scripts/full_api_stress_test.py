@@ -28,7 +28,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from test_definitions import deploy_functional_scenario, resolve_base_url
+from test_definitions import (
+    default_headers,
+    deploy_functional_scenario,
+    resolve_base_url,
+    resolve_operator_id,
+    resolve_tenant_id,
+)
 
 STARTER = 88
 APPROVER = 77
@@ -86,10 +92,12 @@ class EndpointStat:
 
 
 class Runner:
-    def __init__(self, base, def_id, def_version):
+    def __init__(self, base, def_id, def_version, tenant_id=None, operator_id=None):
         self.base = base.rstrip("/")
         self.def_id = def_id
         self.def_version = def_version
+        self.tenant_id = resolve_tenant_id(tenant_id)
+        self.operator_id = resolve_operator_id(operator_id)
         self.stats = {}
         self.checks = []
         self.pool_instances = []
@@ -102,7 +110,11 @@ class Runner:
     def http(self):
         if not hasattr(self.session, "s"):
             s = requests.Session()
-            s.headers.update({"Connection": "keep-alive"})
+            s.headers.update({
+                "Connection": "keep-alive",
+                "X-Tenant-Id": self.tenant_id,
+                "X-Operator-Id": self.operator_id,
+            })
             self.session.s = s
         return self.session.s
 
@@ -495,13 +507,21 @@ def main():
     parser.add_argument("--mixed-seconds", type=int, default=45)
     parser.add_argument("--mixed-concurrency", type=int, default=20)
     parser.add_argument("--seed", type=int, default=16)
+    parser.add_argument("--tenant-id", default=None, help="X-Tenant-Id 请求头（默认 default）")
+    parser.add_argument("--operator-id", default=None, help="X-Operator-Id 请求头（默认 88）")
     parser.add_argument("--out", default="perf/results")
     args = parser.parse_args()
 
     base = resolve_base_url(args.base)
+    tenant_id = resolve_tenant_id(args.tenant_id)
+    operator_id = resolve_operator_id(args.operator_id)
     def_id, def_version = args.def_id, args.def_version
     try:
-        probe = requests.get(base + "/api/v1/cluster/identity", timeout=10)
+        probe = requests.get(
+            base + "/api/v1/cluster/identity",
+            headers=default_headers(tenant_id=tenant_id, operator_id=operator_id, content_type=False),
+            timeout=10,
+        )
     except requests.RequestException as error:
         print(f"应用不可达：{base}（{error}）")
         sys.exit(2)
@@ -513,7 +533,7 @@ def main():
         def_id = scenario["parentDefId"]
         def_version = scenario["parentVersion"]
         print(f"# 已部署测试定义 processDefId={def_id} version={def_version} childKey={scenario['childKey']}")
-    runner = Runner(base, def_id, def_version)
+    runner = Runner(base, def_id, def_version, tenant_id=tenant_id, operator_id=operator_id)
 
     # 预检
     ms, ok, payload, detail = runner.call("GET", "/api/v1/cluster/identity")

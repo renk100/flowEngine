@@ -16,9 +16,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
-from test_definitions import resolve_base_url
+from test_definitions import resolve_base_url, resolve_tenant_id
 
 _conn = threading.local()
+_DEFAULT_HEADERS = {
+    "X-Tenant-Id": resolve_tenant_id(),
+    "X-Operator-Id": "0",
+}
 DEF = json.dumps({
     "processDefId": 0, "version": 1, "startNodeKey": "start",
     "nodes": [
@@ -54,7 +58,7 @@ def request(method, url, payload=None):
     try:
         c = _conn_for(p.netloc)
         body = json.dumps(payload).encode() if payload is not None else None
-        headers = {"Connection": "keep-alive"}
+        headers = {"Connection": "keep-alive", **_DEFAULT_HEADERS}
         if body is not None:
             headers["Content-Type"] = "application/json"
         c.request(method, path, body=body, headers=headers)

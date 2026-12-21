@@ -70,28 +70,35 @@ public class SubProcessCompletionListener implements EventListener {
         resume.setInstanceId(parentId.longValue());
         resume.setNodeId(nodeId.longValue());
         resume.setCommandId("sub-resume-" + childId.longValue() + "-" + event.id());
-        // 父流程等待 Token 的 Token ID：命中 L1 缓存可零 DB 读；缺失时按节点匹配兜底
-        if (relationMapper != null) {
-            var relation = relationMapper.findByChildInstance(childId.longValue());
-            if (relation != null) {
-                resume.setTokenId(relation.getParentTokenId());
+        Object rawTenant = event.payload().get("tenantId");
+        String tenantId = (rawTenant != null && !String.valueOf(rawTenant).isBlank())
+                ? String.valueOf(rawTenant)
+                : com.workflow.tenant.TenantContext.LEGACY_TENANT;
+        try (com.workflow.tenant.TenantContext.Scope ignored =
+                     com.workflow.tenant.TenantContext.open(tenantId)) {
+            // 父流程等待 Token 的 Token ID：命中 L1 缓存可零 DB 读；缺失时按节点匹配兜底
+            if (relationMapper != null) {
+                var relation = relationMapper.findByChildInstance(childId.longValue());
+                if (relation != null) {
+                    resume.setTokenId(relation.getParentTokenId());
+                }
             }
+            resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID,
+                    childId.longValue());
+            resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_STATUS,
+                    childStatus == null ? "COMPLETED" : String.valueOf(childStatus));
+            resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_TRIGGER_LSN, event.triggerLsn());
+            // 退回/跳转到主流程：事件携带父目标节点，恢复命令透传（父 Token 直接移动到该节点）
+            Object parentTarget = event.payload().get(
+                    SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET);
+            if (parentTarget != null && !String.valueOf(parentTarget).isBlank()) {
+                resume.getExtra().put(
+                        SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET,
+                        String.valueOf(parentTarget));
+            }
+            commandResolver.resolve(resume);
         }
-        resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_INSTANCE_ID,
-                childId.longValue());
-        resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_STATUS,
-                childStatus == null ? "COMPLETED" : String.valueOf(childStatus));
-        resume.getExtra().put(SubProcessCoordinator.EXTRA_CHILD_TRIGGER_LSN, event.triggerLsn());
-        // 退回/跳转到主流程：事件携带父目标节点，恢复命令透传（父 Token 直接移动到该节点）
-        Object parentTarget = event.payload().get(
-                SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET);
-        if (parentTarget != null && !String.valueOf(parentTarget).isBlank()) {
-            resume.getExtra().put(
-                    SubProcessCoordinator.EXTRA_PARENT_RETURN_TARGET,
-                    String.valueOf(parentTarget));
-        }
-        commandResolver.resolve(resume);
-        log.debug("子流程完成事件已转为恢复命令 eventId={} childInstanceId={} parentInstanceId={}",
-                event.id(), childId.longValue(), parentId.longValue());
+        log.debug("子流程完成事件已转为恢复命令 eventId={} childInstanceId={} parentInstanceId={} tenantId={}",
+                event.id(), childId.longValue(), parentId.longValue(), tenantId);
     }
 }

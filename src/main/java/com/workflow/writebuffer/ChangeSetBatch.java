@@ -18,26 +18,48 @@ import java.util.List;
  */
 public final class ChangeSetBatch {
     private final List<ChangeSet> changeSets;
-    private final List<TaskMutation> newTasks = new ArrayList<>();
-    private final List<AuditMutation> audits = new ArrayList<>();
-    private final List<VariableMutation> variables = new ArrayList<>();
-    private final List<ScheduledJobMutation> scheduledJobs = new ArrayList<>();
-    private final List<EventMutation> events = new ArrayList<>();
-    private final List<RelationMutation> relations = new ArrayList<>();
+    private final List<TaskMutation> newTasks;
+    private final List<AuditMutation> audits;
+    private final List<VariableMutation> variables;
+    private final List<ScheduledJobMutation> scheduledJobs;
+    private final List<EventMutation> events;
+    private final List<RelationMutation> relations;
 
     /** 方法说明：按输入顺序把多个 ChangeSet 的业务实体聚合为批次变更列表。 */
     private ChangeSetBatch(List<ChangeSet> changeSets) {
         this.changeSets = List.copyOf(changeSets);
+        List<TaskMutation> taskList = new ArrayList<>();
+        List<AuditMutation> auditList = new ArrayList<>();
+        List<VariableMutation> variableList = new ArrayList<>();
+        List<ScheduledJobMutation> jobList = new ArrayList<>();
+        List<EventMutation> eventList = new ArrayList<>();
+        List<RelationMutation> relationList = new ArrayList<>();
         for (ChangeSet changeSet : changeSets) {
-            changeSet.getNewTasks().forEach(item -> newTasks.add(new TaskMutation(changeSet, item)));
-            changeSet.getAuditEntries().forEach(item -> audits.add(new AuditMutation(changeSet, item)));
-            changeSet.getFormVarChanges().values()
-                    .forEach(item -> variables.add(new VariableMutation(changeSet, item)));
-            changeSet.getScheduledJobChanges()
-                    .forEach(item -> scheduledJobs.add(new ScheduledJobMutation(changeSet, item)));
-            changeSet.getEventChanges().forEach(item -> events.add(new EventMutation(changeSet, item)));
-            changeSet.getTaskRelationChanges().forEach(item -> relations.add(new RelationMutation(changeSet, item)));
+            for (NewTask item : changeSet.getNewTasks()) {
+                taskList.add(new TaskMutation(changeSet, item));
+            }
+            for (AuditEntry item : changeSet.getAuditEntries()) {
+                auditList.add(new AuditMutation(changeSet, item));
+            }
+            for (FormVariableChange item : changeSet.getFormVarChanges().values()) {
+                variableList.add(new VariableMutation(changeSet, item));
+            }
+            for (ScheduledJobChange item : changeSet.getScheduledJobChanges()) {
+                jobList.add(new ScheduledJobMutation(changeSet, item));
+            }
+            for (EventChange item : changeSet.getEventChanges()) {
+                eventList.add(new EventMutation(changeSet, item));
+            }
+            for (TaskRelationChange item : changeSet.getTaskRelationChanges()) {
+                relationList.add(new RelationMutation(changeSet, item));
+            }
         }
+        this.newTasks = List.copyOf(taskList);
+        this.audits = List.copyOf(auditList);
+        this.variables = List.copyOf(variableList);
+        this.scheduledJobs = List.copyOf(jobList);
+        this.events = List.copyOf(eventList);
+        this.relations = List.copyOf(relationList);
     }
 
     /** 方法说明：创建跨 ChangeSet 的批次视图，保留输入顺序且拒绝空批次。 */
@@ -51,17 +73,17 @@ public final class ChangeSetBatch {
     /** 方法说明：返回需要按原顺序应用控制面变更的 ChangeSet。 */
     public List<ChangeSet> changeSets() { return changeSets; }
     /** 方法说明：返回跨 ChangeSet 聚合后的新任务。 */
-    public List<TaskMutation> newTasks() { return List.copyOf(newTasks); }
+    public List<TaskMutation> newTasks() { return newTasks; }
     /** 方法说明：返回跨 ChangeSet 聚合后的审计记录。 */
-    public List<AuditMutation> audits() { return List.copyOf(audits); }
+    public List<AuditMutation> audits() { return audits; }
     /** 方法说明：返回跨 ChangeSet 聚合后的变量变更。 */
-    public List<VariableMutation> variables() { return List.copyOf(variables); }
+    public List<VariableMutation> variables() { return variables; }
     /** 方法说明：返回跨 ChangeSet 聚合后的调度任务。 */
-    public List<ScheduledJobMutation> scheduledJobs() { return List.copyOf(scheduledJobs); }
+    public List<ScheduledJobMutation> scheduledJobs() { return scheduledJobs; }
     /** 方法说明：返回跨 ChangeSet 聚合后的 Outbox 事件。 */
-    public List<EventMutation> events() { return List.copyOf(events); }
+    public List<EventMutation> events() { return events; }
     /** 方法说明：返回跨 ChangeSet 聚合后的加签/转办关系。 */
-    public List<RelationMutation> relations() { return List.copyOf(relations); }
+    public List<RelationMutation> relations() { return relations; }
 
     /** 带实例与 LSN 上下文的新任务变更。 */
     public record TaskMutation(ChangeSet changeSet, NewTask value) {}

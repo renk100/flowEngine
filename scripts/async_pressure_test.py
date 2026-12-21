@@ -11,9 +11,13 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from test_definitions import resolve_base_url
+from test_definitions import resolve_base_url, resolve_tenant_id
 
 _conn = threading.local()
+_DEFAULT_HEADERS = {
+    "X-Tenant-Id": resolve_tenant_id(),
+    "X-Operator-Id": "0",
+}
 
 ASYNC_DEF = json.dumps({
     "processDefId": 0, "version": 1, "startNodeKey": "start", "transitionMode": "ASYNC",
@@ -39,7 +43,7 @@ def post_json(url, payload, timeout=30.0):
             _conn.c = c
             _conn.key = parsed.netloc
         c.request("POST", path, body=json.dumps(payload).encode(),
-                  headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+                  headers={"Content-Type": "application/json", "Connection": "keep-alive", **_DEFAULT_HEADERS})
         r = c.getresponse()
         d = json.loads(r.read().decode())
         return (time.perf_counter_ns() - started) / 1_000_000, r.status, d
@@ -66,7 +70,7 @@ def get_json(url, timeout=15.0):
             c = http.client.HTTPConnection(parsed.netloc, timeout=timeout)
             _conn.c = c
             _conn.key = parsed.netloc
-        c.request("GET", path, headers={"Connection": "keep-alive"})
+        c.request("GET", path, headers={"Connection": "keep-alive", **_DEFAULT_HEADERS})
         r = c.getresponse()
         payload = json.loads(r.read().decode())
         return (time.perf_counter_ns() - started) / 1_000_000, r.status, payload

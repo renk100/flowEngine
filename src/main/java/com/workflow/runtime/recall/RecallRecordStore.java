@@ -19,10 +19,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -114,31 +116,40 @@ public class RecallRecordStore implements AutoCloseable {
         if (ids == null || ids.isEmpty()) {
             return;
         }
-        for (Long id : ids) {
+        Set<Long> idSet = ids instanceof Set<Long> s ? s : new HashSet<>(ids);
+        for (Long id : idSet) {
             if (id != null) {
                 recalledIds.put(id, Boolean.TRUE);
             }
         }
         activeByTask.asMap().forEach((taskId, list) -> {
-            if (list.stream().anyMatch(item -> ids.contains(item.id()))) {
-                for (ActionRecallRecord item : list) {
-                    if (ids.contains(item.id()) && item.actionLsn() > 0) {
+            boolean matched = false;
+            for (ActionRecallRecord item : list) {
+                if (idSet.contains(item.id())) {
+                    matched = true;
+                    if (item.actionLsn() > 0) {
                         maxRecalledLsnByInstance.asMap().merge(item.instanceId(), item.actionLsn(), Math::max);
                     }
                 }
-                activeByTask.asMap().computeIfPresent(taskId, (k, existing) -> removeByIds(existing, ids));
+            }
+            if (matched) {
+                activeByTask.asMap().computeIfPresent(taskId, (k, existing) -> removeByIds(existing, idSet));
                 latestByTask.asMap().computeIfPresent(taskId, (k, latest) ->
-                        ids.contains(latest.id()) ? latest.withStatus("RECALLED") : latest);
+                        idSet.contains(latest.id()) ? latest.withStatus("RECALLED") : latest);
             }
         });
         activeByInstance.asMap().forEach((instanceId, list) -> {
-            if (list.stream().anyMatch(item -> ids.contains(item.id()))) {
-                for (ActionRecallRecord item : list) {
-                    if (ids.contains(item.id()) && item.actionLsn() > 0) {
+            boolean matched = false;
+            for (ActionRecallRecord item : list) {
+                if (idSet.contains(item.id())) {
+                    matched = true;
+                    if (item.actionLsn() > 0) {
                         maxRecalledLsnByInstance.asMap().merge(instanceId, item.actionLsn(), Math::max);
                     }
                 }
-                activeByInstance.asMap().computeIfPresent(instanceId, (k, existing) -> removeByIds(existing, ids));
+            }
+            if (matched) {
+                activeByInstance.asMap().computeIfPresent(instanceId, (k, existing) -> removeByIds(existing, idSet));
             }
         });
     }
@@ -463,7 +474,8 @@ public class RecallRecordStore implements AutoCloseable {
                 byId.putIfAbsent(rec.id(), rec);
             }
         }
-        // 按 LSN 顺序叠加未刷盘台账、撤回标记与补偿激活
+        // 按 LSN 顺序叠加未刷盘台账、撤回标记与补偿激活，同时记录每条记录在未刷盘窗口的最终撤回判定
+        Map<Long, Boolean> pendingRecallDecision = new HashMap<>();
         if (pendingChangeStore != null) {
             for (ChangeSet pending : pendingChangeStore.getAll(instanceId)) {
                 long pendingLsn = pending.getLsn() == null ? 0L : pending.getLsn();
@@ -475,8 +487,10 @@ public class RecallRecordStore implements AutoCloseable {
                 }
                 for (Long recalledId : pending.getRecalledRecordIds()) {
                     byId.remove(recalledId);
+                    pendingRecallDecision.put(recalledId, Boolean.TRUE);
                 }
                 for (Long reactivatedId : pending.getReactivatedRecordIds()) {
+                    pendingRecallDecision.put(reactivatedId, Boolean.FALSE);
                     ActionRecallRecord current = byId.get(reactivatedId);
                     if (current != null && !"ACTIVE".equalsIgnoreCase(current.status())) {
                         byId.put(reactivatedId, current.withStatus("ACTIVE"));
@@ -485,9 +499,13 @@ public class RecallRecordStore implements AutoCloseable {
             }
         }
         // 剔除已撤回或非 ACTIVE 的记录并按 id 升序返回不可变快照
-        byId.entrySet().removeIf(entry ->
-                isRecalled(instanceId, entry.getKey())
-                        || !"ACTIVE".equalsIgnoreCase(entry.getValue().status()));
+        byId.entrySet().removeIf(entry -> {
+            Boolean decision = pendingRecallDecision.get(entry.getKey());
+            boolean recalled = decision != null
+                    ? decision
+                    : recalledIds.getIfPresent(entry.getKey()) != null;
+            return recalled || !"ACTIVE".equalsIgnoreCase(entry.getValue().status());
+        });
         List<ActionRecallRecord> sorted = new ArrayList<>(byId.values());
         sorted.sort(Comparator.comparingLong(ActionRecallRecord::id));
         return List.copyOf(sorted);
@@ -591,13 +609,16 @@ public class RecallRecordStore implements AutoCloseable {
 
     /** 方法说明：从列表中移除指定 ID 的记录，空列表返回 null 以便缓存移除条目。 */
     private static List<ActionRecallRecord> removeByIds(
-            List<ActionRecallRecord> existing, Collection<Long> ids) {
+            List<ActionRecallRecord> existing, Set<Long> ids) {
         if (existing == null || existing.isEmpty()) {
             return null;
         }
-        List<ActionRecallRecord> remaining = existing.stream()
-                .filter(item -> !ids.contains(item.id()))
-                .toList();
-        return remaining.isEmpty() ? null : remaining;
+        List<ActionRecallRecord> remaining = new ArrayList<>(existing.size());
+        for (ActionRecallRecord item : existing) {
+            if (!ids.contains(item.id())) {
+                remaining.add(item);
+            }
+        }
+        return remaining.isEmpty() ? null : List.copyOf(remaining);
     }
 }

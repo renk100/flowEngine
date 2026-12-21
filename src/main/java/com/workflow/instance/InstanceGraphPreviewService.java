@@ -629,26 +629,27 @@ public class InstanceGraphPreviewService {
         }
 
         Map<String, SubProcessNodeSummary> result = new LinkedHashMap<>();
+        Map<Long, String> defNameCache = new HashMap<>();
         for (var entry : grouped.entrySet()) {
             String nodeKey = entry.getKey();
             List<SubProcessLinkView> nodeLinks = entry.getValue();
             SubProcessNodeConfig cfg = compiled.graph().node(nodeKey)
                     .map(ExecutionGraphNode::subProcessConfig).orElse(SubProcessNodeConfig.empty());
             boolean waitForCompletion = cfg.waitForCompletion();
-            String condition = nodeLinks.stream()
-                    .map(SubProcessLinkView::completionCondition)
-                    .filter(c -> c != null && !c.isBlank())
-                    .findFirst().orElse(cfg.completionCondition().name()).toUpperCase(Locale.ROOT);
-            int required = nodeLinks.stream()
-                    .mapToInt(SubProcessLinkView::requiredCount)
-                    .filter(v -> v > 0)
-                    .findFirst().orElse(cfg.requiredCount());
 
-            // 统计完成/等待数量；异步模式不阻塞主流程（remainingRequired 恒为 0）
+            // 单次扫描同时提取完成条件、所需数量及完成/等待计数；异步模式不阻塞主流程（remainingRequired 恒为 0）
+            String rawCondition = null;
+            int required = 0;
             int total = nodeLinks.size();
             int completed = 0;
             int waiting = 0;
             for (SubProcessLinkView link : nodeLinks) {
+                if (rawCondition == null && link.completionCondition() != null && !link.completionCondition().isBlank()) {
+                    rawCondition = link.completionCondition();
+                }
+                if (required <= 0 && link.requiredCount() > 0) {
+                    required = link.requiredCount();
+                }
                 String st = normalizeStatus(link.status());
                 if ("COMPLETED".equals(st)) {
                     completed++;
@@ -656,18 +657,25 @@ public class InstanceGraphPreviewService {
                     waiting++;
                 }
             }
+            String condition = (rawCondition != null ? rawCondition : cfg.completionCondition().name()).toUpperCase(Locale.ROOT);
+            if (required <= 0) {
+                required = cfg.requiredCount();
+            }
             int remainingRequired = !waitForCompletion ? 0 : switch (condition) {
                 case "ANY" -> completed >= 1 ? 0 : (waiting > 0 ? 1 : 0);
                 case "M_OF_N", "N_OF_M" -> Math.max(0, Math.min(Math.max(1, required), total) - completed);
                 default -> Math.max(0, total - completed);
             };
 
-            // 为每个子实例补充当前活跃节点与待办任务明细
-            List<SubProcessChildSnapshot> children = new ArrayList<>();
+            // 为每个子实例补充当前活跃节点与待办任务明细（按 childProcessDefId 缓存定义名称，避免 N+1）
+            List<SubProcessChildSnapshot> children = new ArrayList<>(nodeLinks.size());
             for (SubProcessLinkView link : nodeLinks) {
                 String st = normalizeStatus(link.status());
                 boolean blocking = waitForCompletion && remainingRequired > 0 && RUNNING_CHILD_STATUSES.contains(st);
-                String defName = resolveDefinitionName(link.childProcessDefId(), link.childProcessKey());
+                Long childDefId = link.childProcessDefId();
+                String defName = (childDefId != null && childDefId > 0)
+                        ? defNameCache.computeIfAbsent(childDefId, id -> resolveDefinitionName(id, link.childProcessKey()))
+                        : resolveDefinitionName(childDefId, link.childProcessKey());
                 List<String> childCurrentNodes = List.of();
                 List<ChildPendingTask> childPendingTasks = List.of();
                 if (link.childInstanceId() != null && link.childInstanceId() > 0) {

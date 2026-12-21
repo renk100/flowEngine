@@ -69,7 +69,6 @@ import com.workflow.runtime.model.ExecutionToken;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.persistence.entity.PendingChangeEntity;
 import com.workflow.infra.datasource.MyBatisSqlMetricsInterceptor;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -409,14 +408,19 @@ public class MyBatisStorageSink implements StorageSink {
         timed("nodeDesignations", () -> applyNodeDesignations(flattened));
         timed("returnRouteStates", () -> applyReturnRouteStates(flattened));
 
-        List<ShardFlushOffsetEntity> offsets = batches.entrySet().stream()
-                .map(entry -> new ShardFlushOffsetEntity(entry.getKey(), entry.getValue().stream()
-                        .map(ChangeSet::getLsn)
-                        .filter(Objects::nonNull)
-                        .mapToLong(Long::longValue)
-                        .max().orElse(0L)))
-                .filter(offset -> offset.lastFlushedLsn() > 0L)
-                .toList();
+        List<ShardFlushOffsetEntity> offsets = new ArrayList<>(batches.size());
+        for (Map.Entry<Integer, List<ChangeSet>> entry : batches.entrySet()) {
+            long maxLsn = 0L;
+            for (ChangeSet cs : entry.getValue()) {
+                Long lsn = cs.getLsn();
+                if (lsn != null && lsn > maxLsn) {
+                    maxLsn = lsn;
+                }
+            }
+            if (maxLsn > 0L) {
+                offsets.add(new ShardFlushOffsetEntity(entry.getKey(), maxLsn));
+            }
+        }
         if (!offsets.isEmpty()) {
             // 跨分片事务的 checkpoint 也必须是真批量，不能把 N 个分片重新退化成 N 次 UPDATE。
             offsetMapper.advanceBatch(offsets);
@@ -823,18 +827,28 @@ public class MyBatisStorageSink implements StorageSink {
             throw new IllegalStateException("WorkflowInstanceMapper is required for instance status changes");
         }
         // 同批无重复实例时用单条 CASE WHEN 批量 CAS；有重复时逐条按序执行
-        boolean hasDuplicates = mutations.stream()
-                .map(InstanceStatusMutation::instanceId).distinct().count() != mutations.size();
+        boolean hasDuplicates = false;
+        if (mutations.size() > 1) {
+            Set<Long> seenInstances = HashSet.newHashSet(mutations.size());
+            for (InstanceStatusMutation mutation : mutations) {
+                if (!seenInstances.add(mutation.instanceId())) {
+                    hasDuplicates = true;
+                    break;
+                }
+            }
+        }
         if (!hasDuplicates) {
             int affected = workflowInstanceMapper.batchUpdateStatusesIfCurrent(mutations);
             if (affected != mutations.size()) {
                 throw new OptimisticConflictException("instance status conflict in batch, affected=" + affected
                         + " expected=" + mutations.size());
             }
-            List<Long> terminalInstances = mutations.stream()
-                    .filter(mutation -> mutation.newStatus() != 0)
-                    .map(InstanceStatusMutation::instanceId)
-                    .toList();
+            List<Long> terminalInstances = new ArrayList<>();
+            for (InstanceStatusMutation mutation : mutations) {
+                if (mutation.newStatus() != 0) {
+                    terminalInstances.add(mutation.instanceId());
+                }
+            }
             if (!terminalInstances.isEmpty()) {
                 taskMapper.batchVoidPendingByInstances(terminalInstances);
             }
@@ -884,15 +898,15 @@ public class MyBatisStorageSink implements StorageSink {
                 defIdByInstance.put(instId, resolved);
             }
         }
-        List<Long> missingInstanceIds = new ArrayList<>();
+        Set<Long> missingInstanceIds = new LinkedHashSet<>();
         for (ChangeSetBatch.TaskMutation mutation : batch.newTasks()) {
             Long instId = mutation.changeSet().getInstanceId();
-            if (instId != null && !defIdByInstance.containsKey(instId) && !missingInstanceIds.contains(instId)) {
+            if (instId != null && !defIdByInstance.containsKey(instId)) {
                 missingInstanceIds.add(instId);
             }
         }
         if (!missingInstanceIds.isEmpty() && workflowInstanceMapper != null) {
-            List<ProcessInstanceEntity> rows = workflowInstanceMapper.findInstancesByIds(missingInstanceIds);
+            List<ProcessInstanceEntity> rows = workflowInstanceMapper.findInstancesByIds(new ArrayList<>(missingInstanceIds));
             if (rows != null) {
                 for (ProcessInstanceEntity row : rows) {
                     if (row.getId() != null && row.getProcessDefId() != null) {
@@ -902,24 +916,23 @@ public class MyBatisStorageSink implements StorageSink {
             }
         }
         // 将 NewTask 映射为初始 PENDING/version=0 实体并一次批量插入
-        List<TaskInstanceEntity> entities = batch.newTasks().stream()
-                .map(mutation -> {
-                    NewTask newTask = mutation.value();
-                    Long instId = mutation.changeSet().getInstanceId();
-                    TaskInstanceEntity entity = new TaskInstanceEntity();
-                    entity.setId(newTask.id());
-                    entity.setInstanceId(instId);
-                    entity.setProcessDefId(instId == null ? null : defIdByInstance.get(instId));
-                    entity.setNodeId(newTask.nodeId());
-                    entity.setAssigneeId(newTask.assigneeId());
-                    entity.setDelegatorId(newTask.delegatorId());
-                    entity.setDelegationRuleId(newTask.delegationRuleId());
-                    entity.setDelegationPeerTaskId(newTask.delegationPeerTaskId());
-                    entity.setStatus(0);
-                    entity.setVersion(0L);
-                    return entity;
-                })
-                .collect(Collectors.toCollection(ArrayList::new));
+        List<TaskInstanceEntity> entities = new ArrayList<>(batch.newTasks().size());
+        for (ChangeSetBatch.TaskMutation mutation : batch.newTasks()) {
+            NewTask newTask = mutation.value();
+            Long instId = mutation.changeSet().getInstanceId();
+            TaskInstanceEntity entity = new TaskInstanceEntity();
+            entity.setId(newTask.id());
+            entity.setInstanceId(instId);
+            entity.setProcessDefId(instId == null ? null : defIdByInstance.get(instId));
+            entity.setNodeId(newTask.nodeId());
+            entity.setAssigneeId(newTask.assigneeId());
+            entity.setDelegatorId(newTask.delegatorId());
+            entity.setDelegationRuleId(newTask.delegationRuleId());
+            entity.setDelegationPeerTaskId(newTask.delegationPeerTaskId());
+            entity.setStatus(0);
+            entity.setVersion(0L);
+            entities.add(entity);
+        }
         taskMapper.batchInsert(entities);
         log.debug("跨 ChangeSet 批量插入任务 count={}", entities.size());
     }
@@ -963,8 +976,16 @@ public class MyBatisStorageSink implements StorageSink {
         if (changes.isEmpty()) {
             return;
         }
-        boolean hasDuplicates = changes.stream()
-                .map(TaskStatusChange::taskId).distinct().count() != changes.size();
+        boolean hasDuplicates = false;
+        if (changes.size() > 1) {
+            Set<Long> seenTasks = HashSet.newHashSet(changes.size());
+            for (TaskStatusChange change : changes) {
+                if (!seenTasks.add(change.taskId())) {
+                    hasDuplicates = true;
+                    break;
+                }
+            }
+        }
         if (!hasDuplicates) {
             int affected = taskMapper.updateStatusesIfVersionMatch(changes);
             if (affected != changes.size()) {
@@ -989,14 +1010,32 @@ public class MyBatisStorageSink implements StorageSink {
      * 同批出现同节点多次变更（如终态后立刻撤回重开）时按序逐条应用。 */
     private void applyNodeStatusChangesBatch(List<ChangeSet> flattened) {
         List<NodeStatusMutation> mutations = new ArrayList<>();
+        LocalDateTime now = null;
         for (ChangeSet changeSet : flattened) {
             if (changeSet.getNodeStatusChanges().isEmpty()) {
                 continue;
             }
-            List<Long> freshTaskIds = changeSet.getNewTasks().stream().map(item -> item.id()).toList();
+            List<NewTask> newTasks = changeSet.getNewTasks();
+            List<Long> freshTaskIds;
+            if (newTasks.isEmpty()) {
+                freshTaskIds = List.of();
+            } else {
+                freshTaskIds = new ArrayList<>(newTasks.size());
+                for (NewTask item : newTasks) {
+                    freshTaskIds.add(item.id());
+                }
+            }
             for (var change : changeSet.getNodeStatusChanges()) {
                 Long nodeId = change.nodeId() == null ? changeSet.getNodeId() : change.nodeId();
-                LocalDateTime terminatedAt = change.newStatus().code == 0 ? null : LocalDateTime.now();
+                LocalDateTime terminatedAt;
+                if (change.newStatus().code == 0) {
+                    terminatedAt = null;
+                } else {
+                    if (now == null) {
+                        now = LocalDateTime.now();
+                    }
+                    terminatedAt = now;
+                }
                 mutations.add(new NodeStatusMutation(nodeId, changeSet.getInstanceId(), change.nodeDefKey(),
                         change.newStatus().code, changeSet.getLsn(), terminatedAt, change.expectedVersion(),
                         freshTaskIds));
@@ -1006,8 +1045,16 @@ public class MyBatisStorageSink implements StorageSink {
             return;
         }
         // 同批节点无重复时批量执行三条 SQL；存在重复变更时逐条按序应用
-        boolean hasDuplicates = mutations.stream()
-                .map(NodeStatusMutation::nodeId).distinct().count() != mutations.size();
+        boolean hasDuplicates = false;
+        if (mutations.size() > 1) {
+            Set<Long> seenNodes = HashSet.newHashSet(mutations.size());
+            for (NodeStatusMutation mutation : mutations) {
+                if (!seenNodes.add(mutation.nodeId())) {
+                    hasDuplicates = true;
+                    break;
+                }
+            }
+        }
         if (!hasDuplicates) {
             nodeMapper.batchInsertStatusIgnore(mutations);
             int affected = nodeMapper.batchUpdateStatusesIfVersionMatch(mutations);
@@ -1015,10 +1062,12 @@ public class MyBatisStorageSink implements StorageSink {
                 throw new OptimisticConflictException("node version conflict in batch, affected=" + affected
                         + " expected=" + mutations.size());
             }
-            List<NodeVoidRequest> voids = mutations.stream()
-                    .filter(m -> m.status() != null && m.status() != 0)
-                    .map(m -> new NodeVoidRequest(m.nodeId(), m.freshTaskIds()))
-                    .toList();
+            List<NodeVoidRequest> voids = new ArrayList<>();
+            for (NodeStatusMutation m : mutations) {
+                if (m.status() != null && m.status() != 0) {
+                    voids.add(new NodeVoidRequest(m.nodeId(), m.freshTaskIds()));
+                }
+            }
             if (!voids.isEmpty()) {
                 taskMapper.batchVoidPendingByNodesExcluding(voids);
             }

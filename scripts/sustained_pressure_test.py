@@ -17,9 +17,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
-from test_definitions import resolve_base_url
+from test_definitions import resolve_base_url, resolve_tenant_id
 
 _conn = threading.local()
+_DEFAULT_HEADERS = {
+    "X-Tenant-Id": resolve_tenant_id(),
+    "X-Operator-Id": "0",
+}
 COUNTERSIGN_DEF = json.dumps({
     "processDefId": 1, "version": 1, "startNodeKey": "start",
     "nodes": [
@@ -61,7 +65,7 @@ def request(method, url, payload=None):
         body = json.dumps(payload).encode() if payload is not None else None
         path = p.path + ("?" + p.query if p.query else "")
         c.request(method, path, body=body,
-                  headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+                  headers={"Content-Type": "application/json", "Connection": "keep-alive", **_DEFAULT_HEADERS})
         r = c.getresponse()
         d = json.loads(r.read().decode())
         return (time.perf_counter_ns() - st) / 1_000_000, r.status, d

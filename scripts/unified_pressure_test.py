@@ -24,10 +24,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
-from test_definitions import resolve_base_url
+from test_definitions import resolve_base_url, resolve_tenant_id
 
 
 _thread_connections = threading.local()
+_DEFAULT_HEADERS = {
+    "X-Tenant-Id": resolve_tenant_id(),
+    "X-Operator-Id": "0",
+}
 
 # 统一启动载荷（与 ApplicationBenchmarkWorkload 同构：实例+节点+流转+事件+快照）
 COUNTERSIGN_DEFINITION = json.dumps({
@@ -59,7 +63,7 @@ def post_json(url: str, payload: dict, timeout: float) -> tuple[float, int, str,
             _thread_connections.key = connection_key
         body = json.dumps(payload).encode()
         connection.request("POST", path, body=body,
-                           headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+                           headers={"Content-Type": "application/json", "Connection": "keep-alive", **_DEFAULT_HEADERS})
         response = connection.getresponse()
         parsed_body = json.loads(response.read().decode())
         elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
@@ -136,7 +140,7 @@ def get_json(url: str, timeout: float) -> tuple[float, int, str, dict]:
             _thread_connections.connection = connection
             _thread_connections.key = connection_key
         connection.request("GET", parsed.path + ("?" + parsed.query if parsed.query else ""),
-                           headers={"Connection": "keep-alive"})
+                           headers={"Connection": "keep-alive", **_DEFAULT_HEADERS})
         response = connection.getresponse()
         parsed_body = json.loads(response.read().decode())
         elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000

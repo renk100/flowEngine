@@ -11,6 +11,8 @@ import uuid
 import requests
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+DEFAULT_TENANT_ID = "default"
+DEFAULT_OPERATOR_ID = "88"
 TASK_PENDING, TASK_APPROVED, TASK_REJECTED, TASK_TRANSFERRED, TASK_VOIDED = 0, 1, 2, 3, 4
 
 
@@ -19,11 +21,35 @@ def resolve_base_url(explicit=None):
     return (explicit or os.environ.get("WORKFLOW_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
 
 
-def deploy_definition(base_url, key_name, name, definition):
+def resolve_tenant_id(explicit=None):
+    """解析默认租户头：显式参数 > WORKFLOW_TENANT_ID > default。"""
+    return (explicit or os.environ.get("WORKFLOW_TENANT_ID") or DEFAULT_TENANT_ID).strip()
+
+
+def resolve_operator_id(explicit=None):
+    """解析默认操作人头：显式参数 > WORKFLOW_OPERATOR_ID > 88。"""
+    val = explicit if explicit is not None else os.environ.get("WORKFLOW_OPERATOR_ID")
+    return str(val if val is not None and str(val).strip() else DEFAULT_OPERATOR_ID).strip()
+
+
+def default_headers(tenant_id=None, operator_id=None, content_type=True):
+    """构造压测/功能脚本通用请求头（含 X-Tenant-Id 与 X-Operator-Id）。"""
+    headers = {
+        "Connection": "keep-alive",
+        "X-Tenant-Id": resolve_tenant_id(tenant_id),
+        "X-Operator-Id": resolve_operator_id(operator_id),
+    }
+    if content_type:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def deploy_definition(base_url, key_name, name, definition, tenant_id=None, operator_id=None):
     """部署流程定义并返回 (processDefId, version)；HTTP 或业务失败直接抛出异常。"""
     response = requests.post(
         base_url.rstrip("/") + "/api/v1/definitions/deploy",
         json={"keyName": key_name, "name": name, "definitionJson": json.dumps(definition, ensure_ascii=False)},
+        headers=default_headers(tenant_id=tenant_id, operator_id=operator_id),
         timeout=30,
     )
     try:

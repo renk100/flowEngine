@@ -35,27 +35,35 @@ public final class NodeStateHydrator {
             return state;
         }
         for (ChangeSet pending : pendingChangeStore.getAll(instanceId)) {
-            pending.getNewTasks().forEach(task -> {
-                if (Objects.equals(nodeId, task.nodeId()) && !state.hasTask(task.id())) {
-                    if (state.isTerminated()) {
-                        state.resetTasksForReactivation();
+            boolean hasPeerLink = false;
+            for (var task : pending.getNewTasks()) {
+                if (Objects.equals(nodeId, task.nodeId())) {
+                    if (!state.hasTask(task.id())) {
+                        if (state.isTerminated()) {
+                            state.resetTasksForReactivation();
+                        }
+                        state.registerTask(task.id());
                     }
-                    state.registerTask(task.id());
+                    if (task.delegationPeerTaskId() != null) {
+                        hasPeerLink = true;
+                    }
                 }
-            });
-            pending.getNewTasks().forEach(task -> {
-                if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
-                        && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
-                    state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+            }
+            if (hasPeerLink) {
+                for (var task : pending.getNewTasks()) {
+                    if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
+                            && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
+                        state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                    }
                 }
-            });
-            pending.getTaskPeerLinkChanges().forEach(link -> {
+            }
+            for (var link : pending.getTaskPeerLinkChanges()) {
                 if (link.taskId() != null && link.peerTaskId() != null
                         && state.hasTask(link.taskId()) && state.hasTask(link.peerTaskId())) {
                     state.registerDelegationPeer(link.taskId(), link.peerTaskId());
                 }
-            });
-            pending.getTaskChanges().forEach(change -> {
+            }
+            for (var change : pending.getTaskChanges()) {
                 if (state.hasTask(change.taskId()) || Objects.equals(nodeId, pending.getNodeId())) {
                     if (!state.hasTask(change.taskId())) {
                         state.registerTask(change.taskId());
@@ -63,11 +71,11 @@ public final class NodeStateHydrator {
                     state.setStatus(change.taskId(), TaskStatus.fromCode(change.newStatus()));
                     state.setTaskVersion(change.taskId(), change.expectedVersion() + 1L);
                 }
-            });
-            pending.getTaskRelationChanges().forEach(relation -> {
+            }
+            for (var relation : pending.getTaskRelationChanges()) {
                 if (!Objects.equals(nodeId, pending.getNodeId())
                         || !state.hasTask(relation.parentTaskId()) || !state.hasTask(relation.childTaskId())) {
-                    return;
+                    continue;
                 }
                 if ("ADD_SIGN".equals(relation.relationType())) {
                     state.registerAddSignRelation(relation.parentTaskId(), relation.childTaskId(), relation.strategy(),
@@ -75,7 +83,7 @@ public final class NodeStateHydrator {
                 } else if ("ADD_SIGN_DECISION".equals(relation.relationType())) {
                     state.registerAddSignDecisionRelation(relation.parentTaskId(), relation.childTaskId());
                 }
-            });
+            }
             for (var nodeChange : pending.getNodeStatusChanges()) {
                 Long targetNodeId = nodeChange.nodeId() != null ? nodeChange.nodeId() : pending.getNodeId();
                 if (Objects.equals(nodeId, targetNodeId)) {

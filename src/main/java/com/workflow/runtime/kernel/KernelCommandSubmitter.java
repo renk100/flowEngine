@@ -1698,31 +1698,26 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 recallRecordStore.markRecalledInMemory(changeSet.getRecalledRecordIds());
             }
         }
+        Map<Long, ExecutionToken> tokenByNodeId = null;
         if (routeIndex != null && changeSet != null) {
             // 激活的新任务立即写入 Redis 路由（含所属 Token），后续命令免数据库兜底查询且可命中 L1。
             // tokenId 必须指向任务所属分支 Token：fork 后 updatedToken 只是调度链终点，
             // 若全部任务共享其 ID，兄弟分支的审批命令会被 dispatch 到错误节点（网关被重新执行）。
-            Map<Long, ExecutionToken> routeCandidateMap = new LinkedHashMap<>();
-            if (updatedToken != null) {
-                routeCandidateMap.put(updatedToken.tokenId(), updatedToken);
-            }
-            result.forkedTokens().forEach(t -> routeCandidateMap.put(t.tokenId(), t));
-            changeSet.getTokenSnapshots().forEach(t -> routeCandidateMap.put(t.tokenId(), t));
-            List<ExecutionToken> routeCandidates = new ArrayList<>(routeCandidateMap.values());
-            changeSet.getNewTasks().forEach(task -> {
-                long ownerTokenId = routeCandidates.stream()
-                        .filter(candidate -> candidate.currentNodeKey() != null
-                                && nodeIdFor(candidate.tokenId(), candidate.currentNodeKey()) == task.nodeId())
-                        .map(ExecutionToken::tokenId)
-                        .findFirst()
-                        .orElse(updatedToken == null ? null : updatedToken.tokenId());
-                routeIndex.putTaskRoute(task.id(),
-                        new RouteInfo(instanceId, task.nodeId(), ownerTokenId));
-                routeIndex.putActiveNode(instanceId, task.nodeId());
-                if (pendingTaskFeed != null) {
-                    pendingTaskFeed.register(task.id(), instanceId, task.nodeId(), task.assigneeId());
+            List<NewTask> newTasks = changeSet.getNewTasks();
+            if (!newTasks.isEmpty()) {
+                tokenByNodeId = buildTokenByNodeIdMap(updatedToken, result, changeSet);
+                Long defaultTokenId = updatedToken == null ? null : updatedToken.tokenId();
+                for (NewTask task : newTasks) {
+                    ExecutionToken owner = tokenByNodeId.get(task.nodeId());
+                    Long ownerTokenId = owner != null ? owner.tokenId() : defaultTokenId;
+                    routeIndex.putTaskRoute(task.id(),
+                            new RouteInfo(instanceId, task.nodeId(), ownerTokenId));
+                    routeIndex.putActiveNode(instanceId, task.nodeId());
+                    if (pendingTaskFeed != null) {
+                        pendingTaskFeed.register(task.id(), instanceId, task.nodeId(), task.assigneeId());
+                    }
                 }
-            });
+            }
             // 节点终态回收活动节点：集合只增不减会让实例级命令命中陈旧节点（WF-3101 歧义）
             // 并导致 Redis 键随历史任务无限增长
             for (NodeStatusChange change : changeSet.getNodeStatusChanges()) {
@@ -1738,18 +1733,29 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         }
         if (pendingTaskFeed != null && changeSet != null) {
             // 任务状态变更即从待办源移除（审批/驳回/作废/加签迟到作废），保持待办流实时性
-            changeSet.getTaskChanges().forEach(taskChange -> pendingTaskFeed.complete(taskChange.taskId()));
+            for (var taskChange : changeSet.getTaskChanges()) {
+                pendingTaskFeed.complete(taskChange.taskId());
+            }
             // 节点终态（或签/比例签提前达标、驳回、退回、跳审）同步摘除同节点被隐式作废的兄弟待办，
             // 排除本批刚创建的新任务（防止自环/重新激活误删新待办）
-            java.util.Set<Long> freshTaskIds = new java.util.HashSet<>();
-            for (NewTask nt : changeSet.getNewTasks()) {
-                freshTaskIds.add(nt.id());
-            }
-            for (NodeStatusChange nc : changeSet.getNodeStatusChanges()) {
-                if (nc.newStatus() != null && nc.newStatus().code != 0) {
-                    Long targetNodeId = nc.nodeId() != null ? nc.nodeId() : changeSet.getNodeId();
-                    if (targetNodeId != null && targetNodeId != 0L) {
-                        pendingTaskFeed.removeByNodeId(instanceId, targetNodeId, freshTaskIds);
+            List<NodeStatusChange> nodeChanges = changeSet.getNodeStatusChanges();
+            if (!nodeChanges.isEmpty()) {
+                List<NewTask> newTasks = changeSet.getNewTasks();
+                java.util.Set<Long> freshTaskIds;
+                if (newTasks.isEmpty()) {
+                    freshTaskIds = java.util.Set.of();
+                } else {
+                    freshTaskIds = java.util.HashSet.newHashSet(newTasks.size());
+                    for (NewTask nt : newTasks) {
+                        freshTaskIds.add(nt.id());
+                    }
+                }
+                for (NodeStatusChange nc : nodeChanges) {
+                    if (nc.newStatus() != null && nc.newStatus().code != 0) {
+                        Long targetNodeId = nc.nodeId() != null ? nc.nodeId() : changeSet.getNodeId();
+                        if (targetNodeId != null && targetNodeId != 0L) {
+                            pendingTaskFeed.removeByNodeId(instanceId, targetNodeId, freshTaskIds);
+                        }
                     }
                 }
             }
@@ -1764,37 +1770,30 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             // 发布前必须把新任务注册进节点状态并重置终止标记，否则后续命令会误判任务归属或节点已终。
             // 回签/跳转激活的目标节点可能是全新节点 ID（同一 Token 移动到新节点）：
             // 新任务必须发布到目标节点的 Holder，不能注册进当前命令的旧节点状态。
-            Map<Long, List<NewTask>> tasksByNode =
-                    new LinkedHashMap<>();
+            Map<Long, List<NewTask>> tasksByNode = new LinkedHashMap<>();
             if (changeSet != null) {
-                changeSet.getNewTasks().forEach(task ->
-                        tasksByNode.computeIfAbsent(task.nodeId(), ignored -> new ArrayList<>()).add(task));
+                for (NewTask task : changeSet.getNewTasks()) {
+                    tasksByNode.computeIfAbsent(task.nodeId(), ignored -> new ArrayList<>()).add(task);
+                }
             }
             if (tasksByNode.isEmpty()) {
                 applyChangeSetToNodeState(nodeState, changeSet);
                 // 只有 WAL/同步持久化确认后才发布 Holder，失败命令不会污染长期内存状态。
                 nodeStateContainerManager.publish(nodeState, lsn);
             } else {
-                Map<Long, ExecutionToken> executionCandidateMap = new LinkedHashMap<>();
-                if (updatedToken != null) {
-                    executionCandidateMap.put(updatedToken.tokenId(), updatedToken);
+                if (tokenByNodeId == null) {
+                    tokenByNodeId = buildTokenByNodeIdMap(updatedToken, result, changeSet);
                 }
-                result.forkedTokens().forEach(t -> executionCandidateMap.put(t.tokenId(), t));
-                if (changeSet != null) {
-                    changeSet.getTokenSnapshots().forEach(t -> executionCandidateMap.put(t.tokenId(), t));
-                }
-                List<ExecutionToken> executionCandidates = new ArrayList<>(executionCandidateMap.values());
-                tasksByNode.forEach((targetNodeId, tasks) -> {
+                for (Map.Entry<Long, List<NewTask>> entry : tasksByNode.entrySet()) {
+                    Long targetNodeId = entry.getKey();
+                    List<NewTask> tasks = entry.getValue();
                     boolean sameNode = nodeState.getNodeId() != null
                             && nodeState.getNodeId().equals(targetNodeId);
+                    ExecutionToken ownerToken = sameNode ? null : tokenByNodeId.get(targetNodeId);
                     NodeState targetState = sameNode
                             ? nodeState
                             : nodeStateContainerManager.getOrHydrate(instanceId, targetNodeId,
-                            executionCandidates.stream()
-                                    .filter(candidate -> candidate.currentNodeKey() != null
-                                            && nodeIdFor(candidate.tokenId(), candidate.currentNodeKey()) == targetNodeId)
-                                    .map(ExecutionToken::currentNodeKey)
-                                    .findFirst().orElse(null));
+                                    ownerToken != null ? ownerToken.currentNodeKey() : null);
                     // 节点重新激活（如回签/跳转回到已终态节点）：旧周期的任务（含 VOIDED）属于上一轮
                     // 签核集合，混入新周期会导致 allDone 永远无法满足；必须重建只含新任务的 NodeState。
                     // 重建必须保留乐观锁版本：版本归零会让新周期的首个终态命令 expectedVersion 与
@@ -1807,7 +1806,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                     }
                     applyChangeSetToNodeState(targetState, changeSet);
                     nodeStateContainerManager.publish(targetState, lsn);
-                });
+                }
                 // 原命令节点自身没有新任务时也要发布终态/版本变更（如回签源节点 JUMPED）。
                 if (nodeState.getNodeId() != null && !tasksByNode.containsKey(nodeState.getNodeId())) {
                     applyChangeSetToNodeState(nodeState, changeSet);
@@ -1884,17 +1883,24 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 if (token.childTokenIds().isEmpty()) {
                     continue;
                 }
-                boolean allCompleted = token.childTokenIds().stream()
-                        .map(id -> resolveChildToken(id, byId))
-                        .filter(Objects::nonNull)
-                        .allMatch(child -> child.tokenState() == TokenState.COMPLETED);
-                log.debug("propagate 检查父 Token instanceId={} tokenId={} node={} children={} allCompleted={} childStates={}",
-                        instanceId, token.tokenId(), token.currentNodeKey(),
-                        token.childTokenIds(), allCompleted,
-                        token.childTokenIds().stream()
-                                .map(id -> id + "=" + (byId.get(id) == null ? "MISSING"
-                                        : byId.get(id).tokenState()))
-                                .toList());
+                boolean allCompleted = true;
+                for (Long childId : token.childTokenIds()) {
+                    ExecutionToken child = resolveChildToken(childId, byId);
+                    if (child != null && child.tokenState() != TokenState.COMPLETED) {
+                        allCompleted = false;
+                        break;
+                    }
+                }
+                if (log.isDebugEnabled()) {
+                    List<String> childStates = new ArrayList<>(token.childTokenIds().size());
+                    for (Long id : token.childTokenIds()) {
+                        ExecutionToken child = byId.get(id);
+                        childStates.add(id + "=" + (child == null ? "MISSING" : child.tokenState()));
+                    }
+                    log.debug("propagate 检查父 Token instanceId={} tokenId={} node={} children={} allCompleted={} childStates={}",
+                            instanceId, token.tokenId(), token.currentNodeKey(),
+                            token.childTokenIds(), allCompleted, childStates);
+                }
                 if (!allCompleted) {
                     continue;
                 }
@@ -2021,6 +2027,33 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     }
 
     /**
+     * 方法说明：按最新 Token 快照预构建 nodeId -> ExecutionToken 索引（保持首次命中优先级），避免每任务线性扫描。
+     */
+    private Map<Long, ExecutionToken> buildTokenByNodeIdMap(ExecutionToken updatedToken,
+                                                            KernelResult result,
+                                                            ChangeSet changeSet) {
+        Map<Long, ExecutionToken> byTokenId = new LinkedHashMap<>();
+        if (updatedToken != null) {
+            byTokenId.put(updatedToken.tokenId(), updatedToken);
+        }
+        for (ExecutionToken t : result.forkedTokens()) {
+            byTokenId.put(t.tokenId(), t);
+        }
+        if (changeSet != null) {
+            for (ExecutionToken t : changeSet.getTokenSnapshots()) {
+                byTokenId.put(t.tokenId(), t);
+            }
+        }
+        Map<Long, ExecutionToken> byNodeId = HashMap.newHashMap(byTokenId.size());
+        for (ExecutionToken candidate : byTokenId.values()) {
+            if (candidate.currentNodeKey() != null) {
+                byNodeId.putIfAbsent(nodeIdFor(candidate.tokenId(), candidate.currentNodeKey()), candidate);
+            }
+        }
+        return byNodeId;
+    }
+
+    /**
      * 方法说明：把本轮 ChangeSet 的节点新任务注册进节点状态；同一节点重新激活时重置终止标记。
      */
     private void applyChangeSetToNodeState(NodeState nodeState, ChangeSet changeSet) {
@@ -2028,19 +2061,28 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             return;
         }
         boolean reactivated = false;
-        for (var task : changeSet.getNewTasks()) {
-            if (Objects.equals(task.nodeId(), nodeState.getNodeId()) && !nodeState.hasTask(task.id())) {
-                if (nodeState.isTerminated()) {
-                    nodeState.resetTasksForReactivation();
-                    reactivated = true;
+        boolean hasPeerLink = false;
+        List<NewTask> newTasks = changeSet.getNewTasks();
+        for (NewTask task : newTasks) {
+            if (Objects.equals(task.nodeId(), nodeState.getNodeId())) {
+                if (!nodeState.hasTask(task.id())) {
+                    if (nodeState.isTerminated()) {
+                        nodeState.resetTasksForReactivation();
+                        reactivated = true;
+                    }
+                    nodeState.registerTask(task.id());
                 }
-                nodeState.registerTask(task.id());
+                if (task.delegationPeerTaskId() != null) {
+                    hasPeerLink = true;
+                }
             }
         }
-        for (var task : changeSet.getNewTasks()) {
-            if (Objects.equals(task.nodeId(), nodeState.getNodeId()) && task.delegationPeerTaskId() != null
-                    && nodeState.hasTask(task.id()) && nodeState.hasTask(task.delegationPeerTaskId())) {
-                nodeState.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+        if (hasPeerLink) {
+            for (NewTask task : newTasks) {
+                if (Objects.equals(task.nodeId(), nodeState.getNodeId()) && task.delegationPeerTaskId() != null
+                        && nodeState.hasTask(task.id()) && nodeState.hasTask(task.delegationPeerTaskId())) {
+                    nodeState.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                }
             }
         }
         for (var link : changeSet.getTaskPeerLinkChanges()) {
@@ -2051,7 +2093,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         }
         if (reactivated) {
             log.debug("节点重新激活，重置终止标记并注册新周期任务 instanceId={} nodeId={} newTasks={}",
-                    nodeState.getInstanceId(), nodeState.getNodeId(), changeSet.getNewTasks().size());
+                    nodeState.getInstanceId(), nodeState.getNodeId(), newTasks.size());
         }
     }
 
@@ -2063,27 +2105,36 @@ public class KernelCommandSubmitter implements CommandSubmitter {
             return;
         }
         for (ChangeSet pending : pendingChangeStore.getAll(instanceId)) {
-            pending.getNewTasks().forEach(task -> {
-                if (Objects.equals(nodeId, task.nodeId()) && !state.hasTask(task.id())) {
-                    if (state.isTerminated()) {
-                        state.resetTasksForReactivation();
+            boolean hasPeerLink = false;
+            List<NewTask> newTasks = pending.getNewTasks();
+            for (NewTask task : newTasks) {
+                if (Objects.equals(nodeId, task.nodeId())) {
+                    if (!state.hasTask(task.id())) {
+                        if (state.isTerminated()) {
+                            state.resetTasksForReactivation();
+                        }
+                        state.registerTask(task.id());
                     }
-                    state.registerTask(task.id());
+                    if (task.delegationPeerTaskId() != null) {
+                        hasPeerLink = true;
+                    }
                 }
-            });
-            pending.getNewTasks().forEach(task -> {
-                if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
-                        && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
-                    state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+            }
+            if (hasPeerLink) {
+                for (NewTask task : newTasks) {
+                    if (Objects.equals(nodeId, task.nodeId()) && task.delegationPeerTaskId() != null
+                            && state.hasTask(task.id()) && state.hasTask(task.delegationPeerTaskId())) {
+                        state.registerDelegationPeer(task.id(), task.delegationPeerTaskId());
+                    }
                 }
-            });
-            pending.getTaskPeerLinkChanges().forEach(link -> {
+            }
+            for (var link : pending.getTaskPeerLinkChanges()) {
                 if (link.taskId() != null && link.peerTaskId() != null
                         && state.hasTask(link.taskId()) && state.hasTask(link.peerTaskId())) {
                     state.registerDelegationPeer(link.taskId(), link.peerTaskId());
                 }
-            });
-            pending.getTaskChanges().forEach(change -> {
+            }
+            for (var change : pending.getTaskChanges()) {
                 if (state.hasTask(change.taskId()) || Objects.equals(nodeId, pending.getNodeId())) {
                     if (!state.hasTask(change.taskId())) {
                         state.registerTask(change.taskId());
@@ -2091,7 +2142,7 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                     state.setStatus(change.taskId(), TaskStatus.fromCode(change.newStatus()));
                     state.setTaskVersion(change.taskId(), change.expectedVersion() + 1L);
                 }
-            });
+            }
             for (var nodeChange : pending.getNodeStatusChanges()) {
                 Long targetNodeId = nodeChange.nodeId() != null ? nodeChange.nodeId() : pending.getNodeId();
                 if (Objects.equals(nodeId, targetNodeId)) {
