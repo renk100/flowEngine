@@ -3,6 +3,7 @@ package com.workflow.acceptance;
 
 import com.workflow.api.controller.ApprovalController;
 import com.workflow.api.controller.AuditLogController;
+import com.workflow.api.controller.AutomaticHandlerController;
 import com.workflow.api.controller.DelegationController;
 import com.workflow.api.controller.TaskQueryController;
 import com.workflow.api.controller.WorkflowExceptionHandler;
@@ -234,8 +235,33 @@ class ComprehensiveApiEndToEndTest {
         ApprovalNodeExecutor approvalExecutor = new ApprovalNodeExecutor(
                 planner, new DefaultPlannedActionApplier(), nodeDefProvider, taskSeq::incrementAndGet, mapper);
         StartNodeExecutor startExecutor = new StartNodeExecutor(nodeDefProvider, null, taskSeq::incrementAndGet);
+        com.workflow.runtime.node.AutomaticHandlerRegistry automaticRegistry =
+                com.workflow.runtime.node.AutomaticHandlerRegistry.createWithDiscovery(
+                        Map.of(),
+                        Map.of("riskScoreBean", new com.workflow.runtime.node.JavaTaskHandler() {
+                            @Override
+                            public String description() {
+                                return "根据金额与系数计算风控分";
+                            }
+
+                            @Override
+                            public com.workflow.runtime.node.JavaTaskResult execute(
+                                    com.workflow.runtime.node.JavaTaskContext ctx) {
+                                int amount = ctx.variable("amount") instanceof Number n ? n.intValue() : 0;
+                                int factor = ctx.param("factor") instanceof Number n ? n.intValue() : 1;
+                                int score = amount * factor;
+                                return com.workflow.runtime.node.JavaTaskResult.withVariables(
+                                        Map.of("riskScore", score, "tier", score >= 100 ? "HIGH" : "LOW",
+                                                "internalSecret", "DO-NOT-LOG-42"),
+                                        "完成风控评分");
+                            }
+                        }),
+                        List.of("com.workflow.runtime.node."),
+                        Thread.currentThread().getContextClassLoader());
+        com.workflow.runtime.node.AutomaticNodeExecutor automaticExecutor =
+                new com.workflow.runtime.node.AutomaticNodeExecutor(automaticRegistry);
         DefinitionScopedNodeExecutorRouter router = new DefinitionScopedNodeExecutorRouter(
-                approvalExecutor, startExecutor, new EndNodeExecutor(), approvalExecutor);
+                approvalExecutor, startExecutor, new EndNodeExecutor(), approvalExecutor, automaticExecutor);
 
         kernel = new DefaultWorkflowKernel(
                 router, null, new DefaultExecutionTokenManager(tokenSeq::incrementAndGet), null);
@@ -404,8 +430,10 @@ class ComprehensiveApiEndToEndTest {
         auditLogController.setDefinitionRepository(defRepo);
         auditLogController.setObjectMapper(mapper);
 
+        AutomaticHandlerController automaticHandlerController = new AutomaticHandlerController(automaticRegistry);
+
         mvc = MockMvcBuilders.standaloneSetup(instanceController, approvalController, taskQueryController,
-                        delegationController, auditLogController)
+                        delegationController, auditLogController, automaticHandlerController)
                 .setControllerAdvice(new WorkflowExceptionHandler())
                 .setCustomArgumentResolvers(new TestOperatorIdResolver())
                 .setMessageConverters(new JacksonJsonHttpMessageConverter(mapper))
@@ -1330,6 +1358,123 @@ class ComprehensiveApiEndToEndTest {
         assertEquals("COMPLETED", instanceRepo.findById(pctInst).orElseThrow().status());
     }
 
+    /**
+     * 方法说明：复合验收 M-07 —— 验证自动节点 Java Bean + Java SPI + 白名单自定义 Java Class、
+     * 写变量驱动 FEEL 网关、/automatic-handlers 目录接口、/graph-preview 摘要、脱敏操作流水与不可逆撤回保护。
+     */
+    @Test
+    void automaticJavaBeanSpiClassWithFeelGatewayAuditPreviewAndIrreversibleRecallGuard() throws Exception {
+        // 1. 元数据接口返回已注册 Bean 与 ServiceLoader SPI，且正确展示白名单状态
+        mvc.perform(get("/api/v1/automatic-handlers"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.classLoadingEnabled").value(true))
+                .andExpect(jsonPath("$.data.handlers[?(@.name=='riskScoreBean')].source").value("BEAN"))
+                .andExpect(jsonPath("$.data.handlers[?(@.name=='testSpiCalculator')].source").value("SPI"));
+
+        // 2. 复合流程：START -> SCRIPT(BEAN) -> FEEL 排他网关 -> APPROVAL -> SERVICE_TASK(CLASS) -> END
+        String json = """
+                {
+                  "processDefId": 2901, "version": 1, "startNodeKey": "start",
+                  "allowRecallAfterComplete": true,
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "scriptCalc" }] },
+                    {
+                      "key": "scriptCalc", "type": "SCRIPT",
+                      "automatic": { "mode": "BEAN", "handler": "riskScoreBean", "params": { "factor": 2 } },
+                      "edges": [{ "target": "gw1" }]
+                    },
+                    {
+                      "key": "gw1", "type": "EXCLUSIVE_GATEWAY",
+                      "edges": [
+                        { "target": "highAp", "condition": "riskScore >= 100 and tier == 'HIGH'" },
+                        { "target": "lowAp" }
+                      ]
+                    },
+                    { "key": "highAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [100], "edges": [{ "target": "svcClass" }] },
+                    { "key": "lowAp", "type": "APPROVAL", "strategy": "OR_SIGN", "assignees": [101], "edges": [{ "target": "end" }] },
+                    {
+                      "key": "svcClass", "type": "SERVICE_TASK",
+                      "automatic": {
+                        "mode": "CLASS",
+                        "handler": "com.workflow.runtime.node.TestSpiJavaTaskHandler",
+                        "params": { "bonus": 30 }
+                      },
+                      "edges": [{ "target": "end" }]
+                    },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2901L, "auto-java-composite", 1, json);
+
+        long instId = startViaHttp(2901L, 1, Map.of("amount", 60, "base", 70));
+        flushAndWait();
+
+        // SCRIPT(BEAN) 写入 riskScore=120, tier='HIGH' 并立即驱动 FEEL 排他网关落入 highAp
+        List<TaskRef> highTasks = pendingTasksOfNode(instId, "highAp");
+        assertEquals(1, highTasks.size(), "SCRIPT(BEAN) 输出变量应驱动 FEEL 排他网关命中 highAp");
+        long highTaskId = highTasks.getFirst().id();
+
+        // /graph-preview 应展示 SCRIPT 与 SERVICE_TASK 的 Java 处理器绑定摘要
+        Map<String, Object> preview = getGraphPreview(instId);
+        Map<String, Object> nodes = map(preview.get("nodes"));
+        assertTrue(String.valueOf(map(nodes.get("scriptCalc")).get("summary")).contains("riskScoreBean"));
+        assertTrue(String.valueOf(map(nodes.get("svcClass")).get("summary")).contains("TestSpiJavaTaskHandler"));
+
+        // 审批通过进入 SERVICE_TASK(CLASS) 并完成流程
+        approveTask(highTaskId, 100L, "auto-java-approve", "高风险审批通过");
+        flushAndWait();
+        assertEquals("COMPLETED", instanceRepo.findById(instId).orElseThrow().status());
+
+        // 校验自定义 CLASS 处理器写入的变量已持久化到变量表（重启可恢复）
+        Map<String, String> persistedVars = new java.util.HashMap<>();
+        varMapper.selectByInstanceId(instId).forEach(v -> persistedVars.put(v.getVarKey(), v.getVarValue()));
+        assertEquals("120", persistedVars.get("riskScore"));
+        assertEquals("100", persistedVars.get("spiResult"));
+
+        // 校验经过不可逆自动节点 SERVICE_TASK 后，上游审批任务禁止撤回（即使开启 allowRecallAfterComplete=true）
+        mvc.perform(post("/api/v1/tasks/" + highTaskId + "/recall")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header("X-Operator-Id", "100")
+                        .content(mapper.writeValueAsString(Map.of("commandId", "auto-recall-blocked", "reason", "尝试撤回"))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("WF-3204"));
+
+        // 校验操作流水包含 SCRIPT_EXEC 与 SERVICE_EXEC，且未泄露 internalSecret 明文
+        MvcResult auditRes = mvc.perform(get("/api/v1/instances/" + instId + "/audit-logs"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String auditBody = auditRes.getResponse().getContentAsString();
+        assertTrue(auditBody.contains("SCRIPT_EXEC"), auditBody);
+        assertTrue(auditBody.contains("SERVICE_EXEC"), auditBody);
+        assertTrue(auditBody.contains("riskScoreBean"), auditBody);
+        assertFalse(auditBody.contains("DO-NOT-LOG-42"), "操作流水严禁泄露敏感变量明文: " + auditBody);
+
+        // 3. 单独验证 SPI 模式端到端执行（ServiceLoader 发现）
+        String spiJson = """
+                {
+                  "processDefId": 2902, "version": 1, "startNodeKey": "start",
+                  "nodes": [
+                    { "key": "start", "type": "START", "edges": [{ "target": "spiNode" }] },
+                    {
+                      "key": "spiNode", "type": "SCRIPT",
+                      "automatic": { "mode": "SPI", "handler": "testSpiCalculator", "params": { "bonus": 15 } },
+                      "edges": [{ "target": "end" }]
+                    },
+                    { "key": "end", "type": "END" }
+                  ]
+                }
+                """;
+        registerDef(2902L, "auto-spi-e2e", 1, spiJson);
+        long spiInst = startViaHttp(2902L, 1, Map.of("base", 25));
+        flushAndWait();
+        assertEquals("COMPLETED", instanceRepo.findById(spiInst).orElseThrow().status());
+        Map<String, String> spiVars = new java.util.HashMap<>();
+        varMapper.selectByInstanceId(spiInst).forEach(v -> spiVars.put(v.getVarKey(), v.getVarValue()));
+        assertEquals("40", spiVars.get("spiResult"));
+    }
+
     // ==================== 辅助方法 ====================
 
     /** 方法说明：注册复刻拓扑所需的父流程与 3 个子流程测试定义。 */
@@ -1697,6 +1842,18 @@ class ComprehensiveApiEndToEndTest {
             for (Long iid : instanceIds) n += voidPendingByInstance(iid);
             return n;
         }
+        /** 方法说明：按处理人查询已办任务（内存测试替身）。 */
+        @Override public List<TaskInstanceEntity> selectHandledByAssignee(
+                Long assigneeId, Long processDefId, Long beforeId, int limit) {
+            return byId.values().stream()
+                    .filter(t -> assigneeId == null || Objects.equals(t.getAssigneeId(), assigneeId))
+                    .filter(t -> t.getStatus() != null && (t.getStatus() == 1 || t.getStatus() == 2 || t.getStatus() == 3 || t.getStatus() == 5))
+                    .filter(t -> processDefId == null || Objects.equals(t.getProcessDefId(), processDefId))
+                    .filter(t -> beforeId == null || (t.getId() != null && t.getId() < beforeId))
+                    .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
+                    .limit(limit)
+                    .toList();
+        }
         /** 方法说明：更新已存在任务的委托配对引用，模拟生产库持久化双向关系。 */
         @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) {
             TaskInstanceEntity task = byId.get(taskId);
@@ -1718,6 +1875,30 @@ class ComprehensiveApiEndToEndTest {
                 }
             }
             return updated;
+        }
+        /** 方法说明：按状态汇总任务数量（内存测试替身）。 */
+        @Override public List<StatusCountRow> countByStatus() {
+            return byId.values().stream()
+                    .collect(java.util.stream.Collectors.groupingBy(
+                            t -> t.getStatus() == null ? 0 : t.getStatus(),
+                            java.util.stream.Collectors.counting()))
+                    .entrySet().stream()
+                    .map(e -> new StatusCountRow(e.getKey(), e.getValue()))
+                    .toList();
+        }
+        /** 方法说明：按处理人统计待办任务数（内存测试替身）。 */
+        @Override public long countPendingByAssignee(Long assigneeId) {
+            return byId.values().stream()
+                    .filter(t -> Objects.equals(assigneeId, t.getAssigneeId()) && Objects.equals(0, t.getStatus()))
+                    .count();
+        }
+        /** 方法说明：按处理人统计代理待办数（内存测试替身）。 */
+        @Override public long countDelegatedPendingByAssignee(Long assigneeId) {
+            return byId.values().stream()
+                    .filter(t -> Objects.equals(assigneeId, t.getAssigneeId())
+                            && Objects.equals(0, t.getStatus())
+                            && t.getDelegatorId() != null)
+                    .count();
         }
     }
 

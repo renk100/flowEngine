@@ -2,12 +2,14 @@
 package com.workflow.definition.compiler;
 
 import com.workflow.definition.model.ExpressionIR;
+import com.workflow.definition.model.ValueExpressionIR;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -161,5 +163,66 @@ class ExpressionParserTest {
         DefinitionCompileException badChar = assertThrows(DefinitionCompileException.class,
                 () -> ExpressionParser.compile("a + b"));
         assertTrue(badChar.getMessage().contains("offset"), badChar.getMessage());
+    }
+
+    @Test
+    /** 方法说明：验证精确 BigDecimal 算术、无空格减法、除零安全返回 null 与布尔比较组合。 */
+    void evaluatesBigDecimalArithmeticAndHandlesDivisionByZero() {
+        ValueExpressionIR expr = ExpressionParser.compileValue("10-5 + (price * qty) / divisor");
+        Object value = expr.evaluateValue(Map.of(
+                "price", new BigDecimal("19.95"),
+                "qty", 3,
+                "divisor", 2));
+        assertEquals(0, new BigDecimal("34.925").compareTo((BigDecimal) value));
+
+        // 除零与取模零均返回 null，不抛 ArithmeticException
+        assertEquals(null, ExpressionParser.compileValue("10 / 0").evaluateValue(Map.of()));
+        assertEquals(null, ExpressionParser.compileValue("10 % 0").evaluateValue(Map.of()));
+        assertEquals(0, new BigDecimal("1").compareTo((BigDecimal) ExpressionParser.compileValue("10 % 3").evaluateValue(Map.of())));
+        assertEquals(0, new BigDecimal("-12.5").compareTo((BigDecimal) ExpressionParser.compileValue("-12.5").evaluateValue(Map.of())));
+
+        // 条件表达式允许算术比较，且记录完整嵌套路径
+        ExpressionIR cond = ExpressionParser.compile("a + b > maxBudget and customer.level == 'VIP'");
+        assertTrue(cond.evaluate(Map.of("a", 60, "b", 50, "maxBudget", 100, "customer", Map.of("level", "VIP"))));
+        assertTrue(cond.referencedPaths().contains("customer.level"));
+        assertTrue(cond.referencedVariables().contains("customer"));
+    }
+
+    @Test
+    /** 方法说明：验证列表投影、元素级算术与 sum/count/avg/round/abs/min/max 聚合函数。 */
+    void evaluatesListProjectionVectorArithmeticAndAggregates() {
+        Map<String, Object> vars = Map.of(
+                "items", List.of(
+                        Map.of("price", new BigDecimal("100.5"), "qty", 2, "note", "a"),
+                        Map.of("price", new BigDecimal("50"), "qty", 3, "note", "b")));
+        Object total = ExpressionParser.compileValue("sum(items.price * items.qty)").evaluateValue(vars);
+        assertEquals(0, new BigDecimal("351").compareTo((BigDecimal) total));
+
+        Object cnt = ExpressionParser.compileValue("count(items.price)").evaluateValue(vars);
+        assertEquals(2, cnt);
+
+        Object avg = ExpressionParser.compileValue("avg(items.price)").evaluateValue(vars);
+        assertEquals(0, new BigDecimal("75.25").compareTo((BigDecimal) avg));
+
+        assertEquals(0, new BigDecimal("3.14").compareTo(
+                (BigDecimal) ExpressionParser.compileValue("round(3.14159, 2)").evaluateValue(Map.of())));
+        assertEquals(0, new BigDecimal("42").compareTo(
+                (BigDecimal) ExpressionParser.compileValue("abs(-42)").evaluateValue(Map.of())));
+        assertEquals(0, new BigDecimal("5").compareTo(
+                (BigDecimal) ExpressionParser.compileValue("min(items.qty * 5, 5)").evaluateValue(vars)));
+        assertEquals(0, new BigDecimal("15").compareTo(
+                (BigDecimal) ExpressionParser.compileValue("max(items.qty * 5)").evaluateValue(vars)));
+
+        ExpressionIR cond = ExpressionParser.compile("sum(items.price * items.qty) >= 350");
+        assertTrue(cond.evaluate(vars));
+        assertTrue(cond.referencedPaths().contains("items.price"));
+        assertTrue(cond.referencedPaths().contains("items.qty"));
+    }
+
+    @Test
+    /** 方法说明：验证过深括号嵌套在编译期被拒绝，防止栈溢出。 */
+    void rejectsExcessiveNestingDepth() {
+        String deep = "(".repeat(40) + "1" + ")".repeat(40);
+        assertThrows(DefinitionCompileException.class, () -> ExpressionParser.compileValue(deep));
     }
 }

@@ -182,11 +182,13 @@ public class InstanceGraphPreviewService {
         Set<String> awaitingAssigneeNodes = new HashSet<>();
         Set<String> awaitingGatewayNodes = new HashSet<>();
 
+        Set<String> pendingBackfillSet = detail.pendingBackfillVars() == null
+                ? Set.of() : Set.copyOf(detail.pendingBackfillVars());
         if (isRunning && !activeStateByKey.isEmpty()) {
             collectPendingDesignationTargets(activeStateByKey.keySet(), compiled, overrides,
                     awaitingAssigneeNodes, awaitingGatewayNodes);
             runForwardPrediction(compiled, activeStateByKey.keySet(), completedNodeSet,
-                    variables, overrides, rootTokenId,
+                    variables, pendingBackfillSet, overrides, rootTokenId,
                     awaitingAssigneeNodes, awaitingGatewayNodes,
                     routePredictions, predictedEdges, predictedNodeKeys);
         }
@@ -229,6 +231,7 @@ public class InstanceGraphPreviewService {
                                       Set<String> activeKeys,
                                       Set<String> completedKeys,
                                       Map<String, Object> variables,
+                                      Set<String> pendingBackfillVars,
                                       RuntimeExecutionOverrides overrides,
                                       long rootTokenId,
                                       Set<String> awaitingAssigneeNodes,
@@ -255,8 +258,8 @@ public class InstanceGraphPreviewService {
                         awaitingAssigneeNodes, awaitingGatewayNodes);
             }
             // 复用运行时路由预测下一跳；不可预测或目标为空时停止该分支
-            RoutePrediction pred = predictOutgoing(node, compiled, variables, overrides,
-                    rootTokenId, awaitingGatewayNodes);
+            RoutePrediction pred = predictOutgoing(node, compiled, variables, pendingBackfillVars,
+                    overrides, rootTokenId, awaitingGatewayNodes);
             routePredictions.put(currentKey, pred);
             if (!pred.predictable() || pred.targets().isEmpty()) {
                 continue;
@@ -284,6 +287,7 @@ public class InstanceGraphPreviewService {
     private RoutePrediction predictOutgoing(ExecutionGraphNode node,
                                             CompiledDefinition compiled,
                                             Map<String, Object> variables,
+                                            Set<String> pendingBackfillVars,
                                             RuntimeExecutionOverrides overrides,
                                             long rootTokenId,
                                             Set<String> awaitingGatewayNodes) {
@@ -303,12 +307,12 @@ public class InstanceGraphPreviewService {
         }
 
         return switch (node.nodeType()) {
-            case EXCLUSIVE_GATEWAY -> predictExclusiveGateway(key, outgoing, variables, overrides, awaitingGatewayNodes);
-            case INCLUSIVE_GATEWAY -> predictInclusiveGateway(key, outgoing, variables, overrides, awaitingGatewayNodes);
+            case EXCLUSIVE_GATEWAY -> predictExclusiveGateway(key, outgoing, variables, pendingBackfillVars, overrides, awaitingGatewayNodes);
+            case INCLUSIVE_GATEWAY -> predictInclusiveGateway(key, outgoing, variables, pendingBackfillVars, overrides, awaitingGatewayNodes);
             case PARALLEL_GATEWAY -> new RoutePrediction(true,
                     outgoing.stream().map(Edge::targetNodeKey).distinct().toList(),
                     "PARALLEL_ALL", "并行全部");
-            default -> predictLinearOrConditional(outgoing, variables);
+            default -> predictLinearOrConditional(outgoing, variables, pendingBackfillVars);
         };
     }
 
@@ -316,6 +320,7 @@ public class InstanceGraphPreviewService {
     private RoutePrediction predictExclusiveGateway(String nodeKey,
                                                     List<Edge> outgoing,
                                                     Map<String, Object> variables,
+                                                    Set<String> pendingBackfillVars,
                                                     RuntimeExecutionOverrides overrides,
                                                     Set<String> awaitingGatewayNodes) {
         // 动态网关指派优先于条件求值，目标必须为合法出边
@@ -349,8 +354,7 @@ public class InstanceGraphPreviewService {
         }
         // 有未命中的条件边引用了缺失变量时，绝不误判为走默认线
         if (!missingVars.isEmpty()) {
-            return new RoutePrediction(false, List.of(), "UNKNOWN",
-                    "缺少变量 " + String.join("、", missingVars.stream().distinct().toList()));
+            return new RoutePrediction(false, List.of(), "UNKNOWN", formatMissingVarsReason(missingVars, pendingBackfillVars));
         }
         for (Edge edge : outgoing) {
             if (edge.isUnconditional()) {
@@ -364,6 +368,7 @@ public class InstanceGraphPreviewService {
     private RoutePrediction predictInclusiveGateway(String nodeKey,
                                                     List<Edge> outgoing,
                                                     Map<String, Object> variables,
+                                                    Set<String> pendingBackfillVars,
                                                     RuntimeExecutionOverrides overrides,
                                                     Set<String> awaitingGatewayNodes) {
         // 动态指定多个分支时仅保留合法出边
@@ -399,8 +404,7 @@ public class InstanceGraphPreviewService {
             }
         }
         if (!missingVars.isEmpty()) {
-            return new RoutePrediction(false, List.of(), "UNKNOWN",
-                    "缺少变量 " + String.join("、", missingVars.stream().distinct().toList()));
+            return new RoutePrediction(false, List.of(), "UNKNOWN", formatMissingVarsReason(missingVars, pendingBackfillVars));
         }
         if (!matched.isEmpty()) {
             return new RoutePrediction(true, matched.stream().distinct().toList(), "CONDITION_EVAL", "条件命中");
@@ -410,7 +414,9 @@ public class InstanceGraphPreviewService {
     }
 
     /** 预测普通审批/子流程/汇聚/服务/起始节点的正向出口（过滤 REJECT 边）。 */
-    private RoutePrediction predictLinearOrConditional(List<Edge> outgoing, Map<String, Object> variables) {
+    private RoutePrediction predictLinearOrConditional(List<Edge> outgoing,
+                                                       Map<String, Object> variables,
+                                                       Set<String> pendingBackfillVars) {
         List<Edge> passEdges = outgoing.stream().filter(e -> !e.isReject()).toList();
         if (passEdges.isEmpty()) {
             return new RoutePrediction(false, List.of(), "NONE", "");
@@ -434,8 +440,7 @@ public class InstanceGraphPreviewService {
             }
         }
         if (!missingVars.isEmpty()) {
-            return new RoutePrediction(false, List.of(), "UNKNOWN",
-                    "缺少变量 " + String.join("、", missingVars.stream().distinct().toList()));
+            return new RoutePrediction(false, List.of(), "UNKNOWN", formatMissingVarsReason(missingVars, pendingBackfillVars));
         }
         if (!conditionalMatched.isEmpty()) {
             List<String> targets = new ArrayList<>(conditionalMatched);
@@ -446,6 +451,16 @@ public class InstanceGraphPreviewService {
             return new RoutePrediction(true, unconditional.stream().distinct().toList(), "STATIC_EDGE", "预计流转");
         }
         return new RoutePrediction(false, List.of(), "UNKNOWN", "无命中条件分支");
+    }
+
+    private static String formatMissingVarsReason(List<String> missingVars, Set<String> pendingBackfillVars) {
+        List<String> distinct = missingVars.stream().distinct().toList();
+        boolean hasBackfill = pendingBackfillVars != null && !pendingBackfillVars.isEmpty()
+                && distinct.stream().anyMatch(pendingBackfillVars::contains);
+        if (hasBackfill) {
+            return "待补充升级变量: " + String.join("、", distinct);
+        }
+        return "缺少变量 " + String.join("、", distinct);
     }
 
     /** 方法说明：检查边条件引用的变量是否缺失或为空，并将缺失变量名收集到列表。 */
@@ -587,6 +602,28 @@ public class InstanceGraphPreviewService {
                 }
             }
             boolean predictable = subSummary != null || (cfg != null && cfg.isStatic());
+            return new NodeGraphPreview(key, state, predictable, node.nodeType().name(), null, 0,
+                    List.of(), 0, "NONE", targets, routeSource, summary, subSummary);
+        }
+
+        if (node.nodeType() == NodeType.SCRIPT
+                || node.nodeType() == NodeType.SERVICE_TASK
+                || node.nodeType() == NodeType.TIMER) {
+            var autoCfg = node.automaticConfig();
+            String summary;
+            if (autoCfg != null && autoCfg.handler() != null) {
+                String modeLabel = switch (autoCfg.mode()) {
+                    case BEAN -> "Java Bean";
+                    case SPI -> "Java SPI";
+                    case CLASS -> "Java Class";
+                    case AUTO -> "Java 处理器";
+                };
+                summary = modeLabel + ": " + autoCfg.handler()
+                        + (autoCfg.params().isEmpty() ? "" : "（" + autoCfg.params().size() + " 项静态参数）");
+            } else {
+                summary = "按节点 Key 匹配 Java SPI（" + key + "）";
+            }
+            boolean predictable = routePred == null || routePred.predictable();
             return new NodeGraphPreview(key, state, predictable, node.nodeType().name(), null, 0,
                     List.of(), 0, "NONE", targets, routeSource, summary, subSummary);
         }

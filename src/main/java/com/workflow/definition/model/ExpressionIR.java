@@ -23,6 +23,11 @@ public interface ExpressionIR {
         return Set.of();
     }
 
+    /** 方法说明：返回表达式引用的完整变量路径集合（如 {@code customer.level}、{@code items.amount}）。 */
+    default Set<String> referencedPaths() {
+        return referencedVariables();
+    }
+
     /** 方法说明：返回原始条件表达式文本（供运行图预测展示原因）。 */
     default String rawExpression() {
         return "";

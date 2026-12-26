@@ -51,6 +51,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.stream.Stream;
 import com.workflow.common.NodeIdCodec;
+import com.workflow.common.VariableCodec;
 import com.workflow.common.enums.NodeType;
 
 
@@ -739,7 +740,9 @@ public class DefaultWorkflowKernel implements WorkflowKernel {
         if (varsChanged) {
             mergedVariables = new HashMap<>(nextCommand.variables());
             final Map<String, Object> target = mergedVariables;
-            formVarChanges.forEach((key, change) -> target.put(key, change.newValue()));
+            // FormVariableChange.newValue() 经 VariableCodec 统一 JSON 编码，合入下游变量帧时必须解码还原原始类型
+            // （否则字符串 "HIGH" 会变成带引号的 "\"HIGH\""，导致同链下游网关 FEEL 条件误判）。
+            formVarChanges.forEach((key, change) -> target.put(key, VariableCodec.decode(change.newValue())));
         }
         return new NodeExecutionCommand(
                 nextCommand.token(), nextCommand.nodeState(), nextCommand.commands(),

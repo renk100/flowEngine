@@ -7,11 +7,19 @@ import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.RecallStrategy;
 import com.workflow.common.enums.SignStrategyType;
 import com.workflow.common.enums.TransitionMode;
+import com.workflow.common.enums.VariableMode;
+import com.workflow.definition.model.AutomaticNodeConfig;
 import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.NodeFormConfig;
+import com.workflow.definition.model.ProcessFormBinding;
 import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.model.TimeoutPolicy;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import com.workflow.definition.model.SubProcessNodeConfig;
 import com.workflow.runtime.model.ForkGroupInfo;
 
@@ -29,30 +37,65 @@ public record DefinitionAst(
         List<NodeAst> nodes,
         boolean allowImplicitPassEnd,
         TransitionMode transitionMode,
-        boolean allowRecallAfterComplete) {
+        boolean allowRecallAfterComplete,
+        VariableMode variableMode,
+        Set<String> declaredVariables,
+        Map<String, Object> variableDefaults,
+        ProcessFormBinding formBinding) {
+
+    /** 兼容 10 参构造函数（无表单绑定）。 */
+    public DefinitionAst(Long processDefId, int version, String startNodeKey,
+                         List<NodeAst> nodes, boolean allowImplicitPassEnd,
+                         TransitionMode transitionMode, boolean allowRecallAfterComplete,
+                         VariableMode variableMode, Set<String> declaredVariables,
+                         Map<String, Object> variableDefaults) {
+        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, transitionMode,
+                allowRecallAfterComplete, variableMode, declaredVariables, variableDefaults,
+                ProcessFormBinding.empty());
+    }
 
     /** 兼容旧构造函数：默认不允许 PASS 无出线隐式补 END。 */
     public DefinitionAst(Long processDefId, int version, String startNodeKey, List<NodeAst> nodes) {
-        this(processDefId, version, startNodeKey, nodes, false, TransitionMode.SYNC, false);
+        this(processDefId, version, startNodeKey, nodes, false, TransitionMode.SYNC, false,
+                VariableMode.LENIENT, Set.of(), Map.of());
     }
 
     /** 兼容旧构造函数（未声明流转模式，默认同步，保持既有测试/扩展方调用不变）。 */
     public DefinitionAst(Long processDefId, int version, String startNodeKey,
                          List<NodeAst> nodes, boolean allowImplicitPassEnd) {
-        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, TransitionMode.SYNC, false);
+        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, TransitionMode.SYNC, false,
+                VariableMode.LENIENT, Set.of(), Map.of());
     }
 
     /** 兼容旧构造函数（未声明终态撤回开关，默认 false）。 */
     public DefinitionAst(Long processDefId, int version, String startNodeKey,
                          List<NodeAst> nodes, boolean allowImplicitPassEnd, TransitionMode transitionMode) {
-        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, transitionMode, false);
+        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, transitionMode, false,
+                VariableMode.LENIENT, Set.of(), Map.of());
     }
 
-    /** 方法说明：复制 AST 节点列表，避免后续编译阶段被外部修改。 */
+    /** 兼容 7 参构造函数（默认 LENIENT 变量模式）。 */
+    public DefinitionAst(Long processDefId, int version, String startNodeKey,
+                         List<NodeAst> nodes, boolean allowImplicitPassEnd,
+                         TransitionMode transitionMode, boolean allowRecallAfterComplete) {
+        this(processDefId, version, startNodeKey, nodes, allowImplicitPassEnd, transitionMode,
+                allowRecallAfterComplete, VariableMode.LENIENT, Set.of(), Map.of());
+    }
+
+    /** 方法说明：复制 AST 节点列表与变量配置，避免后续编译阶段被外部修改。 */
     public DefinitionAst {
         nodes = List.copyOf(nodes == null ? List.of() : nodes);
         if (transitionMode == null) {
             transitionMode = TransitionMode.SYNC;
+        }
+        if (variableMode == null) {
+            variableMode = VariableMode.LENIENT;
+        }
+        declaredVariables = Set.copyOf(declaredVariables == null ? Set.of() : declaredVariables);
+        variableDefaults = (variableDefaults == null || variableDefaults.isEmpty())
+                ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(variableDefaults));
+        if (formBinding == null) {
+            formBinding = ProcessFormBinding.empty();
         }
     }
 
@@ -79,7 +122,9 @@ public record DefinitionAst(
             RecallStrategy recallStrategy,
             ReturnPolicyConfig returnPolicy,
             DesignationTriggerMode designationTriggerMode,
-            List<DesignationRuleConfig> designations) {
+            List<DesignationRuleConfig> designations,
+            AutomaticNodeConfig automaticConfig,
+            NodeFormConfig formConfig) {
 
         /** 方法说明：复制连线与集合字段，确保 AST 节点不可变。 */
         public NodeAst {
@@ -108,9 +153,68 @@ public record DefinitionAst(
                 designationTriggerMode = DesignationTriggerMode.LAST_APPROVER_ONLY;
             }
             designations = List.copyOf(designations == null ? List.of() : designations);
+            if (automaticConfig == null) {
+                automaticConfig = AutomaticNodeConfig.empty();
+            }
+            if (formConfig == null) {
+                formConfig = NodeFormConfig.empty();
+            }
             if (loopGuard < 0) {
                 throw new IllegalArgumentException("loopGuard cannot be negative");
             }
+        }
+
+        /** 兼容 19 参构造器（无节点级表单权限配置）。 */
+        public NodeAst(
+                String key,
+                NodeType nodeType,
+                SignStrategyType signStrategyType,
+                double percentageThreshold,
+                int defaultChainDepth,
+                List<EdgeAst> edges,
+                String subProcessStartNodeKey,
+                List<String> multiInstanceTargets,
+                List<Long> assigneeIds,
+                int loopGuard,
+                TimeoutPolicy timeoutPolicy,
+                SubProcessNodeConfig subProcessConfig,
+                ForkGroupInfo.JoinMode joinMode,
+                String routeStrategy,
+                RecallStrategy recallStrategy,
+                ReturnPolicyConfig returnPolicy,
+                DesignationTriggerMode designationTriggerMode,
+                List<DesignationRuleConfig> designations,
+                AutomaticNodeConfig automaticConfig) {
+            this(key, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                    edges, subProcessStartNodeKey, multiInstanceTargets, assigneeIds,
+                    loopGuard, timeoutPolicy, subProcessConfig, joinMode, routeStrategy, recallStrategy,
+                    returnPolicy, designationTriggerMode, designations, automaticConfig, NodeFormConfig.empty());
+        }
+
+        /** 兼容 18 参构造器（无自动节点扩展配置，默认 AUTO/空）。 */
+        public NodeAst(
+                String key,
+                NodeType nodeType,
+                SignStrategyType signStrategyType,
+                double percentageThreshold,
+                int defaultChainDepth,
+                List<EdgeAst> edges,
+                String subProcessStartNodeKey,
+                List<String> multiInstanceTargets,
+                List<Long> assigneeIds,
+                int loopGuard,
+                TimeoutPolicy timeoutPolicy,
+                SubProcessNodeConfig subProcessConfig,
+                ForkGroupInfo.JoinMode joinMode,
+                String routeStrategy,
+                RecallStrategy recallStrategy,
+                ReturnPolicyConfig returnPolicy,
+                DesignationTriggerMode designationTriggerMode,
+                List<DesignationRuleConfig> designations) {
+            this(key, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                    edges, subProcessStartNodeKey, multiInstanceTargets, assigneeIds,
+                    loopGuard, timeoutPolicy, subProcessConfig, joinMode, routeStrategy, recallStrategy,
+                    returnPolicy, designationTriggerMode, designations, AutomaticNodeConfig.empty());
         }
 
         /** 兼容 15 参构造器（无退回策略与动态指派配置）。 */

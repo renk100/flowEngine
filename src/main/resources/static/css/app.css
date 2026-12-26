@@ -1145,3 +1145,148 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
   .designer-title .btn { display: none; }
   .designer-head-actions .btn:nth-child(1), .designer-head-actions .btn:nth-child(2) { display: none; }
 }
+
+/* ==========================================================================
+   用户端个人工作台（portal.html）+ 表单渲染/分栏布局 + 表单设计器
+   ========================================================================== */
+.sidebar-link {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: 8px; padding: 8px 12px; border-radius: 10px;
+  border: 1px solid var(--sidebar-line); color: var(--sidebar-text);
+  text-decoration: none; font-size: 13px; background: rgba(255,255,255,.04);
+}
+.sidebar-link:hover { background: rgba(255,255,255,.10); }
+
+.portal-body { background: var(--bg); }
+.portal-shell { min-height: 100vh; display: flex; flex-direction: column; }
+.portal-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; z-index: 30;
+}
+.portal-brand { display: flex; align-items: center; gap: 10px; }
+.portal-brand strong { display: block; font-size: 15px; line-height: 1.2; }
+.portal-brand span { display: block; font-size: 11px; color: var(--muted); }
+.portal-mark { background: linear-gradient(135deg, #0f766e, #2563eb); color: #fff; }
+.portal-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.portal-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 0; background: transparent; color: var(--text-2);
+  padding: 8px 14px; border-radius: 10px; font-weight: 500;
+}
+.portal-tab:hover { background: var(--surface-3); }
+.portal-tab.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+.portal-badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; background: var(--surface-3); color: var(--muted);
+}
+.portal-badge.has-unread { background: var(--danger); color: #fff; }
+.portal-badge.soft { background: var(--primary-soft); color: var(--primary); }
+.portal-soon {
+  font-size: 10px; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface-3); color: var(--muted);
+}
+.portal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.portal-user-box {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2);
+  font-size: 12px; color: var(--muted);
+}
+.portal-user-box input {
+  width: 56px; border: 0; background: transparent; outline: none; font-weight: 600; color: var(--text);
+}
+.portal-tenant-pill {
+  padding: 4px 8px; border-radius: 8px; font-size: 12px;
+  background: var(--surface-3); color: var(--muted);
+}
+.portal-main { width: 100%; max-width: 1380px; margin: 0 auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 16px; }
+.portal-summary-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.portal-stat {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 18px; display: flex; flex-direction: column; gap: 4px;
+}
+.portal-stat span { font-size: 12px; color: var(--muted); }
+.portal-stat strong { font-size: 24px; line-height: 1.2; }
+.portal-panel { overflow: hidden; }
+.portal-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 14px 18px; border-bottom: 1px solid var(--line);
+}
+.input-compact {
+  height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface); font-size: 13px;
+}
+.segmented {
+  display: inline-flex; padding: 2px; border-radius: 8px;
+  background: var(--surface-3); border: 1px solid var(--line);
+}
+.seg-btn {
+  border: 0; background: transparent; padding: 4px 10px; border-radius: 6px;
+  font-size: 12px; color: var(--muted);
+}
+.seg-btn.active { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm); }
+.row-unread td { background: color-mix(in srgb, var(--primary) 4%, transparent); }
+.portal-task-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.unread-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--primary); display: inline-block; flex: 0 0 auto;
+}
+.layout-switch-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 10px; }
+.approval-shell.layout-split { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, .85fr); gap: 16px; align-items: start; }
+.approval-shell.layout-stack { display: flex; flex-direction: column; gap: 16px; }
+.approval-form-pane, .approval-action-pane {
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
+}
+.approval-form-pane h4, .approval-action-pane h4 { margin-bottom: 10px; }
+.portal-action-card { margin-bottom: 14px; }
+.portal-done-note {
+  padding: 10px 12px; border-radius: 8px; background: var(--surface-3); color: var(--muted);
+  font-size: 13px; margin-bottom: 12px;
+}
+.mini-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.mini-timeline li {
+  padding-left: 12px; border-left: 2px solid var(--line-strong);
+  display: flex; flex-direction: column; gap: 2px; font-size: 13px;
+}
+
+/* 表单建模 3 栏工作台 & 动态表单渲染 */
+.form-builder-grid {
+  display: grid; grid-template-columns: 210px minmax(0, 1fr) 310px; gap: 14px; align-items: start;
+}
+.form-palette, .form-canvas, .form-inspector {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
+}
+.form-palette-list { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 10px; }
+.palette-item {
+  text-align: left; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface-2); font-size: 13px; display: flex; justify-content: space-between; align-items: center;
+}
+.palette-item:hover { border-color: var(--primary); color: var(--primary); }
+.form-canvas-item {
+  padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2);
+  margin-bottom: 8px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+}
+.form-canvas-item.selected { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-ring); }
+.dyn-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.dyn-form-field { display: flex; flex-direction: column; gap: 5px; }
+.dyn-form-field.full { grid-column: 1 / -1; }
+.dyn-form-field label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.dyn-form-field .req { color: var(--danger); margin-left: 3px; }
+.dyn-form-field input, .dyn-form-field select, .dyn-form-field textarea {
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+}
+.dyn-form-field input[readonly], .dyn-form-field textarea[readonly], .dyn-form-field select:disabled {
+  background: var(--surface-3); color: var(--muted);
+}
+.subtable-wrap { border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; background: var(--surface); }
+.subtable-wrap table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.subtable-wrap th, .subtable-wrap td { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.subtable-wrap input, .subtable-wrap select { width: 100%; padding: 4px 6px; font-size: 12px; }
+.attach-list { display: flex; flex-direction: column; gap: 6px; }
+.attach-row { display: grid; grid-template-columns: 1fr 1.4fr 110px auto; gap: 6px; align-items: center; }
+
+@media (max-width: 900px) {
+  .portal-summary-strip { grid-template-columns: 1fr 1fr; }
+  .approval-shell.layout-split { grid-template-columns: 1fr; }
+  .form-builder-grid { grid-template-columns: 1fr; }
+  .dyn-form-grid { grid-template-columns: 1fr; }
+}

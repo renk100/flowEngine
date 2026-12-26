@@ -2,7 +2,10 @@
 package com.workflow.definition.model;
 
 import com.workflow.common.enums.TransitionMode;
+import com.workflow.common.enums.VariableMode;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,7 +50,43 @@ public record CompiledDefinition(
          *  下游自动链由异步驱动按段后台续跑。运行时（提交器）据此决定调度边界与提交粒度。 */
         TransitionMode transitionMode,
         /** 是否允许流程已完结（End/终态）后仍从末尾任务撤回复活实例，默认 false。 */
-        boolean allowRecallAfterComplete) {
+        boolean allowRecallAfterComplete,
+        /** 变量保留策略：LENIENT（存量默认全收）/ USED_ONLY（仅保留静态分析引用与显式声明变量）。 */
+        VariableMode variableMode,
+        /** 显式声明需保留的变量路径（与静态分析并集生效）。 */
+        Set<String> declaredVariables,
+        /** 定义级变量默认值（供版本升级回填使用）。 */
+        Map<String, Object> variableDefaults,
+        /** 编译期静态分析得到的被引用完整路径集合（如 customer.level / items.amount）。 */
+        Set<String> usedVariablePaths,
+        /** 编译期静态分析得到的被引用根变量名集合。 */
+        Set<String> usedVariableRoots,
+        /** 流程级表单绑定（发起表单、标题模板、默认审批布局）。 */
+        ProcessFormBinding formBinding) {
+
+      /** 兼容 16 参构造函数（无表单绑定）。 */
+      public CompiledDefinition(
+              ExecutionGraph graph,
+              String startNodeKey,
+              RouteTable routeTable,
+              JoinDependency joinDependency,
+              Map<String, JoinDependency> joinDependencies,
+              Set<String> reachableNodeKeys,
+              List<String> stageNames,
+              CapabilityTable capabilityTable,
+              String implicitEndKey,
+              TransitionMode transitionMode,
+              boolean allowRecallAfterComplete,
+              VariableMode variableMode,
+              Set<String> declaredVariables,
+              Map<String, Object> variableDefaults,
+              Set<String> usedVariablePaths,
+              Set<String> usedVariableRoots) {
+          this(graph, startNodeKey, routeTable, joinDependency, joinDependencies,
+                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, transitionMode,
+                  allowRecallAfterComplete, variableMode, declaredVariables, variableDefaults,
+                  usedVariablePaths, usedVariableRoots, ProcessFormBinding.empty());
+      }
 
       /** 兼容旧构造函数（无能力表，汇聚依赖映射由主汇聚字段推导，无隐式 END）。 */
       public CompiledDefinition(
@@ -58,7 +97,8 @@ public record CompiledDefinition(
               Set<String> reachableNodeKeys,
               List<String> stageNames) {
           this(graph, startNodeKey, routeTable, joinDependency, null,
-                  reachableNodeKeys, stageNames, CapabilityTable.empty(), null, TransitionMode.SYNC, false);
+                  reachableNodeKeys, stageNames, CapabilityTable.empty(), null, TransitionMode.SYNC, false,
+                  VariableMode.LENIENT, Set.of(), Map.of(), Set.of(), Set.of());
       }
 
       /** 兼容旧构造函数（未声明流转模式，默认同步，保持既有测试/扩展方调用不变）。 */
@@ -73,7 +113,8 @@ public record CompiledDefinition(
               CapabilityTable capabilityTable,
               String implicitEndKey) {
           this(graph, startNodeKey, routeTable, joinDependency, joinDependencies,
-                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, TransitionMode.SYNC, false);
+                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, TransitionMode.SYNC, false,
+                  VariableMode.LENIENT, Set.of(), Map.of(), Set.of(), Set.of());
       }
 
       /** 兼容旧构造函数（未声明终态撤回开关，默认 false）。 */
@@ -89,7 +130,26 @@ public record CompiledDefinition(
               String implicitEndKey,
               TransitionMode transitionMode) {
           this(graph, startNodeKey, routeTable, joinDependency, joinDependencies,
-                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, transitionMode, false);
+                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, transitionMode, false,
+                  VariableMode.LENIENT, Set.of(), Map.of(), Set.of(), Set.of());
+      }
+
+      /** 兼容 11 参构造函数（默认 LENIENT 变量模式）。 */
+      public CompiledDefinition(
+              ExecutionGraph graph,
+              String startNodeKey,
+              RouteTable routeTable,
+              JoinDependency joinDependency,
+              Map<String, JoinDependency> joinDependencies,
+              Set<String> reachableNodeKeys,
+              List<String> stageNames,
+              CapabilityTable capabilityTable,
+              String implicitEndKey,
+              TransitionMode transitionMode,
+              boolean allowRecallAfterComplete) {
+          this(graph, startNodeKey, routeTable, joinDependency, joinDependencies,
+                  reachableNodeKeys, stageNames, capabilityTable, implicitEndKey, transitionMode,
+                  allowRecallAfterComplete, VariableMode.LENIENT, Set.of(), Map.of(), Set.of(), Set.of());
       }
 
     /** 方法说明：校验并复制所有集合类字段，避免编译产物被运行期修改。 */
@@ -115,5 +175,14 @@ public record CompiledDefinition(
          stageNames = List.copyOf(stageNames == null ? List.of() : stageNames);
          capabilityTable = capabilityTable == null ? CapabilityTable.empty() : capabilityTable;
          transitionMode = transitionMode == null ? TransitionMode.SYNC : transitionMode;
+         variableMode = variableMode == null ? VariableMode.LENIENT : variableMode;
+         declaredVariables = Set.copyOf(declaredVariables == null ? Set.of() : declaredVariables);
+         variableDefaults = (variableDefaults == null || variableDefaults.isEmpty())
+                 ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(variableDefaults));
+         usedVariablePaths = Set.copyOf(usedVariablePaths == null ? Set.of() : usedVariablePaths);
+         usedVariableRoots = Set.copyOf(usedVariableRoots == null ? Set.of() : usedVariableRoots);
+         if (formBinding == null) {
+             formBinding = ProcessFormBinding.empty();
+         }
      }
 }

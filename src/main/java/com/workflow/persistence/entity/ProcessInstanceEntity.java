@@ -15,6 +15,10 @@ public class ProcessInstanceEntity {
     private Integer status;
     private Long startedBy;
     private String businessKey;
+    /** 轻量实例摘要标题（titleTemplate 渲染结果，列表免读 form_data）。 */
+    private String summaryTitle;
+    /** 流程定义升级后仍缺失待补录的变量列表 JSON。 */
+    private String pendingBackfillVars;
     private String variablesJson;
     private Long parentProcessInstanceId;
     private Long parentActivityId;
@@ -65,6 +69,14 @@ public class ProcessInstanceEntity {
     public String getBusinessKey() { return businessKey; }
     /** 方法说明：设置客户端传入的业务幂等键 `businessKey`。 */
     public void setBusinessKey(String businessKey) { this.businessKey = businessKey; }
+    /** 方法说明：读取轻量实例摘要标题 `summaryTitle`。 */
+    public String getSummaryTitle() { return summaryTitle; }
+    /** 方法说明：设置轻量实例摘要标题 `summaryTitle`。 */
+    public void setSummaryTitle(String summaryTitle) { this.summaryTitle = summaryTitle; }
+    /** 方法说明：读取流程升级后待补录变量列表 JSON。 */
+    public String getPendingBackfillVars() { return pendingBackfillVars; }
+    /** 方法说明：设置流程升级后待补录变量列表 JSON。 */
+    public void setPendingBackfillVars(String pendingBackfillVars) { this.pendingBackfillVars = pendingBackfillVars; }
     /** 方法说明：读取对象的 `variablesJson` 属性，向调用方提供当前运行时数据。 */
     public String getVariablesJson() { return variablesJson; }
     /** 方法说明：更新对象的 `variablesJson` 属性，保持后续处理使用最新运行时状态。 */

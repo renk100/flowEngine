@@ -30,7 +30,9 @@ public record ExecutionGraphNode(
          RecallStrategy recallStrategy,
          ReturnPolicyConfig returnPolicy,
          DesignationTriggerMode designationTriggerMode,
-         List<DesignationRuleConfig> designations) {
+         List<DesignationRuleConfig> designations,
+         AutomaticNodeConfig automaticConfig,
+         NodeFormConfig formConfig) {
 
     /** 方法说明：校验并复制所有集合字段，保证编译产物不可变。 */
     public ExecutionGraphNode {
@@ -56,9 +58,64 @@ public record ExecutionGraphNode(
             designationTriggerMode = DesignationTriggerMode.LAST_APPROVER_ONLY;
         }
         designations = List.copyOf(designations == null ? List.of() : designations);
+        if (automaticConfig == null) {
+            automaticConfig = AutomaticNodeConfig.empty();
+        }
+        if (formConfig == null) {
+            formConfig = NodeFormConfig.empty();
+        }
         if (loopGuard < 0) {
             throw new IllegalArgumentException("loopGuard cannot be negative");
         }
+    }
+
+    /** 兼容 17 参构造器（无节点级表单权限配置）。 */
+    public ExecutionGraphNode(
+            String nodeDefKey,
+            NodeType nodeType,
+            SignStrategyType signStrategyType,
+            double percentageThreshold,
+            int defaultChainDepth,
+            String subProcessStartNodeKey,
+            List<String> multiInstanceTargets,
+            List<Long> assigneeIds,
+            int loopGuard,
+            TimeoutPolicy timeoutPolicy,
+            SubProcessNodeConfig subProcessConfig,
+            String routeStrategy,
+            RecallStrategy recallStrategy,
+            ReturnPolicyConfig returnPolicy,
+            DesignationTriggerMode designationTriggerMode,
+            List<DesignationRuleConfig> designations,
+            AutomaticNodeConfig automaticConfig) {
+        this(nodeDefKey, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                subProcessStartNodeKey, multiInstanceTargets, assigneeIds, loopGuard,
+                timeoutPolicy, subProcessConfig, routeStrategy, recallStrategy,
+                returnPolicy, designationTriggerMode, designations, automaticConfig, NodeFormConfig.empty());
+    }
+
+    /** 兼容 16 参构造器（无自动节点扩展配置，默认 AUTO/空）。 */
+    public ExecutionGraphNode(
+            String nodeDefKey,
+            NodeType nodeType,
+            SignStrategyType signStrategyType,
+            double percentageThreshold,
+            int defaultChainDepth,
+            String subProcessStartNodeKey,
+            List<String> multiInstanceTargets,
+            List<Long> assigneeIds,
+            int loopGuard,
+            TimeoutPolicy timeoutPolicy,
+            SubProcessNodeConfig subProcessConfig,
+            String routeStrategy,
+            RecallStrategy recallStrategy,
+            ReturnPolicyConfig returnPolicy,
+            DesignationTriggerMode designationTriggerMode,
+            List<DesignationRuleConfig> designations) {
+        this(nodeDefKey, nodeType, signStrategyType, percentageThreshold, defaultChainDepth,
+                subProcessStartNodeKey, multiInstanceTargets, assigneeIds, loopGuard,
+                timeoutPolicy, subProcessConfig, routeStrategy, recallStrategy,
+                returnPolicy, designationTriggerMode, designations, AutomaticNodeConfig.empty());
     }
 
     /** 兼容 13 参构造器（无退回策略与动态指派配置）。 */

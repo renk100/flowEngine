@@ -46,3 +46,49 @@ def case_search_task_by_id(client: WorkflowClient, defs: DefinitionCache) -> Non
 def case_friendly_404(client: WorkflowClient, _defs: DefinitionCache) -> None:
     res = client.get_graph_preview_raw(999999999)
     client.assert_error_code(res, "WF-1404", expected_status=404, ctx="不存在实例应返回 404 / WF-1404")
+
+
+@case(
+    id="G-05",
+    group="G",
+    title="总览精确聚合统计与跨实例批量审批契约",
+    tags=["batch", "smoke"],
+    description="覆盖 C-07：校验 /api/v1/overview/stats 字段契约、/api/v1/tasks?status=0&limit=8 及跨实例批量审批。",
+)
+def case_overview_stats_and_cross_instance_batch(client: WorkflowClient, defs: DefinitionCache) -> None:
+    d = defs.ensure("basic-or", "基础或签冒烟", or_sign_def)
+    inst1 = client.start_instance(d["id"], d["version"])
+    inst2 = client.start_instance(d["id"], d["version"])
+    t1 = client.await_pending_tasks(inst1, node_key="orAp")[0]
+    t2 = client.await_pending_tasks(inst2, node_key="orAp")[0]
+
+    # 1. 总览统计返回全量核心字段且非负
+    stats = client.get_overview_stats()
+    required_fields = (
+        "instanceRunning",
+        "instanceCompleted",
+        "instanceAbnormal",
+        "instanceTotal",
+        "taskPending",
+        "taskCompleted",
+        "taskTotal",
+        "failedActivationIntents",
+        "pendingFeedSize",
+    )
+    for field in required_fields:
+        if field not in stats or int(stats[field]) < 0:
+            raise WorkflowAssertionError(f"总览统计缺少或非法字段 {field}：{stats}")
+
+    # 2. 最近 8 条待办列表查询契约（limit=8）
+    recent = client.search_tasks(status=0, limit=8)
+    if len(recent) > 8:
+        raise WorkflowAssertionError(f"limit=8 返回超过 8 条：{len(recent)}")
+
+    # 3. 跨实例批量审批（走多分组并发路径，验证租户上下文透传）
+    batch = client.batch_approve([int(t1["id"]), int(t2["id"])], operator_id=88, opinion="跨实例批量通过")
+    if int(batch.get("succeeded", 0)) != 2 or int(batch.get("failed", 0)) != 0:
+        raise WorkflowAssertionError(f"跨实例批量审批应全部成功：{batch}")
+    client.await_status(inst1, "COMPLETED")
+    client.await_status(inst2, "COMPLETED")
+    client.assert_terminal_clean(inst1)
+    client.assert_terminal_clean(inst2)

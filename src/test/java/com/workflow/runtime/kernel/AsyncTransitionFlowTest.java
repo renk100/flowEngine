@@ -458,6 +458,11 @@ class AsyncTransitionFlowTest {
         int pendingCount() {
             return (int) rows.values().stream().filter(e -> e.getStatus() == 0).count();
         }
+
+        /** 方法说明：按状态统计激活意图数量（测试替身）。 */
+        @Override public long countByStatus(int status) {
+            return rows.values().stream().filter(e -> e.getStatus() != null && e.getStatus() == status).count();
+        }
     }
 
     @Test

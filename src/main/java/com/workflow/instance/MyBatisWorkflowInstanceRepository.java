@@ -59,6 +59,7 @@ public class MyBatisWorkflowInstanceRepository implements WorkflowInstanceReposi
                 instance.startedAt(),
                 instance.finishedAt());
         entity.setBusinessKey(instance.businessKey());
+        entity.setSummaryTitle(instance.summaryTitle());
         entity.setTenantId(TenantContext.currentOrLegacy());
         entity.setParentProcessInstanceId(instance.parentProcessInstanceId());
         entity.setParentActivityId(instance.parentActivityId());
@@ -218,7 +219,24 @@ public class MyBatisWorkflowInstanceRepository implements WorkflowInstanceReposi
                 entity.getParentProcessInstanceId(),
                 entity.getParentActivityId(),
                 entity.getSubProcessDepth() == null ? 0 : entity.getSubProcessDepth(),
-                entity.getBusinessKey());
+                entity.getBusinessKey(),
+                entity.getSummaryTitle(),
+                List.of(),
+                readPendingBackfill(entity.getPendingBackfillVars()));
+    }
+
+    /** 方法说明：反序列化待补录变量 JSON 数组，空值或异常时返回空列表。 */
+    private List<String> readPendingBackfill(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        try {
+            return List.copyOf(objectMapper.readValue(raw, new TypeReference<List<String>>() {
+            }));
+        } catch (JacksonException error) {
+            log.warn("解析 pending_backfill_vars 失败，按空列表处理", error);
+            return List.of();
+        }
     }
 
     /** 方法说明：将状态字符串编码为数据库 TINYINT（统一映射，保留 CANCELED/REJECTED 语义）。 */

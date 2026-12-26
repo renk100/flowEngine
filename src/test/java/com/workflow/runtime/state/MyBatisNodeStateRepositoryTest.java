@@ -139,6 +139,8 @@ class MyBatisNodeStateRepositoryTest {
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按处理人查询已办任务（测试替身返回空列表）。 */
+            @Override public List<TaskInstanceEntity> selectHandledByAssignee(Long assigneeId, Long processDefId, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
             /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
@@ -157,6 +159,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
             /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
             @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
+            /** 方法说明：按状态汇总任务数量（测试替身）。 */
+            @Override public List<StatusCountRow> countByStatus() { return List.of(); }
+            @Override public long countPendingByAssignee(Long assigneeId) { return 0L; }
+            @Override public long countDelegatedPendingByAssignee(Long assigneeId) { return 0L; }
         };
 
         // 从持久层恢复节点状态，校验版本、LSN、任务计数与终止标志
@@ -237,6 +243,8 @@ class MyBatisNodeStateRepositoryTest {
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按处理人查询已办任务（测试替身返回空列表）。 */
+            @Override public List<TaskInstanceEntity> selectHandledByAssignee(Long assigneeId, Long processDefId, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
             /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
@@ -255,6 +263,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
             /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
             @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
+            /** 方法说明：按状态汇总任务数量（测试替身）。 */
+            @Override public List<StatusCountRow> countByStatus() { return List.of(); }
+            @Override public long countPendingByAssignee(Long assigneeId) { return 0L; }
+            @Override public long countDelegatedPendingByAssignee(Long assigneeId) { return 0L; }
         };
 
         NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper)
@@ -312,6 +324,8 @@ class MyBatisNodeStateRepositoryTest {
             @Override public List<TaskInstanceEntity> selectByAssignee(Long assigneeId, Integer status, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：查询全部记录（测试替身）。 */
             @Override public List<TaskInstanceEntity> selectAll(Integer status, Long beforeId, int limit) { return List.of(); }
+            /** 方法说明：按处理人查询已办任务（测试替身返回空列表）。 */
+            @Override public List<TaskInstanceEntity> selectHandledByAssignee(Long assigneeId, Long processDefId, Long beforeId, int limit) { return List.of(); }
             /** 方法说明：按版本 CAS 更新状态（测试替身模拟乐观锁）。 */
             @Override public int updateStatusIfVersionMatch(Long id, Integer status, Long expectedVersion) { return 1; }
             /** 方法说明：按版本批量 CAS 更新任务状态（测试替身模拟乐观锁）。 */
@@ -330,6 +344,10 @@ class MyBatisNodeStateRepositoryTest {
             @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) { return 1; }
             /** 方法说明：批量委托配对引用更新在本测试场景中不影响节点状态。 */
             @Override public int batchUpdateDelegationPeerTaskIds(java.util.List<PeerLinkUpdate> items) { return items == null ? 0 : items.size(); }
+            /** 方法说明：按状态汇总任务数量（测试替身）。 */
+            @Override public List<StatusCountRow> countByStatus() { return List.of(); }
+            @Override public long countPendingByAssignee(Long assigneeId) { return 0L; }
+            @Override public long countDelegatedPendingByAssignee(Long assigneeId) { return 0L; }
         };
 
         NodeState restored = new MyBatisNodeStateRepository(aggregateMapper, taskMapper)

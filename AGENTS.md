@@ -107,8 +107,10 @@
 | 多节点部署 | `docs/operations/multi-node-deployment.md` |
 | 架构演进 | `docs/architecture/target-architecture.md` |
 | 生产运维 | `docs/operations/production-runbook.md` |
-| 测试计划 | `docs/testing/test-plan.md` |
-| 测试扩展指南 | `docs/testing/extending-tests.md` |
+| 测试体系总入口（固定约定 × 迭代联动） | `docs/testing/README.md` |
+| 测试固定约定、错误码与扩展模板 | `docs/testing/extending-tests.md` |
+| 统一测试计划与用例矩阵（随需求演进） | `docs/testing/test-plan.md` |
+| L1–L4 全景测试与功能叠加库（随需求演进） | `docs/testing/comprehensive-test-playbook.md` |
 
 提交 PR 流程：
 1. Fork 并新建分支（`feat/xxx`、`fix/xxx`）；

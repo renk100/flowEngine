@@ -46,6 +46,9 @@ export const AUDIT_ACTION_META = {
   RECALL_ROLLBACK_PARENT: ['子流程撤回回滚父流程', 'warn'],
   RECALL_COMPENSATE_CHILD: ['补偿恢复子流程', 'muted'],
   RECALL_COMPENSATE_PARENT: ['补偿还原父流程', 'muted'],
+  SCRIPT_EXEC: ['脚本节点执行', 'running'],
+  SERVICE_EXEC: ['服务任务执行', 'running'],
+  TIMER_EXEC: ['定时节点执行', 'running'],
 };
 
 export function auditActionLabel(action) {

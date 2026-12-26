@@ -65,7 +65,27 @@ public record ActionRecallRecord(
         /** 对应 WAL 日志序号（用于按严格时间序判定是否发生后续动作）。 */
         long actionLsn,
         /** 记录创建时间。 */
-        LocalDateTime createdAt) {
+        LocalDateTime createdAt,
+        /** 动作前实例表单头修订 ID（可选，用于撤回时同步回滚 form_data_head）。 */
+        Long beforeFormRevisionId,
+        /** 动作产生的新表单修订 ID（可选）。 */
+        Long afterFormRevisionId) {
+
+    /** 兼容 25 参历史构造器（无表单修订回滚信息）。 */
+    public ActionRecallRecord(
+            long id, long instanceId, long taskId, long nodeId, String nodeDefKey, long tokenId,
+            String action, Long operatorId, String beforeNodeKey, String beforeTokenState,
+            String afterNodeKey, String afterTokenState, boolean nodeTerminated, boolean instanceTerminated,
+            String afterInstanceStatus, List<TaskTransition> taskTransitions, List<SpawnedTask> spawnedTasks,
+            List<VariableSnapshot> variableSnapshots, List<Long> launchedChildInstanceIds,
+            List<ForkedTokenSnapshot> forkedTokens, List<JoinArrivalSnapshot> joinArrivals,
+            boolean hasIrreversibleSideEffect, String status, long actionLsn, LocalDateTime createdAt) {
+        this(id, instanceId, taskId, nodeId, nodeDefKey, tokenId, action, operatorId,
+                beforeNodeKey, beforeTokenState, afterNodeKey, afterTokenState,
+                nodeTerminated, instanceTerminated, afterInstanceStatus,
+                taskTransitions, spawnedTasks, variableSnapshots, launchedChildInstanceIds,
+                forkedTokens, joinArrivals, hasIrreversibleSideEffect, status, actionLsn, createdAt, null, null);
+    }
 
     /** 兼容 24 参历史构造器（无未收敛 Join 到达列表，默认空列表）。 */
     public ActionRecallRecord(
@@ -80,7 +100,7 @@ public record ActionRecallRecord(
                 beforeNodeKey, beforeTokenState, afterNodeKey, afterTokenState,
                 nodeTerminated, instanceTerminated, afterInstanceStatus,
                 taskTransitions, spawnedTasks, variableSnapshots, launchedChildInstanceIds,
-                forkedTokens, List.of(), hasIrreversibleSideEffect, status, actionLsn, createdAt);
+                forkedTokens, List.of(), hasIrreversibleSideEffect, status, actionLsn, createdAt, null, null);
     }
 
     /** 方法说明：确保所有集合字段不可变，空列表安全兜底。 */
@@ -115,7 +135,7 @@ public record ActionRecallRecord(
                 nodeTerminated, instanceTerminated, afterInstanceStatus,
                 taskTransitions, spawnedTasks, variableSnapshots,
                 launchedChildInstanceIds, forkedTokens, joinArrivals, hasIrreversibleSideEffect,
-                status, lsn, createdAt);
+                status, lsn, createdAt, beforeFormRevisionId, afterFormRevisionId);
     }
 
     /** 方法说明：返回更新状态（ACTIVE / RECALLED）后的不可变副本。 */
@@ -126,7 +146,7 @@ public record ActionRecallRecord(
                 nodeTerminated, instanceTerminated, afterInstanceStatus,
                 taskTransitions, spawnedTasks, variableSnapshots,
                 launchedChildInstanceIds, forkedTokens, joinArrivals, hasIrreversibleSideEffect,
-                newStatus, actionLsn, createdAt);
+                newStatus, actionLsn, createdAt, beforeFormRevisionId, afterFormRevisionId);
     }
 
     /** 任务状态跃迁（用于撤回时精确还原源任务及同批被自动作废的兄弟任务）。 */

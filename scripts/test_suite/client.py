@@ -357,6 +357,9 @@ class WorkflowClient:
             f"审计日志 {instance_id}",
         )
 
+    def get_overview_stats(self) -> dict[str, Any]:
+        return self.assert_ok(self.request("GET", "/api/v1/overview/stats"), "总览聚合统计")
+
     # ==================== 任务查询 API ====================
 
     def get_task(self, task_id: int) -> dict[str, Any]:
@@ -547,19 +550,23 @@ class WorkflowClient:
         *,
         position: str = "AFTER",
         strategy: str = "PARALLEL",
+        reject_policy: Optional[str] = None,
         operator_id: Optional[int] = None,
         command_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "commandId": command_id or self.new_command_id("addsign"),
+            "taskId": task_id,
+            "targetAssigneeId": target_assignee_id,
+            "position": position,
+            "strategy": strategy,
+        }
+        if reject_policy is not None:
+            body["rejectPolicy"] = reject_policy
         res = self.request(
             "POST",
             f"/api/v1/instances/{instance_id}/add-sign",
-            {
-                "commandId": command_id or self.new_command_id("addsign"),
-                "taskId": task_id,
-                "targetAssigneeId": target_assignee_id,
-                "position": position,
-                "strategy": strategy,
-            },
+            body,
             operator_id=operator_id,
         )
         return self.assert_ok(res, f"加签 instanceId={instance_id} taskId={task_id}")

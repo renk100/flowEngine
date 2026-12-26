@@ -63,6 +63,9 @@ function renderPage(view, defs) {
                 <button class="btn small ghost" data-action="instances" data-id="${esc(def.id)}">${icon('play')}实例</button>
                 <button class="btn small ghost" data-action="tasks" data-id="${esc(def.id)}">${icon('task')}任务</button>
                 <button class="btn small ghost" data-action="trajectory" data-id="${esc(def.id)}">${icon('flow')}轨迹</button>
+                ${defs.some((other) => other.keyName === def.keyName && String(other.id) !== String(def.id))
+                  ? `<button class="btn small ghost" data-action="upgrade" data-id="${esc(def.id)}" title="将旧版本在途实例预检或升级到本版本">升级实例</button>`
+                  : ''}
                 <button class="btn small ghost" data-action="start" data-id="${esc(def.id)}" ${Number(def.status) === 1 ? '' : 'disabled title="流程已停用，不能发起新实例"'}>发起</button>
                 <button class="btn small ghost" data-action="json" data-id="${esc(def.id)}">JSON</button>
                 <button class="btn small danger" data-action="delete" data-id="${esc(def.id)}" title="仅从未创建过流程实例的版本可删除">${icon('trash')}</button>
@@ -123,6 +126,9 @@ async function handleAction(action, id, defs) {
       break;
     case 'trajectory':
       if (def) openTrajectoryModal(def);
+      break;
+    case 'upgrade':
+      if (def) openUpgradeModal(def, defs);
       break;
     case 'start':
       if (def) openStartModal(def);
@@ -345,4 +351,138 @@ function openImportModal() {
       dlg.dialog.querySelector('#import-name').value = doc.name || doc.keyName || file.name.replace(/\.json$/i, '');
     }
   });
+}
+
+function openUpgradeModal(targetDef, defs) {
+  const candidates = defs
+    .filter((d) => d.keyName === targetDef.keyName && String(d.id) !== String(targetDef.id))
+    .sort((a, b) => Number(a.version) - Number(b.version));
+  if (!candidates.length) {
+    toast('当前流程没有其他版本可供升级迁移', 'warn');
+    return;
+  }
+  let currentSourceId = String(candidates[candidates.length - 1].id);
+  const dlg = modal({
+    title: `版本升级迁移 → ${targetDef.name || targetDef.keyName} v${targetDef.version}`,
+    subtitle: `Key ${targetDef.keyName} · 先对比差异并执行 Dry-Run 预检，再执行在途实例原子升级`,
+    width: '960px',
+    body: `<div class="page-stack" style="gap:12px;">
+      <div class="form-grid">
+        <label class="field span-2"><span>来源版本</span>
+          <select id="upgrade-source-select">
+            ${candidates.map((c) => `<option value="${esc(c.id)}" ${String(c.id) === currentSourceId ? 'selected' : ''}>v${c.version} · ID ${esc(c.id)}${Number(c.status) === 1 ? '（启用）' : '（停用）'}</option>`).join('')}
+          </select>
+        </label>
+      </div>
+      <div id="upgrade-diff-box" class="card" style="padding:12px;">
+        <div class="loading"><span class="spinner"></span>正在分析版本差异…</div>
+      </div>
+      <div id="upgrade-result-box"></div>
+    </div>`,
+    actions: [
+      { label: '关闭', className: 'btn ghost', onClick: () => {} },
+      {
+        label: '预检 (Dry-Run)',
+        className: 'btn ghost',
+        onClick: async () => {
+          await runUpgradeCall(dlg, targetDef, currentSourceId, true);
+          return false;
+        },
+      },
+      {
+        label: '执行在途迁移',
+        className: 'btn primary',
+        onClick: async () => {
+          const ok = await confirmDialog(
+            '执行在途实例升级？',
+            `将把来源版本下所有兼容的 RUNNING 实例原子重绑定到 v${targetDef.version} 并按 5 步优先级自动回填变量。不兼容实例将被拒绝并给出明确原因。`,
+            { confirmText: '确认执行迁移' },
+          );
+          if (!ok) return false;
+          await runUpgradeCall(dlg, targetDef, currentSourceId, false);
+          return false;
+        },
+      },
+    ],
+  });
+
+  const selectEl = dlg.dialog.querySelector('#upgrade-source-select');
+  const loadDiff = async () => {
+    const diffBox = dlg.dialog.querySelector('#upgrade-diff-box');
+    const resultBox = dlg.dialog.querySelector('#upgrade-result-box');
+    if (resultBox) resultBox.innerHTML = '';
+    if (!diffBox) return;
+    diffBox.innerHTML = '<div class="loading"><span class="spinner"></span>正在分析版本差异…</div>';
+    try {
+      const diff = await get(`/api/v1/definitions/${targetDef.id}/diff?fromDefId=${encodeURIComponent(currentSourceId)}`);
+      const pills = (items, cls = 'muted') => items && items.length
+        ? items.map((x) => `<span class="pill ${cls}">${esc(x)}</span>`).join(' ')
+        : '<span class="muted">无</span>';
+      diffBox.innerHTML = `
+        <div class="form-grid">
+          <div class="field"><span>新增变量路径</span><div>${pills(diff.addedVariablePaths, 'ok')}</div></div>
+          <div class="field"><span>移除变量路径</span><div>${pills(diff.removedVariablePaths, 'muted')}</div></div>
+          <div class="field"><span>新增节点</span><div>${pills(diff.addedNodes, 'ok')}</div></div>
+          <div class="field"><span>移除节点</span><div>${pills(diff.removedNodes, 'danger')}</div></div>
+          <div class="field"><span>类型/策略/汇聚变更</span><div>${pills([...(diff.typeChangedNodes || []), ...(diff.strategyChangedNodes || []), ...(diff.joinChangedNodes || [])], 'warn')}</div></div>
+          <div class="field"><span>表单绑定变更</span><div>${diff.formBindingChanged
+            ? `<span class="pill warn">${esc(diff.sourceFormKey || '无')}${diff.sourceFormVersion ? ` v${diff.sourceFormVersion}` : ''} → ${esc(diff.targetFormKey || '无')}${diff.targetFormVersion ? ` v${diff.targetFormVersion}` : ''}</span>`
+            : '<span class="muted">未变更</span>'}</div></div>
+          ${diff.breakingWarnings?.length ? `<div class="field span-2"><span>风险提示</span>
+            <ul style="margin:4px 0 0 18px;color:var(--warn-fg, #b45309);font-size:12px;">
+              ${diff.breakingWarnings.map((w) => `<li>${esc(w)}</li>`).join('')}
+            </ul></div>` : ''}
+        </div>`;
+    } catch (error) {
+      diffBox.innerHTML = `<div class="text-danger">差异分析失败：${esc(error.message)}</div>`;
+    }
+  };
+  selectEl?.addEventListener('change', () => {
+    currentSourceId = selectEl.value;
+    loadDiff();
+  });
+  loadDiff();
+}
+
+async function runUpgradeCall(dlg, targetDef, sourceDefId, dryRun) {
+  const resultBox = dlg.dialog.querySelector('#upgrade-result-box');
+  if (!resultBox) return;
+  resultBox.innerHTML = `<div class="loading"><span class="spinner"></span>${dryRun ? '正在执行兼容性预检…' : '正在逐实例原子迁移…'}</div>`;
+  try {
+    const jobKey = `${dryRun ? 'dryrun' : 'upgrade'}-${sourceDefId}-${targetDef.id}-${Date.now()}`;
+    const job = await post(`/api/v1/definitions/${targetDef.id}/upgrade-instances`, {
+      sourceDefId,
+      dryRun,
+      jobKey,
+    });
+    const rows = Array.isArray(job.results) ? job.results : [];
+    const statusCls = (s) => (s === 'UPGRADED' || s === 'COMPATIBLE') ? 'ok'
+      : (s === 'ALREADY_UPGRADED') ? 'muted'
+      : 'danger';
+    resultBox.innerHTML = `
+      <section class="card" style="padding:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <strong>${dryRun ? '预检结果' : '迁移结果'} · ${esc(job.status)}</strong>
+          <span class="toolbar-meta">总数 ${job.totalCount} · 成功/兼容 ${job.succeededCount} · 不兼容 ${job.incompatibleCount} · 失败 ${job.failedCount}</span>
+        </div>
+        ${rows.length ? `<div class="table-wrap" style="max-height:260px;overflow:auto;">
+          <table class="data-table">
+            <thead><tr><th>实例 ID</th><th>状态</th><th>自动回填变量</th><th>待补录变量</th><th>说明</th></tr></thead>
+            <tbody>${rows.map((r) => `<tr>
+              <td><code>${esc(r.instanceId)}</code></td>
+              <td><span class="pill ${statusCls(r.status)}">${esc(r.status)}</span></td>
+              <td>${esc((r.backfilledVariables || []).join(', ') || '—')}</td>
+              <td>${esc((r.pendingBackfillVariables || []).join(', ') || '—')}</td>
+              <td>${esc(r.reason || '—')}</td>
+            </tr>`).join('')}</tbody>
+          </table>
+        </div>` : '<p class="hint" style="margin:0;">来源版本下暂无 RUNNING 在途实例。</p>'}
+      </section>`;
+    if (!dryRun) {
+      success(`迁移任务完成：成功 ${job.succeededCount}，不兼容 ${job.incompatibleCount}，失败 ${job.failedCount}`);
+    }
+  } catch (error) {
+    resultBox.innerHTML = `<div class="text-danger">${dryRun ? '预检失败' : '迁移失败'}：${esc(error.message)}</div>`;
+    fail(error);
+  }
 }

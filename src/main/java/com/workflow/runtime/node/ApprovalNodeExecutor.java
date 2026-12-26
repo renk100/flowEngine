@@ -369,9 +369,9 @@ public class ApprovalNodeExecutor implements NodeExecutor {
             return;
         }
         String nodeKey = command.nodeState().getNodeDefKey();
-        // 变量帧叠加本次命令刚改的变量（尚未落库），保证"审批改量 + 条件路由"同命令生效
+        // 变量帧叠加本次命令刚改的变量（尚未落库），经 VariableCodec 解码还原原始类型，保证"审批改量 + 条件路由"同命令生效
         Map<String, Object> effectiveVariables = new HashMap<>(command.variables());
-        changeSet.getFormVarChanges().forEach((key, change) -> effectiveVariables.put(key, change.newValue()));
+        changeSet.getFormVarChanges().forEach((key, change) -> effectiveVariables.put(key, VariableCodec.decode(change.newValue())));
         String matched = RouteTableReader.firstMatchingConditionalTarget(nodeKey,
                 command.compiledDefinition().routeTable(), effectiveVariables).orElse(null);
         if (matched == null || matched.isBlank()) {

@@ -19,6 +19,7 @@ import com.workflow.resolver.CommandResolver;
 import com.workflow.resolver.ResolveResult;
 import com.workflow.runtime.recall.RecallResult;
 import com.workflow.runtime.recall.RecallService;
+import java.util.List;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -95,7 +96,9 @@ public class ApprovalController {
         if (request.designations() != null && !request.designations().isEmpty()) {
             command.getExtra().put("designations", request.designations());
         }
-        return confirm(resolver.resolve(command));
+        attachFormPatch(command, request);
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -117,7 +120,9 @@ public class ApprovalController {
         if (request.variables() != null && !request.variables().isEmpty()) {
             command.getExtra().put("variables", request.variables());
         }
-        return confirm(resolver.resolve(command));
+        attachFormPatch(command, request);
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -182,7 +187,9 @@ public class ApprovalController {
             @OperatorId Long operatorId) {
         Command command = taskCommand(taskId, request.commandId(), ActionType.REJECT, operatorId);
         command.setOpinion(request.opinion());
-        return confirm(resolver.resolve(command));
+        attachFormPatch(command, request);
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -201,7 +208,8 @@ public class ApprovalController {
             @OperatorId Long operatorId) {
         Command command = taskCommand(taskId, request.commandId(), ActionType.TRANSFER, operatorId);
         command.setTargetAssigneeId(request.targetAssigneeId());
-        return confirm(resolver.resolve(command));
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -229,7 +237,8 @@ public class ApprovalController {
         command.getExtra().put("addSignStrategy", request.strategy() == null ? "PARALLEL" : request.strategy());
         command.getExtra().put("addSignRejectPolicy",
                 request.rejectPolicy() == null ? "TERMINATE" : request.rejectPolicy());
-        return confirm(resolver.resolve(command));
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -252,7 +261,8 @@ public class ApprovalController {
         if (request.returnMode() != null && !request.returnMode().isBlank()) {
             command.getExtra().put("returnMode", request.returnMode().trim());
         }
-        return confirm(resolver.resolve(command));
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -272,7 +282,8 @@ public class ApprovalController {
         Command command = taskCommand(taskId, request.commandId(), ActionType.JUMP_TO_NODE, operatorId);
         command.setTargetNodeDefKey(request.targetNodeDefKey());
         command.setOpinion(request.opinion());
-        return confirm(resolver.resolve(command));
+        ResolveResult res = resolver.resolve(command);
+        return confirm(res, command);
     }
 
     /**
@@ -320,10 +331,30 @@ public class ApprovalController {
      * 方法说明：将命令解析结果转换为统一的接口确认响应。
      */
     private ApiResponse<ConfirmResult> confirm(ResolveResult result) {
+        return confirm(result, null);
+    }
+
+    /** 方法说明：将命令解析结果转换为统一确认响应，并透传 USED_ONLY 模式下被忽略的变量键列表。 */
+    @SuppressWarnings("unchecked")
+    private ApiResponse<ConfirmResult> confirm(ResolveResult result, Command command) {
         if (!result.accepted()) {
             return ApiResponse.error("WF-3501", "worker queue is full", true);
         }
-        return ApiResponse.ok(new ConfirmResult(true, result.instanceId(), result.nodeId()));
+        List<String> ignored = List.of();
+        if (command != null && command.getExtra().get("_ignoredVariableKeys") instanceof List<?> raw) {
+            ignored = raw.stream().map(String::valueOf).toList();
+        }
+        return ApiResponse.ok(new ConfirmResult(true, result.instanceId(), result.nodeId(), ignored));
+    }
+
+    /** 方法说明：将可选 formPatch 与 baseRevisionId 透传进命令扩展字段，供分片内校验与三方合并。 */
+    private static void attachFormPatch(Command command, ApproveRequest request) {
+        if (request.formPatch() != null && !request.formPatch().isEmpty()) {
+            command.getExtra().put("formPatch", request.formPatch());
+        }
+        if (request.baseRevisionId() != null) {
+            command.getExtra().put("baseRevisionId", request.baseRevisionId());
+        }
     }
 
     /**

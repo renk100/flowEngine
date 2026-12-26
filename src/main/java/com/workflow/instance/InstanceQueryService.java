@@ -364,12 +364,16 @@ public class InstanceQueryService {
         if (startChange.isPresent()) {
             var start = startChange.get();
             String status = latestInstanceStatus(start.status(), prePending);
-            return Optional.of(new WorkflowInstanceView(start.instanceId(), start.processDefId(),
-                    start.definitionVersion(), start.rootTokenId(), status, start.startedBy(),
+            var rebind = latestRebind(prePending);
+            Long defId = rebind != null && rebind.newProcessDefId() != null ? rebind.newProcessDefId() : start.processDefId();
+            int defVer = rebind != null && rebind.newProcessDefId() != null ? rebind.newVersion() : start.definitionVersion();
+            List<String> backfill = rebind != null ? rebind.pendingBackfillVars() : List.of();
+            return Optional.of(new WorkflowInstanceView(start.instanceId(), defId,
+                    defVer, start.rootTokenId(), status, start.startedBy(),
                     start.variables(), start.startedAt(),
                     isTerminalStatus(status) ? LocalDateTime.now() : null,
                     start.parentProcessInstanceId(), start.parentActivityId(), start.subProcessDepth(),
-                    start.businessKey()));
+                    start.businessKey(), start.summaryTitle(), List.of(), backfill));
         }
         // 读库前后双快照 PendingChangeStore，避免刷盘驱逐导致状态回退
         Optional<WorkflowInstanceView> baseline = instanceRepository.findById(instanceId);
@@ -382,28 +386,54 @@ public class InstanceQueryService {
             if (postStart.isPresent()) {
                 var start = postStart.get();
                 String status = latestInstanceStatus(start.status(), postPending);
-                return Optional.of(new WorkflowInstanceView(start.instanceId(), start.processDefId(),
-                        start.definitionVersion(), start.rootTokenId(), status, start.startedBy(),
+                var rebind = latestRebind(postPending);
+                Long defId = rebind != null && rebind.newProcessDefId() != null ? rebind.newProcessDefId() : start.processDefId();
+                int defVer = rebind != null && rebind.newProcessDefId() != null ? rebind.newVersion() : start.definitionVersion();
+                List<String> backfill = rebind != null ? rebind.pendingBackfillVars() : List.of();
+                return Optional.of(new WorkflowInstanceView(start.instanceId(), defId,
+                        defVer, start.rootTokenId(), status, start.startedBy(),
                         start.variables(), start.startedAt(),
                         isTerminalStatus(status) ? LocalDateTime.now() : null,
                         start.parentProcessInstanceId(), start.parentActivityId(), start.subProcessDepth(),
-                        start.businessKey()));
+                        start.businessKey(), start.summaryTitle(), List.of(), backfill));
             }
             return Optional.empty();
         }
         WorkflowInstanceView instance = baseline.get();
         String status = resolveDetailStatus(instanceId, instance.status(), prePending, postPending);
-        if (Objects.equals(status, instance.status())) {
+        Long processDefId = instance.processDefId();
+        int defVersion = instance.definitionVersion();
+        List<String> pendingBackfill = instance.pendingBackfillVars();
+        com.workflow.changeset.InstanceDefinitionRebindChange rebind = postPending.reversed().stream()
+                .map(ChangeSet::getDefinitionRebindChange)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElseGet(() -> prePending.reversed().stream()
+                        .map(ChangeSet::getDefinitionRebindChange)
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(null));
+        boolean rebindApplied = false;
+        if (rebind != null) {
+            if (rebind.newProcessDefId() != null) {
+                processDefId = rebind.newProcessDefId();
+                defVersion = rebind.newVersion();
+            }
+            pendingBackfill = rebind.pendingBackfillVars();
+            rebindApplied = true;
+        }
+        if (Objects.equals(status, instance.status()) && !rebindApplied) {
             return baseline;
         }
         LocalDateTime finishedAt = isTerminalStatus(status)
                 ? (instance.finishedAt() != null ? instance.finishedAt() : LocalDateTime.now())
                 : null;
-        return Optional.of(new WorkflowInstanceView(instance.instanceId(), instance.processDefId(),
-                instance.definitionVersion(), instance.rootTokenId(), status, instance.startedBy(),
+        return Optional.of(new WorkflowInstanceView(instance.instanceId(), processDefId,
+                defVersion, instance.rootTokenId(), status, instance.startedBy(),
                 instance.variables(), instance.startedAt(), finishedAt,
                 instance.parentProcessInstanceId(), instance.parentActivityId(), instance.subProcessDepth(),
-                instance.businessKey()));
+                instance.businessKey(), instance.summaryTitle(),
+                instance.ignoredVariableKeys(), pendingBackfill));
     }
 
     /** 方法说明：按“读库后在途变更 → Holder 快照 → 读库前在途变更(oldStatus 匹配)”解析强一致实例状态。 */
@@ -443,6 +473,15 @@ public class InstanceQueryService {
             return lastPre.newStatus();
         }
         return baselineStatus;
+    }
+
+    /** 方法说明：按 LSN 读取尚未落库的最新定义重绑定变更。 */
+    private com.workflow.changeset.InstanceDefinitionRebindChange latestRebind(List<ChangeSet> pendingChanges) {
+        return pendingChanges.reversed().stream()
+                .map(ChangeSet::getDefinitionRebindChange)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
     }
 
     /** 方法说明：按 LSN 读取尚未落库的最新实例状态，避免异步窗口查询回退到旧状态。 */

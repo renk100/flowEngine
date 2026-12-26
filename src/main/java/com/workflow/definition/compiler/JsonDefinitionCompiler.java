@@ -3,6 +3,7 @@
  */
 package com.workflow.definition.compiler;
 
+import com.workflow.common.enums.AutomaticHandlerMode;
 import com.workflow.common.enums.DesignationTriggerMode;
 import com.workflow.common.enums.DesignationType;
 import com.workflow.common.enums.NodeType;
@@ -13,8 +14,12 @@ import com.workflow.common.enums.SignStrategyType;
 import com.workflow.common.enums.TimeoutAction;
 import com.workflow.definition.compiler.ast.DefinitionAst;
 import com.workflow.definition.compiler.pipeline.CompilerPipeline;
+import com.workflow.definition.model.AutomaticNodeConfig;
 import com.workflow.definition.model.CompiledDefinition;
 import com.workflow.definition.model.DesignationRuleConfig;
+import com.workflow.definition.model.FieldAccess;
+import com.workflow.definition.model.NodeFormConfig;
+import com.workflow.definition.model.ProcessFormBinding;
 import com.workflow.definition.model.ReturnPolicyConfig;
 import com.workflow.definition.model.TimeoutPolicy;
 import com.workflow.definition.model.ExecutionGraph;
@@ -22,6 +27,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
+import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,6 +36,7 @@ import com.workflow.common.enums.SubProcessCompletionCondition;
 import com.workflow.common.enums.SubProcessErrorPolicy;
 import com.workflow.common.enums.EdgeTrigger;
 import com.workflow.common.enums.TransitionMode;
+import com.workflow.common.enums.VariableMode;
 import com.workflow.definition.model.SubProcessNodeConfig;
 import com.workflow.runtime.model.ForkGroupInfo;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -101,7 +108,37 @@ public class JsonDefinitionCompiler {
                         .toList(),
                 Boolean.TRUE.equals(document.allowImplicitPassEnd),
                 parseTransitionMode(document),
-                Boolean.TRUE.equals(document.allowRecallAfterComplete));
+                Boolean.TRUE.equals(document.allowRecallAfterComplete),
+                parseVariableMode(document),
+                document.declaredVariables == null ? java.util.Set.of() : java.util.Set.copyOf(document.declaredVariables),
+                document.variableDefaults == null ? Map.of() : document.variableDefaults,
+                parseProcessFormBinding(document));
+    }
+
+    /** 方法说明：解析流程级表单绑定（startFormKey / startFormVersion / titleTemplate / approvalLayout）。 */
+    private ProcessFormBinding parseProcessFormBinding(DefinitionDocument document) {
+        if (document.form == null) {
+            return new ProcessFormBinding(document.startFormKey, document.startFormVersion,
+                    document.titleTemplate, document.approvalLayout);
+        }
+        return new ProcessFormBinding(
+                document.form.startFormKey != null ? document.form.startFormKey : document.startFormKey,
+                document.form.startFormVersion != null ? document.form.startFormVersion : document.startFormVersion,
+                document.form.titleTemplate != null ? document.form.titleTemplate : document.titleTemplate,
+                document.form.approvalLayout != null ? document.form.approvalLayout : document.approvalLayout);
+    }
+
+    /** 方法说明：解析定义级变量保存策略（LENIENT 默认 / USED_ONLY），非法值拒绝编译。 */
+    private VariableMode parseVariableMode(DefinitionDocument document) {
+        if (document.variableMode == null || document.variableMode.isBlank()) {
+            return VariableMode.LENIENT;
+        }
+        try {
+            return VariableMode.valueOf(document.variableMode.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException error) {
+            throw new DefinitionCompileException(
+                    "unknown variableMode: " + document.variableMode + "（仅支持 LENIENT/USED_ONLY）");
+        }
     }
 
     /** 方法说明：解析定义级流转模式，非法值直接拒绝编译；缺省为同步（向后兼容）。 */
@@ -154,6 +191,14 @@ public class JsonDefinitionCompiler {
         List<DesignationRuleConfig> designations = nodeType == NodeType.APPROVAL
                 ? parseDesignations(node)
                 : List.of();
+        AutomaticNodeConfig automaticConfig = (nodeType == NodeType.SCRIPT
+                || nodeType == NodeType.SERVICE_TASK
+                || nodeType == NodeType.TIMER)
+                ? parseAutomaticConfig(node)
+                : AutomaticNodeConfig.empty();
+        NodeFormConfig formConfig = nodeType == NodeType.APPROVAL
+                ? parseNodeFormConfig(node)
+                : NodeFormConfig.empty();
 
         log.debug("解析节点 key={} type={} strategy={} edges={} assignees={}",
                 node.key, nodeType, signStrategy, edges.size(), assigneeIds.size());
@@ -176,7 +221,61 @@ public class JsonDefinitionCompiler {
                 recallStrategy,
                 returnPolicy,
                 designationTriggerMode,
-                designations);
+                designations,
+                automaticConfig,
+                formConfig);
+    }
+
+    /** 方法说明：解析审批节点级表单权限配置（默认访问级别、字段覆盖矩阵与驳回必填开关）。 */
+    private NodeFormConfig parseNodeFormConfig(NodeDocument node) {
+        if (node.form == null) {
+            return NodeFormConfig.empty();
+        }
+        NodeFormDocument doc = node.form;
+        FieldAccess defaultAccess = parseFieldAccess(doc.defaultAccess, FieldAccess.READONLY, node.key);
+        Map<String, NodeFormConfig.FieldPermissionRule> perms = new java.util.LinkedHashMap<>();
+        if (doc.fieldPermissions != null) {
+            for (var entry : doc.fieldPermissions.entrySet()) {
+                if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
+                    continue;
+                }
+                FieldAccess access = entry.getValue().access == null || entry.getValue().access.isBlank()
+                        ? defaultAccess
+                        : parseFieldAccess(entry.getValue().access, defaultAccess, node.key);
+                perms.put(entry.getKey().trim(), new NodeFormConfig.FieldPermissionRule(access, entry.getValue().required));
+            }
+        }
+        return new NodeFormConfig(doc.formKey, doc.formVersion, defaultAccess, perms,
+                Boolean.TRUE.equals(doc.validateOnReject));
+    }
+
+    private FieldAccess parseFieldAccess(String raw, FieldAccess fallback, String nodeKey) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            return FieldAccess.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new DefinitionCompileException("unknown field access: " + raw + " at node: " + nodeKey, e);
+        }
+    }
+
+    /** 方法说明：解析自动节点（SCRIPT / SERVICE_TASK / TIMER）的 Java SPI / Bean / Class 扩展配置。 */
+    private AutomaticNodeConfig parseAutomaticConfig(NodeDocument node) {
+        if (node.automatic == null) {
+            return AutomaticNodeConfig.empty();
+        }
+        AutomaticNodeDocument doc = node.automatic;
+        AutomaticHandlerMode mode = AutomaticHandlerMode.AUTO;
+        if (doc.mode != null && !doc.mode.isBlank()) {
+            try {
+                mode = AutomaticHandlerMode.valueOf(doc.mode.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException error) {
+                throw new DefinitionCompileException(
+                        "unknown automatic.mode: " + doc.mode + " at node: " + node.key, error);
+            }
+        }
+        return new AutomaticNodeConfig(mode, doc.handler, doc.params, doc.reads, doc.writes);
     }
 
     /** 方法说明：解析审批节点退回策略配置（流向模式、固定目标/白名单、审批人来源）；未配置时返回默认顺序执行策略。 */
@@ -432,6 +531,19 @@ public class JsonDefinitionCompiler {
         public String transitionMode;
         /** 是否允许流程实例结束后（到达 End）仍从末尾节点撤回复活，默认 false。 */
         public Boolean allowRecallAfterComplete;
+        /** 变量保留策略：LENIENT（默认）/ USED_ONLY。 */
+        public String variableMode;
+        /** 显式声明需保留的变量路径集合。 */
+        public List<String> declaredVariables;
+        /** 流程级变量默认值（供版本升级回填使用）。 */
+        public Map<String, Object> variableDefaults;
+        /** 顶层表单绑定快捷字段（与 form 对象二选一）。 */
+        public String startFormKey;
+        public Integer startFormVersion;
+        public String titleTemplate;
+        public String approvalLayout;
+        /** 流程级表单绑定对象。 */
+        public ProcessFormDocument form;
         public List<NodeDocument> nodes;
     }
 
@@ -490,6 +602,51 @@ public class JsonDefinitionCompiler {
         public String onErrorPolicy;
         /** 多实例目标节点 key 列表（仅 MULTI_INSTANCE 节点需要）。 */
         public List<String> multiInstanceTargets;
+        /** 自动节点（SCRIPT / SERVICE_TASK / TIMER）的 Java Bean / SPI / 自定义 Class 扩展配置。 */
+        public AutomaticNodeDocument automatic;
+        /** 审批节点级表单权限配置。 */
+        public NodeFormDocument form;
+    }
+
+    /** JSON 流程级表单绑定文档。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class ProcessFormDocument {
+        public String startFormKey;
+        public Integer startFormVersion;
+        public String titleTemplate;
+        public String approvalLayout;
+    }
+
+    /** JSON 审批节点表单权限配置文档。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class NodeFormDocument {
+        public String formKey;
+        public Integer formVersion;
+        public String defaultAccess;
+        public Map<String, FieldPermissionDocument> fieldPermissions;
+        public Boolean validateOnReject;
+    }
+
+    /** JSON 单字段权限覆盖文档。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class FieldPermissionDocument {
+        public String access;
+        public Boolean required;
+    }
+
+    /** JSON 自动节点 Java 处理器配置。 */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class AutomaticNodeDocument {
+        /** 绑定模式：AUTO（默认）/ BEAN / SPI / CLASS。 */
+        public String mode;
+        /** 处理器标识：Spring Bean 名、SPI 名称或自定义 Java 全限定类名。 */
+        public String handler;
+        /** 节点静态参数（以只读 Map 透传至 JavaTaskContext.params）。 */
+        public Map<String, Object> params;
+        /** 处理器显式声明会读取的变量路径（USED_ONLY 模式合并入白名单）。 */
+        public List<String> reads;
+        /** 处理器显式声明会写入的变量名（USED_ONLY 模式合并入白名单并做命名冲突检测）。 */
+        public List<String> writes;
     }
 
     /** JSON 连线文档。 */

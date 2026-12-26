@@ -5,6 +5,7 @@ import { icon, setPage, copyText } from './ui.js';
 import { register, startRouter, navigate } from './router.js';
 import * as Overview from './overview.js';
 import * as Definitions from './definitions.js';
+import * as Forms from './forms.js';
 import * as Designer from './designer.js';
 import * as Instances from './instances.js';
 import * as Tasks from './tasks.js';
@@ -14,6 +15,7 @@ import * as Admin from './admin.js';
 
 register('overview', Overview.render);
 register('definitions', Definitions.render);
+register('forms', Forms.render);
 register('designer', Designer.render);
 register('instances', Instances.render);
 register('tasks', Tasks.render);

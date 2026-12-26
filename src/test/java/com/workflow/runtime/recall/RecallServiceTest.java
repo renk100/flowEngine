@@ -2293,7 +2293,19 @@ class RecallServiceTest {
         @Override public int batchVoidPendingByNodesExcluding(List<?> items) { return 0; }
         /** 方法说明：按实例批量作废待办任务（测试桩返回处理条数）。 */
         @Override public int batchVoidPendingByInstances(List<Long> instanceIds) { return 0; }
-        /** 方法说明：保存委托任务的互斥配对关系（测试替身）。 */
+        /** 方法说明：按处理人查询已办任务（测试替身）。 */
+        @Override public synchronized List<TaskInstanceEntity> selectHandledByAssignee(
+                Long assigneeId, Long processDefId, Long beforeId, int limit) {
+            return rows.values().stream()
+                    .filter(t -> assigneeId == null || assigneeId.equals(t.getAssigneeId()))
+                    .filter(t -> t.getStatus() != null && (t.getStatus() == 1 || t.getStatus() == 2 || t.getStatus() == 3 || t.getStatus() == 5))
+                    .filter(t -> processDefId == null || processDefId.equals(t.getProcessDefId()))
+                    .filter(t -> beforeId == null || (t.getId() != null && t.getId() < beforeId))
+                    .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
+                    .limit(limit)
+                    .toList();
+        }
+        /** 方法说明：更新委托任务的互斥配对关系（测试替身）。 */
         @Override public int updateDelegationPeerTaskId(Long taskId, Long peerTaskId) {
             TaskInstanceEntity task = rows.get(taskId);
             if (task == null) return 0;
@@ -2310,6 +2322,22 @@ class RecallServiceTest {
                 }
             }
             return updated;
+        }
+        /** 方法说明：按状态汇总任务数量（测试替身）。 */
+        @Override public List<StatusCountRow> countByStatus() { return List.of(); }
+        /** 方法说明：按处理人统计待办任务数（测试替身）。 */
+        @Override public long countPendingByAssignee(Long assigneeId) {
+            return rows.values().stream()
+                    .filter(t -> Objects.equals(assigneeId, t.getAssigneeId()) && Objects.equals(0, t.getStatus()))
+                    .count();
+        }
+        /** 方法说明：按处理人统计代理待办数（测试替身）。 */
+        @Override public long countDelegatedPendingByAssignee(Long assigneeId) {
+            return rows.values().stream()
+                    .filter(t -> Objects.equals(assigneeId, t.getAssigneeId())
+                            && Objects.equals(0, t.getStatus())
+                            && t.getDelegatorId() != null)
+                    .count();
         }
     }
 

@@ -29,6 +29,7 @@ const ICONS = {
   filter: '<path d="M4 5h16l-6 7v6l-4 2v-8L4 5Z"/>',
   grid: '<path d="M4 4h7v7H4V4Zm9 0h7v7h-7V4ZM4 13h7v7H4v-7Zm9 0h7v7h-7v-7Z"/>',
   layers: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/>',
+  form: '<path d="M6 3h9l4 4v14H6V3Zm8 1v4h4M9 12h7M9 16h5"/>',
 };
 
 export function icon(name, cls = '') {
@@ -145,7 +146,7 @@ export function drawer({ title, subtitle = '', body = '', width = '920px', foote
   };
   const onKey = (event) => { if (event.key === 'Escape') close(); };
   wrap.addEventListener('click', (event) => { if (event.target === wrap) close(); });
-  wrap.querySelector('[data-close]')?.addEventListener('click', close);
+  wrap.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', close));
   root.appendChild(wrap);
   document.addEventListener('keydown', onKey);
   return { close, root: wrap, body: wrap.querySelector('.drawer-body'), footer: wrap.querySelector('.drawer-foot') };

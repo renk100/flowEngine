@@ -1,13 +1,16 @@
 /** 模块说明：实现 Workflow Compiler 的语义检查阶段。 */
 package com.workflow.definition.compiler.pipeline;
 
+import com.workflow.common.enums.AutomaticHandlerMode;
 import com.workflow.common.enums.DesignationType;
 import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.TransitionMode;
 import com.workflow.definition.compiler.DefinitionCompileException;
 import com.workflow.definition.compiler.ast.DefinitionAst;
+import com.workflow.definition.model.AutomaticNodeConfig;
 import com.workflow.definition.model.DesignationRuleConfig;
 import com.workflow.definition.model.ReturnPolicyConfig;
+import com.workflow.runtime.node.AutomaticHandlerRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,6 +70,7 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
             validateEdges(node, keys, input.allowImplicitPassEnd());
             validateReturnPolicy(node, nodeByKey);
             validateDesignations(node, nodeByKey);
+            validateAutomaticConfig(node);
         }
         rejectCycles(input.startNodeKey(), nodeByKey, new HashSet<>(), new HashSet<>());
         // 同步模式：任意路径连续自动节点必须被运行时链深预算覆盖，超限拒绝发布。
@@ -84,7 +88,37 @@ public class SemanticCheckStage implements CompilerStage<NormalizedDefinition, S
                 reachable,
                 input.allowImplicitPassEnd(),
                 input.transitionMode(),
-                input.allowRecallAfterComplete());
+                input.allowRecallAfterComplete(),
+                input.variableMode(),
+                input.declaredVariables(),
+                input.variableDefaults(),
+                input.formBinding());
+    }
+
+    /** 方法说明：校验自动节点（SCRIPT / SERVICE_TASK / TIMER）的 Java SPI / Bean / Class 扩展配置。 */
+    private void validateAutomaticConfig(DefinitionAst.NodeAst node) {
+        AutomaticNodeConfig cfg = node.automaticConfig();
+        if (cfg == null || !cfg.isConfigured()) {
+            return;
+        }
+        if (node.nodeType() != NodeType.SCRIPT
+                && node.nodeType() != NodeType.SERVICE_TASK
+                && node.nodeType() != NodeType.TIMER) {
+            throw new DefinitionCompileException(
+                    "automatic handler config is only supported on SCRIPT/SERVICE_TASK/TIMER nodes at node: " + node.key());
+        }
+        AutomaticHandlerMode mode = cfg.mode();
+        if (mode != AutomaticHandlerMode.AUTO && (cfg.handler() == null || cfg.handler().isBlank())) {
+            throw new DefinitionCompileException(
+                    "automatic.handler is required for mode=" + mode + " at node: " + node.key());
+        }
+        if (mode == AutomaticHandlerMode.CLASS) {
+            try {
+                AutomaticHandlerRegistry.validateClassNameFormat(cfg.handler(), node.key());
+            } catch (IllegalArgumentException invalid) {
+                throw new DefinitionCompileException(invalid.getMessage(), invalid);
+            }
+        }
     }
 
     /** 方法说明：校验连线目标存在性、排他网关唯一无条件线、PASS 出线覆盖性。 */

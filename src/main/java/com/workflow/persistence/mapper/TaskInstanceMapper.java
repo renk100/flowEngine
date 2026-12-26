@@ -223,10 +223,40 @@ public interface TaskInstanceMapper {
     /** 任务按状态分组计数行。 */
     record StatusCountRow(Integer status, long count) { }
 
+    /** 方法说明：按处理人查询已办任务（status IN 1,2,3,5），排除待办与系统作废噪音，支持键集翻页。 */
+    @Select("<script>"
+            + "SELECT id, instance_id, process_def_id, node_id, assignee_id, status, version, delegator_id, delegation_rule_id, delegation_peer_task_id, created_at, finished_at "
+            + "FROM task_instance "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "AND assignee_id=#{assigneeId} "
+            + "AND status IN (1, 2, 3, 5) "
+            + "<if test='processDefId != null'>AND process_def_id=#{processDefId} </if>"
+            + "<if test='beforeId != null'>AND id &lt; #{beforeId} </if>"
+            + "ORDER BY id DESC LIMIT #{limit}"
+            + "</script>")
+    List<TaskInstanceEntity> selectHandledByAssignee(@Param("assigneeId") Long assigneeId,
+                                                     @Param("processDefId") Long processDefId,
+                                                     @Param("beforeId") Long beforeId,
+                                                     @Param("limit") int limit);
+
     /** 方法说明：按租户精确统计各状态任务数量（强制命中覆盖索引，不受列表 LIMIT 截断）。 */
     @Select("SELECT status, COUNT(*) AS count FROM task_instance "
             + "FORCE INDEX (idx_task_tenant_status_id) "
             + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
             + "GROUP BY status")
     List<StatusCountRow> countByStatus();
+
+    /** 方法说明：按租户与处理人精确统计当前待办任务总数（强制命中覆盖索引，零回表，不受列表 LIMIT 截断）。 */
+    @Select("SELECT COUNT(*) FROM task_instance "
+            + "FORCE INDEX (idx_task_tenant_assignee_status_delegator) "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "AND assignee_id=#{assigneeId} AND status=0")
+    long countPendingByAssignee(@Param("assigneeId") Long assigneeId);
+
+    /** 方法说明：按租户与处理人精确统计已落库代理待办数量（强制命中覆盖索引，delegator_id IS NOT NULL 走索引范围定位，零回表）。 */
+    @Select("SELECT COUNT(*) FROM task_instance "
+            + "FORCE INDEX (idx_task_tenant_assignee_status_delegator) "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' "
+            + "AND assignee_id=#{assigneeId} AND status=0 AND delegator_id IS NOT NULL")
+    long countDelegatedPendingByAssignee(@Param("assigneeId") Long assigneeId);
 }

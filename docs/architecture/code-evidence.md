@@ -2,8 +2,9 @@
 
 | 领域 | 入口 |
 | --- | --- |
-| HTTP / 应用服务 | `api/controller`、`instance/WorkflowInstanceService` |
-| 定义 | `definition/compiler/JsonDefinitionCompiler`、`definition/model/CompiledDefinition` |
+| HTTP / 应用服务 | `api/controller`（含 `MyWorkspaceController`、`FormDefinitionController`、`TaskFormController`）、`instance/WorkflowInstanceService` |
+| 定义 / 升级 | `definition/compiler/JsonDefinitionCompiler`、`definition/compiler/VariableUsageAnalyzer`、`definition/model/CompiledDefinition`、`definition/upgrade/*` |
+| 表单建模与提交 | `form/FormDefinitionService`、`form/FormDataService`、`form/FormSubmissionCoordinator`、`form/FormPayloadEvaluator` |
 | 路由 | `resolver/DefaultCommandResolver`、`resolver/AsyncRouteIndex` |
 | Worker / 内核 | `runtime/worker/SerialShardExecutor`、`runtime/kernel/DefaultWorkflowKernel` |
 | 节点语义 | `runtime/node/*`、`runtime/node/DefinitionScopedNodeExecutorRouter` |

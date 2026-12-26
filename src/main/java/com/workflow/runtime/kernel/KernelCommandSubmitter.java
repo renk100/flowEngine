@@ -149,6 +149,13 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     private boolean strictTaskOwnership = false;
     private LongSupplier recallRecordIdGenerator = new AtomicLong(1L)::incrementAndGet;
     private final AtomicLong scopeTransitionSeq = new AtomicLong();
+    /** 表单提交协调器（可选）：分片内执行权限/必填校验、字段级三方合并与变量裁剪投影。 */
+    private volatile com.workflow.form.FormSubmissionCoordinator formSubmissionCoordinator;
+
+    /** 方法说明：注入表单提交协调器（可选）。 */
+    public void setFormSubmissionCoordinator(com.workflow.form.FormSubmissionCoordinator coordinator) {
+        this.formSubmissionCoordinator = coordinator;
+    }
 
     /** 方法说明：注入单跳委托解析器与任务表 Mapper（可选；绑定后启用委托代办与独占委托拦截）。 */
     public void setDelegationResolver(DelegationResolver delegationResolver, TaskInstanceMapper taskInstanceMapper) {
@@ -522,6 +529,26 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                                             CommandContext context, long commandStarted) {
         //Token + NodeState + 命令 + 变量 + 编译制品 + 动态覆盖上下文
         CompiledDefinition compiledDef = resolveCompiledDefinition(instanceId, context.token);
+        // 先保留命令执行前的真实变量基线，避免覆盖后导致 Recall 所需的 FormVariableChange.oldValue 失真
+        Map<String, Object> prePatchVariables = context.commandVariables == null
+                ? Map.of() : new LinkedHashMap<>(context.commandVariables);
+        // B4: 分片串行区内执行表单 patch 权限校验、必填校验、并发三方合并与变量投影
+        com.workflow.form.FormSubmissionCoordinator.StagedSubmission stagedForm =
+                prepareAndReconcileFormPatchInShard(command, instanceId, context, compiledDef);
+        if (stagedForm != null && !stagedForm.projectedVariables().isEmpty()) {
+            // 仅把投影变量写入 extra.variables；ApprovalNodeExecutor / StartNodeExecutor 会基于
+            // command.variables()（即 prePatchVariables）记录真实的 oldValue，并把新值合入下游网关求值。
+            Object existingRaw = command.getExtra().get("variables");
+            Map<String, Object> cmdVars = new LinkedHashMap<>();
+            if (existingRaw instanceof Map<?, ?> m) {
+                m.forEach((k, v) -> cmdVars.put(String.valueOf(k), v));
+            }
+            cmdVars.putAll(stagedForm.projectedVariables());
+            command.getExtra().put("variables", cmdVars);
+            if (!stagedForm.ignoredVariableKeys().isEmpty()) {
+                command.getExtra().put("_ignoredVariableKeys", stagedForm.ignoredVariableKeys());
+            }
+        }
         RuntimeExecutionOverrides overrides = buildExecutionOverrides(
                 command, instanceId, context.token, compiledDef, context.instanceView, false);
         NodeExecutionCommand nodeCommand = new NodeExecutionCommand(
@@ -545,6 +572,45 @@ public class KernelCommandSubmitter implements CommandSubmitter {
         ExecutionToken updatedToken = result.token();
         ChangeSet changeSet = result.changeSet();
         changeSet.setInstanceId(instanceId);
+        if (stagedForm != null) {
+            changeSet.setFormRevisionChange(new com.workflow.changeset.FormRevisionChange(
+                    instanceId, TenantContext.currentOrLegacy(),
+                    stagedForm.formKey(), stagedForm.formVersion(),
+                    stagedForm.revisionId(), stagedForm.baseRevisionId()));
+            // 若本次表单提交补齐了升级留下的 pendingBackfillVars，在同一 ChangeSet 内原子缩减该清单
+            if (context.instanceView != null && !context.instanceView.pendingBackfillVars().isEmpty()) {
+                List<String> remaining = new ArrayList<>();
+                for (String key : context.instanceView.pendingBackfillVars()) {
+                    Object supplied = stagedForm.fullData() == null ? null : stagedForm.fullData().get(key);
+                    boolean isPresent = supplied != null && !(supplied instanceof String s && s.isBlank());
+                    if (!isPresent) {
+                        remaining.add(key);
+                    }
+                }
+                if (remaining.size() < context.instanceView.pendingBackfillVars().size()) {
+                    changeSet.setDefinitionRebindChange(new com.workflow.changeset.InstanceDefinitionRebindChange(
+                            instanceId, context.instanceView.processDefId(),
+                            context.instanceView.definitionVersion(),
+                            context.instanceView.processDefId(),
+                            context.instanceView.definitionVersion(),
+                            remaining));
+                }
+            }
+            // 仅 REJECT（ApprovalNodeExecutor 跳过 applyCommandVariables）需补写 FormVariableChange；
+            // RESUBMIT 已由 StartNodeExecutor 基于 prePatchVariables 写入，避免重复覆盖。
+            if (command.getAction() == ActionType.REJECT) {
+                Map<String, FormVariableChange> existingVarChanges = changeSet.getFormVarChanges();
+                stagedForm.projectedVariables().forEach((k, v) -> {
+                    if (existingVarChanges != null && existingVarChanges.containsKey(k)) {
+                        return;
+                    }
+                    Object oldV = prePatchVariables.get(k);
+                    changeSet.addFormVariableChange(new FormVariableChange(
+                            k, oldV == null ? null : VariableCodec.encode(oldV),
+                            v == null ? null : VariableCodec.encode(v), null));
+                });
+            }
+        }
         //补全 ChangeSet
         postScheduleProcessing(command, instanceId, context, result, changeSet, mode);
         //WAL/MySQL 确认 → LSN
@@ -1212,11 +1278,89 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 && (compiledDef == null || hasConditionalGateway(compiledDef))) {
             reassessPendingGateways(changeSet, instanceId, updatedToken, context.instanceView);
         }
+        // B2 统一边界 2：WAL 提交前对 ChangeSet 的变量变更统一应用 variableMode 过滤与路径裁剪
+        applyVariableScopeFilterIfUsedOnly(command, instanceId, compiledDef, changeSet);
         // 自动链重入已持久化自动节点（如终态复活后再次进入 END）：校准期望版本，防乐观锁冲突
         reconcileAutoNodeStatusVersions(instanceId,
                 context.nodeState == null ? null : context.nodeState.getNodeId(), changeSet);
         // 热路径纯内存构造可撤回操作台账，随同一 WAL / WriteBuffer 原子提交（零额外 DB 查询）
         recordActionRecallFrame(command, instanceId, context, result, changeSet, compiledDef);
+    }
+
+    /** 方法说明：USED_ONLY 模式下在进 WAL 前统一裁剪 ChangeSet 变量变更，避免未引用字段污染 WAL 与 form_variable。 */
+    private void applyVariableScopeFilterIfUsedOnly(Command command,
+                                                    Long instanceId,
+                                                    CompiledDefinition compiledDef,
+                                                    ChangeSet changeSet) {
+        if (compiledDef == null || changeSet == null
+                || compiledDef.variableMode() != com.workflow.common.enums.VariableMode.USED_ONLY
+                || changeSet.getFormVarChanges().isEmpty()) {
+            return;
+        }
+        Map<String, Object> decodedNew = new LinkedHashMap<>();
+        for (var entry : changeSet.getFormVarChanges().entrySet()) {
+            FormVariableChange ch = entry.getValue();
+            decodedNew.put(entry.getKey(), ch.newValue() == null ? null : VariableCodec.decode(ch.newValue()));
+        }
+        var filterResult = com.workflow.runtime.variable.VariableScopeFilter.filter(
+                compiledDef, decodedNew, "command:" + instanceId);
+        Map<String, FormVariableChange> retained = new LinkedHashMap<>();
+        for (var entry : filterResult.kept().entrySet()) {
+            FormVariableChange orig = changeSet.getFormVarChanges().get(entry.getKey());
+            String newEncoded = entry.getValue() == null ? null : VariableCodec.encode(entry.getValue());
+            retained.put(entry.getKey(), new FormVariableChange(
+                    entry.getKey(),
+                    orig == null ? null : orig.oldValue(),
+                    newEncoded,
+                    orig == null ? null : orig.expectedVersion()));
+        }
+        changeSet.replaceFormVariableChanges(retained);
+        if (!filterResult.ignoredKeys().isEmpty() && command != null) {
+            command.getExtra().put("_ignoredVariableKeys", filterResult.ignoredKeys());
+        }
+    }
+
+    /** 方法说明：分片串行区内执行表单权限校验、必填校验与字段级三方合并；无表单或无协调器时返回 null。 */
+    @SuppressWarnings("unchecked")
+    private com.workflow.form.FormSubmissionCoordinator.StagedSubmission prepareAndReconcileFormPatchInShard(
+            Command command, Long instanceId, CommandContext context, CompiledDefinition compiledDef) {
+        com.workflow.form.FormSubmissionCoordinator coordinator = this.formSubmissionCoordinator;
+        if (coordinator == null || compiledDef == null || command == null) {
+            return null;
+        }
+        ActionType action = command.getAction();
+        if (action != ActionType.APPROVE && action != ActionType.REJECT && action != ActionType.RESUBMIT) {
+            return null;
+        }
+        ExecutionGraphNode nodeDef = (context.token != null && compiledDef.graph() != null)
+                ? compiledDef.graph().node(context.token.currentNodeKey()).orElse(null) : null;
+        Object rawPatch = command.getExtra().get("formPatch");
+        Map<String, Object> formPatch = null;
+        if (rawPatch instanceof Map<?, ?> m && !m.isEmpty()) {
+            formPatch = new LinkedHashMap<>();
+            for (var e : m.entrySet()) {
+                formPatch.put(String.valueOf(e.getKey()), e.getValue());
+            }
+        }
+        Long baseRevId = null;
+        Object rawBase = command.getExtra().get("baseRevisionId");
+        if (rawBase instanceof Number num) {
+            baseRevId = num.longValue();
+        } else if (rawBase instanceof String s && !s.isBlank()) {
+            baseRevId = Long.parseLong(s.trim());
+        }
+        String tenantId = TenantContext.currentOrLegacy();
+        List<String> backfill = context.instanceView == null ? List.of() : context.instanceView.pendingBackfillVars();
+        boolean isReject = action == ActionType.REJECT;
+        var staged = coordinator.prepareTaskPatchSubmission(
+                tenantId, instanceId, command.getTaskId(), compiledDef, nodeDef,
+                formPatch, baseRevId, isReject, command.getOperatorId(), backfill);
+        if (staged == null) {
+            return null;
+        }
+        return coordinator.reconcileInShard(
+                tenantId, instanceId, command.getTaskId(), compiledDef, nodeDef,
+                staged, formPatch, command.getOperatorId());
     }
 
     /**
@@ -2419,13 +2563,29 @@ public class KernelCommandSubmitter implements CommandSubmitter {
      */
     private void reassessPendingGateways(ChangeSet changeSet, Long instanceId,
                                          ExecutionToken currentToken, WorkflowInstanceView instanceView) {
+        reassessPendingGateways(changeSet, instanceId, currentToken, instanceView, Map.of());
+    }
+
+    /**
+     * 方法说明：支持传入内存重绑定 Token 覆盖表的网关重评估（供 v1→v2 升级在 WAL 提交前用新版本评估网关）。
+     */
+    private void reassessPendingGateways(ChangeSet changeSet, Long instanceId,
+                                         ExecutionToken currentToken, WorkflowInstanceView instanceView,
+                                         Map<Long, ExecutionToken> tokenOverrides) {
         // 变量帧循环外解析一次，避免候选 Token 逐个重复查库
         Map<String, Object> latestVariables = resolveVariables(instanceId, instanceView, changeSet.getFormVarChanges());
+        Map<Long, ExecutionToken> candidates = new LinkedHashMap<>();
         for (StoredExecutionToken stored : executionTokenRepository.findByInstanceId(instanceId)) {
             ExecutionToken candidate = stored.token();
             if (executionTokenCache != null) {
                 candidate = executionTokenCache.get(candidate.tokenId()).orElse(candidate);
             }
+            candidates.put(candidate.tokenId(), candidate);
+        }
+        if (tokenOverrides != null && !tokenOverrides.isEmpty()) {
+            candidates.putAll(tokenOverrides);
+        }
+        for (ExecutionToken candidate : candidates.values()) {
             if (candidate.tokenId() == currentToken.tokenId()) {
                 continue;
             }
@@ -2459,8 +2619,21 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                     gwResult.changeSet().setInstanceStatusChange(null);
                 }
                 changeSet.merge(gwResult.changeSet());
-                addTokenSnapshots(changeSet, gwResult.token(), gwResult.parentToken(),
-                        gwResult.forkedTokens(), null);
+                if (tokenOverrides != null && !tokenOverrides.isEmpty()) {
+                    // 升级场景下同一 Token 已含重绑定快照，使用 replace 避免同 LSN 双快照导致重放丢新态
+                    if (gwResult.token() != null) {
+                        changeSet.replaceTokenSnapshot(gwResult.token());
+                    }
+                    if (gwResult.parentToken() != null) {
+                        changeSet.replaceTokenSnapshot(gwResult.parentToken());
+                    }
+                    if (gwResult.forkedTokens() != null) {
+                        gwResult.forkedTokens().forEach(changeSet::replaceTokenSnapshot);
+                    }
+                } else {
+                    addTokenSnapshots(changeSet, gwResult.token(), gwResult.parentToken(),
+                            gwResult.forkedTokens(), null);
+                }
             } catch (Exception error) {
                 // 变量变更已随本次命令落库，网关未重新评估不影响审批本身；WARN 便于诊断
                 log.warn("审批变量变更后重新评估网关失败，变量已提交但网关保持原状 "
@@ -2660,23 +2833,47 @@ public class KernelCommandSubmitter implements CommandSubmitter {
      * 首个命令不因最终一致窗口拿不到定义绑定/嵌套深度。
      */
     private WorkflowInstanceView resolveInstanceViewForSubProcess(Long instanceId, WorkflowInstanceView instanceView) {
-        if (instanceView != null) {
-            return instanceView;
-        }
-        if (pendingChangeStore != null) {
-            for (ChangeSet pending : pendingChangeStore.getAll(instanceId)) {
+        WorkflowInstanceView base = instanceView;
+        List<ChangeSet> pendingList = pendingChangeStore == null ? List.of() : pendingChangeStore.getAll(instanceId);
+        if (base == null) {
+            for (ChangeSet pending : pendingList) {
                 InstanceStartChange start = pending.getInstanceStartChange();
                 if (start != null) {
-                    return new WorkflowInstanceView(
+                    base = new WorkflowInstanceView(
                             instanceId, start.processDefId(), start.definitionVersion(),
                             start.rootTokenId(), "RUNNING", start.startedBy(), start.variables(),
                             start.startedAt(), null, start.parentProcessInstanceId(),
-                            start.parentActivityId(), start.subProcessDepth());
+                            start.parentActivityId(), start.subProcessDepth(),
+                            start.businessKey(), start.summaryTitle());
+                    break;
                 }
             }
         }
-        return workflowInstanceRepository == null ? null
-                : workflowInstanceRepository.findById(instanceId).orElse(null);
+        if (base == null) {
+            base = workflowInstanceRepository == null ? null
+                    : workflowInstanceRepository.findById(instanceId).orElse(null);
+        }
+        if (base == null || pendingList.isEmpty()) {
+            return base;
+        }
+        // 叠加尚未落库的最新定义重绑定/待补充变量变更，确保刷盘窗口内读到最新版本与清单
+        com.workflow.changeset.InstanceDefinitionRebindChange rebind = null;
+        for (int i = pendingList.size() - 1; i >= 0; i--) {
+            if (pendingList.get(i).getDefinitionRebindChange() != null) {
+                rebind = pendingList.get(i).getDefinitionRebindChange();
+                break;
+            }
+        }
+        if (rebind == null) {
+            return base;
+        }
+        Long defId = rebind.newProcessDefId() != null ? rebind.newProcessDefId() : base.processDefId();
+        int defVer = rebind.newProcessDefId() != null ? rebind.newVersion() : base.definitionVersion();
+        return new WorkflowInstanceView(
+                base.instanceId(), defId, defVer, base.rootTokenId(), base.status(),
+                base.startedBy(), base.variables(), base.startedAt(), base.finishedAt(),
+                base.parentProcessInstanceId(), base.parentActivityId(), base.subProcessDepth(),
+                base.businessKey(), base.summaryTitle(), base.ignoredVariableKeys(), rebind.pendingBackfillVars());
     }
 
     /**
@@ -2865,7 +3062,8 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 : (command.getOperatorId() == null ? 0L : command.getOperatorId());
         String beforeTokenState = context.token.tokenState().name();
 
-        // 以 ACTIVE 状态写入可撤回台账，随同一 WAL 确认后由内存索引发布
+        // 以 ACTIVE 状态写入可撤回台账，随同一 WAL 确认后由内存索引发布（同步记录表单修订前后指针）
+        com.workflow.changeset.FormRevisionChange formRev = changeSet.getFormRevisionChange();
         changeSet.addActionRecallRecord(new ActionRecallRecord(
                 recallRecordIdGenerator.getAsLong(),
                 instanceId,
@@ -2891,7 +3089,9 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 hasIrreversibleSideEffect,
                 "ACTIVE",
                 0L,
-                LocalDateTime.now()));
+                LocalDateTime.now(),
+                formRev == null ? null : formRev.previousRevisionId(),
+                formRev == null ? null : formRev.revisionId()));
     }
 
     /** 方法说明：判断流转轨迹的起点或终点是否涉及不可逆自动节点（服务任务、脚本、定时器）。 */
@@ -3190,7 +3390,14 @@ public class KernelCommandSubmitter implements CommandSubmitter {
     /** 方法说明：从 PendingChangeStore 或实例仓库解析流程定义 ID，供待办 Feed 索引使用。 */
     private Long resolveProcessDefIdForTask(long instanceId) {
         if (pendingChangeStore != null) {
-            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+            List<ChangeSet> pending = pendingChangeStore.getAll(instanceId);
+            for (int i = pending.size() - 1; i >= 0; i--) {
+                var rebind = pending.get(i).getDefinitionRebindChange();
+                if (rebind != null && rebind.newProcessDefId() != null) {
+                    return rebind.newProcessDefId();
+                }
+            }
+            for (ChangeSet cs : pending) {
                 if (cs.getInstanceStartChange() != null) {
                     return cs.getInstanceStartChange().processDefId();
                 }
@@ -3379,6 +3586,125 @@ public class KernelCommandSubmitter implements CommandSubmitter {
                 pendingTaskFeed.register(restored.taskId(), instanceId, restored.nodeId(), restored.assigneeId());
             }
         }
+        return lsn;
+    }
+
+    /** 方法说明：汇总实例全部 Token 快照（DB ∪ L1 缓存 ∪ PendingChangeStore），供版本升级兼容性预检与重绑定使用。 */
+    public List<ExecutionToken> loadTokensForUpgrade(long instanceId) {
+        Map<Long, ExecutionToken> merged = new LinkedHashMap<>();
+        if (executionTokenRepository != null) {
+            for (StoredExecutionToken stored : executionTokenRepository.findByInstanceId(instanceId)) {
+                merged.put(stored.token().tokenId(), stored.token());
+            }
+        }
+        if (executionTokenCache != null) {
+            for (Long tokenId : new ArrayList<>(merged.keySet())) {
+                executionTokenCache.get(tokenId).ifPresent(cached -> merged.put(cached.tokenId(), cached));
+            }
+            executionTokenCache.get(instanceId).ifPresent(cached -> merged.putIfAbsent(cached.tokenId(), cached));
+        }
+        if (pendingChangeStore != null) {
+            for (ChangeSet cs : pendingChangeStore.getAll(instanceId)) {
+                for (ExecutionToken snap : cs.getTokenSnapshots()) {
+                    merged.put(snap.tokenId(), snap);
+                }
+            }
+        }
+        return List.copyOf(merged.values());
+    }
+
+    /**
+     * 方法说明：提交定义版本升级 ChangeSet（含可选网关重评估、WAL fsync、L1/PendingChangeStore/WriteBuffer 发布）。
+     *
+     * <p>必须在目标实例的分片单写者内调用（通过 {@link #executeInInstanceShard}）。</p>
+     */
+    public long commitAndPublishUpgrade(long instanceId,
+                                        String commandId,
+                                        ChangeSet changeSet,
+                                        List<ExecutionToken> reboundTokens,
+                                        WorkflowInstanceView upgradedView,
+                                        boolean triggerGatewayReassess) {
+        long startedNanos = System.nanoTime();
+        changeSet.setInstanceId(instanceId);
+        // ① 网关重评估必须在 WAL 提交前完成，使回填变量与推进的网关节点同属一个原子 ChangeSet
+        if (triggerGatewayReassess && !changeSet.getFormVarChanges().isEmpty() && !reboundTokens.isEmpty()) {
+            Map<Long, ExecutionToken> reboundById = new LinkedHashMap<>();
+            for (ExecutionToken rt : reboundTokens) {
+                reboundById.put(rt.tokenId(), rt);
+            }
+            // 传入合成占位 Token ID，避免跳过当前本身就停在条件网关上等待变量回填的活动 Token
+            ExecutionToken sentinel = ExecutionToken.root(Long.MAX_VALUE,
+                    reboundTokens.getFirst().currentNodeKey(),
+                    upgradedView == null ? null : upgradedView.processDefId(),
+                    upgradedView == null ? 0 : upgradedView.definitionVersion());
+            reassessPendingGateways(changeSet, instanceId, sentinel, upgradedView, reboundById);
+        }
+        ExecutionToken primary = reboundTokens.stream()
+                .filter(t -> t.tokenState() == TokenState.ACTIVE || t.tokenState() == TokenState.WAITING)
+                .findFirst()
+                .orElse(reboundTokens.isEmpty() ? null : reboundTokens.getFirst());
+
+        CommandContext dummyCtx = new CommandContext(upgradedView, primary);
+        Command dummyCmd = new Command();
+        dummyCmd.setInstanceId(instanceId);
+        dummyCmd.setAction(ActionType.APPROVE);
+        dummyCmd.setCommandId(commandId);
+        long lsn = commitChangeSet(dummyCmd, instanceId, dummyCtx, changeSet, startedNanos);
+
+        if (!changeSet.getFormVarChanges().isEmpty()) {
+            formVariablePresenceCache.put(instanceId, Boolean.TRUE);
+        }
+        boolean executionPersistenceDeferred = dummyCtx.durablePipelineSubmitted || (walDispatcher != null
+                && writeBuffer != null
+                && executionTokenCache != null);
+        if (!executionPersistenceDeferred && executionTokenRepository != null) {
+            for (ExecutionToken snap : changeSet.getTokenSnapshots()) {
+                persistFork(instanceId, lsn, snap);
+            }
+        }
+        // 先更新 L1 Token 缓存与 PendingChangeStore，再投递 WriteBuffer，防止高速刷盘先 evict 导致旧值回退
+        if (executionTokenCache != null) {
+            for (ExecutionToken snap : changeSet.getTokenSnapshots()) {
+                executionTokenCache.put(snap);
+            }
+            if (primary != null) {
+                executionTokenCache.put(instanceId, primary);
+            }
+        }
+        if (pendingChangeStore != null) {
+            pendingChangeStore.update(instanceId, changeSet);
+        }
+        if (!dummyCtx.durablePipelineSubmitted && writeBuffer != null) {
+            WriteBuffer.OfferResult offerResult = writeBuffer.offer(changeSet);
+            if (offerResult == WriteBuffer.OfferResult.REJECTED_FULL) {
+                log.warn("定义升级 WriteBuffer 队列已满，ChangeSet 保留在 WAL 等待恢复重放 instanceId={} lsn={}",
+                        instanceId, lsn);
+            }
+        }
+        // 网关重评估若创建了新审批任务，同步登记路由索引与待办 Feed
+        if (!changeSet.getNewTasks().isEmpty()) {
+            long fallbackTokenId = primary == null ? instanceId : primary.tokenId();
+            Map<Long, Long> tokenIdByNodeId = new HashMap<>();
+            for (ExecutionToken snap : changeSet.getTokenSnapshots()) {
+                tokenIdByNodeId.put(nodeIdFor(snap.tokenId(), snap.currentNodeKey()), snap.tokenId());
+            }
+            for (NewTask nt : changeSet.getNewTasks()) {
+                long ownerTokenId = tokenIdByNodeId.getOrDefault(nt.nodeId(), fallbackTokenId);
+                if (routeIndex != null) {
+                    routeIndex.putTaskRoute(nt.id(), new RouteInfo(instanceId, nt.nodeId(), ownerTokenId));
+                    routeIndex.putActiveNode(instanceId, nt.nodeId());
+                }
+                if (pendingTaskFeed != null) {
+                    pendingTaskFeed.register(nt.id(), instanceId, nt.nodeId(), nt.assigneeId());
+                }
+            }
+        }
+        log.info("实例定义升级 WAL 提交完成 instanceId={} commandId={} lsn={} rebind={} backfilledVars={}",
+                instanceId, commandId, lsn,
+                changeSet.getDefinitionRebindChange() == null ? "none"
+                        : changeSet.getDefinitionRebindChange().oldVersion() + "->"
+                                + changeSet.getDefinitionRebindChange().newVersion(),
+                changeSet.getFormVarChanges().keySet());
         return lsn;
     }
 }

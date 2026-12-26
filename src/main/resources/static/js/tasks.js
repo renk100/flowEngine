@@ -388,7 +388,8 @@ export async function openTask(taskOrId, { push = true, instanceId = null } = {}
     const parent = await safeGet('/api/v1/instances/' + task.instanceId + '/parent');
     const parentDef = parent?.processDefId ? await loadDefinition(parent.processDefId).catch(() => null) : null;
     const actionContext = Number(task.status) === 0 ? await getTaskActionContext(task.id) : null;
-    return renderTaskDrawer(task, instance, definition, parentDef, actionContext);
+    const taskFormView = await safeGet('/api/v1/tasks/' + task.id + '/form', null);
+    return renderTaskDrawer(task, instance, definition, parentDef, actionContext, taskFormView);
   } catch (error) {
     fail(error);
     return null;
@@ -399,7 +400,7 @@ function actionButton(action, label, cls = '') {
   return `<button class="btn ${cls}" data-task-action="${action}">${label}</button>`;
 }
 
-function renderTaskDrawer(task, instance, definition, parentDef, actionContext = null) {
+function renderTaskDrawer(task, instance, definition, parentDef, actionContext = null, taskFormView = null) {
   const pending = Number(task.status) === 0;
   const isStartReturnTask = Boolean(actionContext?.isStartReturnTask);
   const returnPolicy = actionContext?.returnPolicy || { mode: 'SEQUENTIAL', fixedTargetNodeKey: '', assigneeMode: 'CONFIGURED_ASSIGNEES' };
@@ -555,6 +556,7 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
       </section>
       ${task.delegated ? `<div class="delegation-tip">${icon('delegate')}<span>当前任务为<strong>委托代办</strong>：你正在代理用户 <strong>${esc(task.delegatedFromUserId)}</strong> 处理${task.delegationRuleId ? `（命中规则 #${esc(task.delegationRuleId)}）` : ''}，操作记录将同时保留你与被代理人身份。</span></div>` : ''}
       ${task.lockedByExclusiveDelegation ? `<div class="delegation-tip warn">${icon('delegate')}<span>该任务已<strong>独占委托</strong>给用户 <strong>${esc(task.exclusiveDelegateUserId)}</strong>，生效期间原审批人本人不可执行审批操作。</span></div>` : ''}
+      ${taskFormView?.hasForm ? `<section class="card" style="padding:14px;"><h4 style="margin:0 0 10px;">业务表单（${esc(taskFormView.formKey)} v${esc(taskFormView.formVersion)}）</h4><div id="task-drawer-form-mount"></div></section>` : ''}
       ${actionSectionHtml}
     </div>`;
 
@@ -566,6 +568,15 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
     onClose: () => clearTaskIdFromHash(),
   });
   const root = drawerRef.body;
+  let taskFormRenderer = null;
+  if (taskFormView?.hasForm && taskFormView?.schema) {
+    const mountEl = root.querySelector('#task-drawer-form-mount');
+    if (mountEl) {
+      import('./form-renderer.js').then((mod) => {
+        taskFormRenderer = mod.mountFormRenderer(mountEl, taskFormView, { readOnly: !pending });
+      }).catch((err) => console.warn('mount form renderer failed', err));
+    }
+  }
   root.querySelectorAll('[data-open-instance]').forEach((el) => el.addEventListener('click', () => {
     drawerRef.close();
     navigate('instances', { instanceId: el.dataset.openInstance });
@@ -583,7 +594,7 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
       actionButtons.forEach((btn) => { btn.disabled = true; });
       el.textContent = '处理中…';
       try {
-        await executeTaskAction(action, task, root, { designations, returnPolicy });
+        await executeTaskAction(action, task, root, { designations, returnPolicy, formRenderer: taskFormRenderer, baseRevisionId: taskFormView?.currentRevisionId });
       } catch (error) {
         fail(error);
         el.innerHTML = prevHtml;
@@ -610,7 +621,7 @@ function renderTaskDrawer(task, instance, definition, parentDef, actionContext =
     actionButtons.forEach((btn) => { btn.disabled = true; });
     el.textContent = '处理中…';
     try {
-      await executeTaskAction(action, task, root, { returnPolicy });
+      await executeTaskAction(action, task, root, { returnPolicy, formRenderer: taskFormRenderer, baseRevisionId: taskFormView?.currentRevisionId });
     } catch (error) {
       fail(error);
       el.innerHTML = prevHtml;
@@ -749,6 +760,15 @@ async function executeTaskAction(action, task, root, ctx = {}) {
   const position = root.querySelector('#task-position')?.value || 'AFTER';
   const rejectPolicy = root.querySelector('#task-reject-policy')?.value || 'TERMINATE';
   if (action === 'approve') {
+    let formExtra = {};
+    if (ctx.formRenderer) {
+      const check = ctx.formRenderer.validate(false);
+      if (!check.valid) throw new Error(check.message);
+      const patch = ctx.formRenderer.getPatch();
+      if (Object.keys(patch).length) {
+        formExtra = { formPatch: patch, ...(ctx.baseRevisionId ? { baseRevisionId: ctx.baseRevisionId } : {}) };
+      }
+    }
     const raw = root.querySelector('#task-variables')?.value.trim();
     const variables = raw ? safeJsonParse(raw) : {};
     if (raw && variables === null) throw new Error('变量不是合法 JSON');
@@ -758,9 +778,19 @@ async function executeTaskAction(action, task, root, ctx = {}) {
       opinion,
       ...(raw ? { variables } : {}),
       ...(designations ? { designations } : {}),
+      ...formExtra,
     });
     success('已通过');
   } else if (action === 'resubmit') {
+    let formExtra = {};
+    if (ctx.formRenderer) {
+      const check = ctx.formRenderer.validate(false);
+      if (!check.valid) throw new Error(check.message);
+      const patch = ctx.formRenderer.getPatch();
+      if (Object.keys(patch).length) {
+        formExtra = { formPatch: patch, ...(ctx.baseRevisionId ? { baseRevisionId: ctx.baseRevisionId } : {}) };
+      }
+    }
     const raw = root.querySelector('#task-variables')?.value.trim();
     const variables = raw ? safeJsonParse(raw) : {};
     if (raw && variables === null) throw new Error('变量不是合法 JSON');
@@ -768,10 +798,20 @@ async function executeTaskAction(action, task, root, ctx = {}) {
       commandId: commandId('resubmit'),
       opinion,
       ...(raw ? { variables } : {}),
+      ...formExtra,
     });
     success('已重新提交');
   } else if (action === 'reject') {
-    await post('/api/v1/tasks/' + task.id + '/reject', { commandId: commandId('reject'), opinion });
+    let formExtra = {};
+    if (ctx.formRenderer) {
+      const check = ctx.formRenderer.validate(true);
+      if (!check.valid) throw new Error(check.message);
+      const patch = ctx.formRenderer.getPatch();
+      if (Object.keys(patch).length) {
+        formExtra = { formPatch: patch, ...(ctx.baseRevisionId ? { baseRevisionId: ctx.baseRevisionId } : {}) };
+      }
+    }
+    await post('/api/v1/tasks/' + task.id + '/reject', { commandId: commandId('reject'), opinion, ...formExtra });
     success('已驳回');
   } else if (action === 'transfer') {
     if (!targetUser) throw new Error('请输入转办目标人员 ID');

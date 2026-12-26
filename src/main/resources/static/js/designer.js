@@ -22,6 +22,7 @@ let doc = null;
 let defId = null;
 let selected = null; // {type:'node'|'edge', id}
 let subKeySearchQuery = '';
+let automaticCatalog = { handlers: [], classLoadingEnabled: false, allowedClassPackages: [] };
 let mode = 'select';
 let zoom = 1;
 let pan = { x: 0, y: 0 };
@@ -56,6 +57,18 @@ export async function render(params = {}) {
   view.innerHTML = '<div class="loading"><span class="spinner"></span>加载设计器…</div>';
   try {
     const defs = await loadDefinitions();
+    try {
+      const cat = await get('/api/v1/automatic-handlers');
+      if (cat && typeof cat === 'object') {
+        automaticCatalog = {
+          handlers: Array.isArray(cat.handlers) ? cat.handlers : [],
+          classLoadingEnabled: Boolean(cat.classLoadingEnabled),
+          allowedClassPackages: Array.isArray(cat.allowedClassPackages) ? cat.allowedClassPackages : [],
+        };
+      }
+    } catch {
+      automaticCatalog = { handlers: [], classLoadingEnabled: false, allowedClassPackages: [] };
+    }
     if (params.draft === 'import') {
       const draft = safeJsonParse(localStorage.getItem('flow.importDraft') || 'null');
       localStorage.removeItem('flow.importDraft');
@@ -290,6 +303,13 @@ function snapshot() {
   return JSON.stringify({
     keyName: doc.keyName, name: doc.name, version: doc.version, transitionMode: doc.transitionMode,
     allowImplicitPassEnd: doc.allowImplicitPassEnd, allowRecallAfterComplete: doc.allowRecallAfterComplete,
+    variableMode: doc.variableMode || 'LENIENT',
+    declaredVariables: doc.declaredVariables || [],
+    variableDefaults: doc.variableDefaults || {},
+    startFormKey: doc.startFormKey || '',
+    startFormVersion: doc.startFormVersion ?? null,
+    titleTemplate: doc.titleTemplate || '',
+    approvalLayout: doc.approvalLayout || 'SPLIT',
     startNodeKey: doc.startNodeKey, processDefId: doc.processDefId, nodes: doc.nodes, edges: doc.edges,
   });
 }
@@ -512,6 +532,16 @@ function renderProcessInspector() {
         <option value="false" ${!doc.allowRecallAfterComplete ? 'selected' : ''}>关闭 · Root 终态不可撤回复活</option>
         <option value="true" ${doc.allowRecallAfterComplete ? 'selected' : ''}>开启 · 允许末尾动作撤回复活</option>
       </select></label>
+      <label class="field"><span>变量保留模式</span><select data-prop="variableMode">
+        <option value="LENIENT" ${(doc.variableMode || 'LENIENT') === 'LENIENT' ? 'selected' : ''}>LENIENT · 兼容保留全部变量</option>
+        <option value="USED_ONLY" ${doc.variableMode === 'USED_ONLY' ? 'selected' : ''}>USED_ONLY · 仅保留引用/声明字段</option>
+      </select></label>
+      <label class="field"><span>绑定发起表单 Key <em>可选</em></span><input data-prop="startFormKey" value="${esc(doc.startFormKey || '')}" placeholder="如 expense_claim"></label>
+      <label class="field"><span>摘要标题模板 <em>可选</em></span><input data-prop="titleTemplate" value="${esc(doc.titleTemplate || '')}" placeholder="{{applicant}} 的报销单 {{total}}"></label>
+      <label class="field"><span>默认审批布局</span><select data-prop="approvalLayout">
+        <option value="SPLIT" ${(doc.approvalLayout || 'SPLIT') === 'SPLIT' ? 'selected' : ''}>SPLIT · 左右分栏</option>
+        <option value="STACK" ${doc.approvalLayout === 'STACK' ? 'selected' : ''}>STACK · 上下分栏</option>
+      </select></label>
     </div>
     <div class="inspector-actions"><button class="btn ghost" data-action="validate">${icon('check')}校验流程</button><button class="btn ghost" data-action="json">${icon('eye')}查看 JSON</button></div>
   </div>`;
@@ -533,6 +563,7 @@ function renderNodeInspector(node) {
     ${node.type === 'APPROVAL' ? renderApprovalFields(node) : ''}
     ${node.type === 'SUBPROCESS' ? renderSubprocessFields(node) : ''}
     ${node.type === 'MULTI_INSTANCE' ? renderMultiFields(node) : ''}
+    ${(node.type === 'SCRIPT' || node.type === 'SERVICE_TASK' || node.type === 'TIMER') ? renderAutomaticFields(node) : ''}
     ${node.type === 'JOIN_GATEWAY' ? `<div class="inspector-section sub"><h4>汇聚配置</h4>
       <label class="field"><span>汇聚模式</span><select data-prop="joinMode">
         <option value="WAIT_ALL" ${node.joinMode !== 'DROP_TERMINATED' ? 'selected' : ''}>WAIT_ALL · 等待全部分支</option>
@@ -581,8 +612,30 @@ function renderApprovalFields(node) {
       </div>` : '<p class="hint">未启用时审批节点不会生成定时任务。</p>'}
     </div>
   </div>
+  ${renderNodeFormFields(node)}
   ${renderReturnPolicyFields(node)}
   ${renderDesignationFields(node)}`;
+}
+
+function renderNodeFormFields(node) {
+  const form = node.form || { formKey: '', formVersion: null, defaultAccess: 'READONLY', validateOnReject: false, fieldPermissions: {} };
+  const permText = form._permRaw !== undefined
+    ? form._permRaw
+    : (form.fieldPermissions && Object.keys(form.fieldPermissions).length ? JSON.stringify(form.fieldPermissions, null, 2) : '');
+  return `<div class="inspector-section sub"><h4>表单字段权限 <em>可选</em></h4>
+    <div class="form-grid">
+      <label class="field span-2"><span>默认字段权限</span><select data-prop="form.defaultAccess">
+        <option value="READONLY" ${form.defaultAccess !== 'EDITABLE' && form.defaultAccess !== 'HIDDEN' ? 'selected' : ''}>READONLY · 默认只读（安全默认）</option>
+        <option value="EDITABLE" ${form.defaultAccess === 'EDITABLE' ? 'selected' : ''}>EDITABLE · 默认可编辑</option>
+        <option value="HIDDEN" ${form.defaultAccess === 'HIDDEN' ? 'selected' : ''}>HIDDEN · 默认隐藏（服务端剥离）</option>
+      </select></label>
+      <label class="check-row span-2"><input type="checkbox" data-prop="form.validateOnReject" ${form.validateOnReject ? 'checked' : ''}><span>驳回时仍校验必填字段（默认跳过）</span></label>
+      <label class="field span-2"><span>字段覆盖矩阵 JSON <em>可选</em></span>
+        <textarea data-prop="form.fieldPermissionsText" rows="3" placeholder='{"amount":{"access":"EDITABLE","required":true},"secret":{"access":"HIDDEN"}}'>${esc(permText)}</textarea>
+        <small>支持按字段 key 覆盖 access（EDITABLE/READONLY/HIDDEN）和 required。</small>
+      </label>
+    </div>
+  </div>`;
 }
 
 function renderReturnPolicyFields(node) {
@@ -811,6 +864,62 @@ function renderMultiFields(node) {
     <label class="field"><span>目标节点 Key（每行一个）</span><textarea data-prop="multiInstanceTargetsText" rows="4">${esc((node.multiInstanceTargets || []).join('\n'))}</textarea>
       <small>填写本流程图内的节点 Key，为每个目标创建 MULTI_INSTANCE 子 Token；调用外部流程请使用「子流程」节点。</small></label>
   </div>`;
+}
+
+function renderAutomaticFields(node) {
+  const auto = node.automatic || { mode: 'AUTO', handler: '', params: {} };
+  const modeVal = (auto.mode || 'AUTO').toUpperCase();
+  const handlerVal = auto.handler || '';
+  const paramsText = auto._paramsRaw !== undefined
+    ? auto._paramsRaw
+    : (auto.params && Object.keys(auto.params).length ? JSON.stringify(auto.params, null, 2) : '');
+  const candidates = (automaticCatalog.handlers || []).filter((h) => {
+    const typeOk = !Array.isArray(h.supportedNodeTypes) || !h.supportedNodeTypes.length
+      || h.supportedNodeTypes.includes(node.type);
+    if (!typeOk) return false;
+    if (modeVal === 'BEAN') return h.source === 'BEAN';
+    if (modeVal === 'SPI') return h.source === 'SPI';
+    if (modeVal === 'AUTO') return true;
+    return false;
+  });
+  const classHint = automaticCatalog.classLoadingEnabled
+    ? `允许的包前缀：${automaticCatalog.allowedClassPackages.join(', ')}`
+    : '当前服务未配置 workflow.automatic.allowed-class-packages（CLASS 反射加载默认关闭）';
+  const placeholder = modeVal === 'CLASS'
+    ? '例如 com.company.workflow.DiscountJavaTaskHandler'
+    : modeVal === 'SPI'
+      ? '例如 riskCheckSpi（META-INF/services 注册名）'
+      : modeVal === 'BEAN'
+        ? '例如 calcDiscountHandler（Spring Bean 名）'
+        : `留空则按节点 Key（${node.key}）匹配，或填 Bean / SPI 名`;
+  return `<div class="inspector-section sub"><h4>Java 处理器（SPI / Bean / 自定义 Class）</h4>
+    <div class="form-grid single">
+      <label class="field"><span>绑定模式</span><select data-prop="automatic.mode">
+        <option value="AUTO" ${modeVal === 'AUTO' ? 'selected' : ''}>AUTO · 自动匹配（Bean → SPI → 节点 Key）</option>
+        <option value="BEAN" ${modeVal === 'BEAN' ? 'selected' : ''}>BEAN · Spring Bean 对象</option>
+        <option value="SPI" ${modeVal === 'SPI' ? 'selected' : ''}>SPI · Java ServiceLoader SPI</option>
+        <option value="CLASS" ${modeVal === 'CLASS' ? 'selected' : ''}>CLASS · 自定义 Java 类全限定名</option>
+      </select></label>
+      ${modeVal !== 'CLASS' ? `<label class="field"><span>快速选择已注册处理器 <em>${candidates.length} 个可用</em></span>
+        <select data-prop="automatic.pick">
+          <option value="">— 选择已注册 Bean / SPI 填入下方 —</option>
+          ${candidates.map((h) => `<option value="${esc(h.name)}" ${h.name === handlerVal ? 'selected' : ''}>[${esc(h.source)}/${esc(h.interfaceType === 'JAVA_TASK' ? '业务SPI' : '底层SPI')}] ${esc(h.name)}${h.description ? ` · ${esc(h.description)}` : ''}</option>`).join('')}
+        </select></label>` : ''}
+      <label class="field"><span>${modeVal === 'CLASS' ? 'Java 类全限定名 *' : (modeVal === 'AUTO' ? '处理器名称（Bean / SPI）' : '处理器名称 *')}</span>
+        <input data-prop="automatic.handler" value="${esc(handlerVal)}" placeholder="${esc(placeholder)}">
+        <small>${esc(modeVal === 'CLASS' ? classHint : '实现 JavaTaskHandler（推荐）或 AutomaticNodeHandler；未匹配时运行时 fail-closed 拒绝')}</small>
+      </label>
+      <label class="field"><span>静态参数 params（JSON 对象）<em>可选</em></span>
+        <textarea data-prop="automatic.paramsText" rows="4" placeholder='{"rate": 0.85, "target": "vip"}'>${esc(paramsText)}</textarea>
+        <small>以只读 Map 传入 JavaTaskContext.params()，同一 Java 类可在多节点复用</small>
+      </label>
+      <label class="field"><span>读取变量 reads（逗号分隔）<em>USED_ONLY</em></span>
+        <input data-prop="automatic.readsText" value="${esc((auto.reads || []).join(', '))}" placeholder="amount, dept.code">
+      </label>
+      <label class="field"><span>写入变量 writes（逗号分隔）<em>USED_ONLY / 防冲突</em></span>
+        <input data-prop="automatic.writesText" value="${esc((auto.writes || []).join(', '))}" placeholder="riskScore">
+      </label>
+    </div></div>`;
 }
 
 function renderEdgeInspector(edge) {
@@ -1052,6 +1161,65 @@ function applyInspectorField(target, { rerender = true } = {}) {
       node.writebackVariables = target.value.split('\n').map((v) => v.trim()).filter(Boolean);
     } else if (prop === 'multiInstanceTargetsText') {
       node.multiInstanceTargets = target.value.split('\n').map((v) => v.trim()).filter(Boolean);
+    } else if (prop === 'automatic.mode') {
+      if (!node.automatic) node.automatic = { mode: 'AUTO', handler: '', params: {} };
+      node.automatic.mode = target.value || 'AUTO';
+    } else if (prop === 'automatic.pick') {
+      if (target.value) {
+        if (!node.automatic) node.automatic = { mode: 'AUTO', handler: '', params: {} };
+        node.automatic.handler = target.value;
+      }
+    } else if (prop === 'automatic.handler') {
+      if (!node.automatic) node.automatic = { mode: 'AUTO', handler: '', params: {} };
+      node.automatic.handler = target.value.trim();
+    } else if (prop === 'automatic.readsText' || prop === 'automatic.writesText') {
+      if (!node.automatic) node.automatic = { mode: 'AUTO', handler: '', params: {}, reads: [], writes: [] };
+      const field = prop === 'automatic.readsText' ? 'reads' : 'writes';
+      node.automatic[field] = target.value.split(/[,;\s]+/).map((v) => v.trim()).filter(Boolean);
+    } else if (prop === 'form.defaultAccess') {
+      if (!node.form) node.form = { formKey: '', formVersion: null, defaultAccess: 'READONLY', validateOnReject: false, fieldPermissions: {} };
+      node.form.defaultAccess = target.value || 'READONLY';
+    } else if (prop === 'form.validateOnReject') {
+      if (!node.form) node.form = { formKey: '', formVersion: null, defaultAccess: 'READONLY', validateOnReject: false, fieldPermissions: {} };
+      node.form.validateOnReject = Boolean(target.checked);
+    } else if (prop === 'form.fieldPermissionsText') {
+      if (!node.form) node.form = { formKey: '', formVersion: null, defaultAccess: 'READONLY', validateOnReject: false, fieldPermissions: {} };
+      const raw = target.value.trim();
+      if (!raw) {
+        node.form.fieldPermissions = {};
+        delete node.form._permRaw;
+      } else {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            node.form.fieldPermissions = parsed;
+            delete node.form._permRaw;
+          } else {
+            node.form._permRaw = target.value;
+          }
+        } catch {
+          node.form._permRaw = target.value;
+        }
+      }
+    } else if (prop === 'automatic.paramsText') {
+      if (!node.automatic) node.automatic = { mode: 'AUTO', handler: '', params: {} };
+      const raw = target.value.trim();
+      if (!raw) {
+        node.automatic.params = {};
+        delete node.automatic._paramsRaw;
+      } else {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            node.automatic.params = parsed;
+            delete node.automatic._paramsRaw;
+          } else {
+            node.automatic._paramsRaw = target.value;
+          }
+        } catch {
+          node.automatic._paramsRaw = target.value;
+        }
+      }
     } else if (prop === 'subMode') {
       node.subMode = target.value;
       node.subProcessStartNodeKey = '';
@@ -1495,6 +1663,9 @@ function validate() {
       if (node.timeout?.afterSeconds !== undefined && Number(node.timeout.afterSeconds) <= 0) {
         errors.push({ message: `超时秒数必须大于 0：${node.key}`, nodeKey: node.key });
       }
+      if (node.form?._permRaw !== undefined) {
+        errors.push({ message: `审批节点 ${node.key} 的表单字段覆盖矩阵必须是合法 JSON 对象`, nodeKey: node.key });
+      }
     }
     if (node.type === 'SUBPROCESS') {
       const instance = Boolean(node.subProcessKeys?.length || node.subProcessResolver);
@@ -1517,6 +1688,24 @@ function validate() {
             errors.push({ message: `多实例目标节点不存在于当前流程：${target}（如需调用外部流程，请改用子流程节点）`, nodeKey: node.key });
           }
         });
+      }
+    }
+    if (node.type === 'SCRIPT' || node.type === 'SERVICE_TASK' || node.type === 'TIMER') {
+      const auto = node.automatic;
+      if (auto) {
+        const autoMode = (auto.mode || 'AUTO').toUpperCase();
+        if (autoMode !== 'AUTO' && !(auto.handler || '').trim()) {
+          errors.push({ message: `自动节点 ${node.key} 处于 ${autoMode} 模式时必须填写处理器名称或类名`, nodeKey: node.key });
+        }
+        if (autoMode === 'CLASS' && (auto.handler || '').trim()) {
+          const cls = auto.handler.trim();
+          if (!/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_$]*)+$/.test(cls)) {
+            errors.push({ message: `自动节点 ${node.key} 的 Java 类名格式不合法：${cls}`, nodeKey: node.key });
+          }
+        }
+        if (auto._paramsRaw !== undefined) {
+          errors.push({ message: `自动节点 ${node.key} 的静态参数 params 必须是合法 JSON 对象`, nodeKey: node.key });
+        }
       }
     }
     const incoming = doc.edges.filter((e) => e.target === node.key);
@@ -1625,6 +1814,19 @@ function buildDefinitionJson() {
         }
         out.returnPolicy = rp;
       }
+      if (node.form) {
+        const f = node.form;
+        const hasPerms = f.fieldPermissions && Object.keys(f.fieldPermissions).length > 0;
+        if (f.formKey || f.defaultAccess !== 'READONLY' || f.validateOnReject || hasPerms) {
+          out.form = {
+            ...(f.formKey ? { formKey: f.formKey } : {}),
+            ...(f.formVersion != null ? { formVersion: Number(f.formVersion) } : {}),
+            defaultAccess: f.defaultAccess || 'READONLY',
+            validateOnReject: Boolean(f.validateOnReject),
+            ...(hasPerms ? { fieldPermissions: { ...f.fieldPermissions } } : {}),
+          };
+        }
+      }
       if (Array.isArray(node.designations) && node.designations.length) {
         out.designationTriggerMode = node.designationTriggerMode || 'LAST_APPROVER_ONLY';
         out.designations = node.designations.filter((d) => d && d.targetNodeKey).map((d) => ({
@@ -1668,6 +1870,21 @@ function buildDefinitionJson() {
       }
     }
     if (node.type === 'MULTI_INSTANCE') out.multiInstanceTargets = [...(node.multiInstanceTargets || [])];
+    if ((node.type === 'SCRIPT' || node.type === 'SERVICE_TASK' || node.type === 'TIMER') && node.automatic) {
+      const autoMode = (node.automatic.mode || 'AUTO').toUpperCase();
+      const autoHandler = (node.automatic.handler || '').trim();
+      const autoParams = node.automatic.params && typeof node.automatic.params === 'object' && !Array.isArray(node.automatic.params)
+        ? node.automatic.params : {};
+      const autoReads = Array.isArray(node.automatic.reads) ? node.automatic.reads.filter(Boolean) : [];
+      const autoWrites = Array.isArray(node.automatic.writes) ? node.automatic.writes.filter(Boolean) : [];
+      if (autoMode !== 'AUTO' || autoHandler || Object.keys(autoParams).length || autoReads.length || autoWrites.length) {
+        out.automatic = { mode: autoMode };
+        if (autoHandler) out.automatic.handler = autoHandler;
+        if (Object.keys(autoParams).length) out.automatic.params = { ...autoParams };
+        if (autoReads.length) out.automatic.reads = [...autoReads];
+        if (autoWrites.length) out.automatic.writes = [...autoWrites];
+      }
+    }
     out.edges = doc.edges.filter((e) => e.source === node.key).map((edge) => {
       const e = { target: edge.target };
       if (edge.trigger) e.trigger = edge.trigger;
@@ -1676,7 +1893,7 @@ function buildDefinitionJson() {
     });
     return out;
   });
-  return {
+  const result = {
     processDefId: doc.processDefId || 0,
     version: doc.version || 1,
     startNodeKey: doc.startNodeKey || doc.nodes.find((n) => n.type === 'START')?.key,
@@ -1685,6 +1902,24 @@ function buildDefinitionJson() {
     allowRecallAfterComplete: Boolean(doc.allowRecallAfterComplete),
     nodes,
   };
+  if (doc.variableMode === 'USED_ONLY') result.variableMode = 'USED_ONLY';
+  if (Array.isArray(doc.declaredVariables) && doc.declaredVariables.length) {
+    result.declaredVariables = [...doc.declaredVariables];
+  }
+  if (doc.variableDefaults && typeof doc.variableDefaults === 'object' && Object.keys(doc.variableDefaults).length) {
+    result.variableDefaults = { ...doc.variableDefaults };
+  }
+  if (doc.startFormKey) {
+    result.startFormKey = doc.startFormKey;
+    if (doc.startFormVersion != null && doc.startFormVersion !== '') {
+      result.startFormVersion = Number(doc.startFormVersion);
+    }
+  }
+  if (doc.titleTemplate) result.titleTemplate = doc.titleTemplate;
+  if (doc.approvalLayout === 'STACK' || doc.startFormKey) {
+    result.approvalLayout = doc.approvalLayout === 'STACK' ? 'STACK' : 'SPLIT';
+  }
+  return result;
 }
 
 function jsonText() {

@@ -1420,10 +1420,12 @@ public class RecallService {
         rollbackFormVariablesIfNotOverwritten(instanceId, List.of(record), changeSet);
     }
 
-    /** 方法说明：按操作倒序依次回滚未被后续改写的变量变更，支持整节点撤回串联回退同节点多次改写。 */
+    /** 方法说明：按操作倒序依次回滚未被后续改写的变量变更，支持整节点撤回串联回退同节点多次改写；
+     *  同时在表单头指针仍匹配撤回记录的 afterFormRevisionId 时，原子回滚 form_data_head。 */
     private void rollbackFormVariablesIfNotOverwritten(long instanceId,
                                                        List<ActionRecallRecord> orderedDescRecords,
                                                        ChangeSet changeSet) {
+        rollbackFormRevisionIfNotOverwritten(instanceId, orderedDescRecords, changeSet);
         boolean hasAnyVars = orderedDescRecords.stream()
                 .anyMatch(rec -> !rec.variableSnapshots().isEmpty());
         if (!hasAnyVars) {
@@ -1455,6 +1457,47 @@ public class RecallService {
             if (!Objects.equals(oldVal, newVal)) {
                 changeSet.addFormVariableChange(new FormVariableChange(key, oldVal, newVal, null));
             }
+        }
+    }
+
+    /** 温层表单数据服务（可选注入）：撤回时同步回滚未发生后续修改的 form_data_head 指针。 */
+    private volatile com.workflow.form.FormDataService formDataService;
+
+    /** 方法说明：注入温层表单数据服务（可选，兼容旧构造器与单测）。 */
+    public void setFormDataService(com.workflow.form.FormDataService formDataService) {
+        this.formDataService = formDataService;
+    }
+
+    /** 方法说明：按倒序匹配连续的表单修订链，若当前 head 未被后续操作修改则生成反向 FormRevisionChange。 */
+    private void rollbackFormRevisionIfNotOverwritten(long instanceId,
+                                                      List<ActionRecallRecord> orderedDescRecords,
+                                                      ChangeSet changeSet) {
+        com.workflow.form.FormDataService service = this.formDataService;
+        if (service == null || orderedDescRecords.isEmpty()) {
+            return;
+        }
+        String tenantId = com.workflow.tenant.TenantContext.currentOrLegacy();
+        var head = service.resolveCurrentHead(tenantId, instanceId);
+        if (head == null || head.currentRevisionId() == null) {
+            return;
+        }
+        Long cursor = head.currentRevisionId();
+        Long targetBefore = null;
+        for (ActionRecallRecord rec : orderedDescRecords) {
+            if (rec.afterFormRevisionId() != null && Objects.equals(cursor, rec.afterFormRevisionId())) {
+                if (rec.beforeFormRevisionId() != null) {
+                    cursor = rec.beforeFormRevisionId();
+                    targetBefore = rec.beforeFormRevisionId();
+                } else {
+                    break;
+                }
+            }
+        }
+        if (targetBefore != null && !Objects.equals(targetBefore, head.currentRevisionId())) {
+            changeSet.setFormRevisionChange(new com.workflow.changeset.FormRevisionChange(
+                    instanceId, tenantId, head.formKey(),
+                    head.formVersion() == null ? 1 : head.formVersion(),
+                    targetBefore, head.currentRevisionId()));
         }
     }
 

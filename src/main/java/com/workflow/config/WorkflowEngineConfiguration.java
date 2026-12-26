@@ -55,6 +55,13 @@ import com.workflow.persistence.mapper.ScheduledJobMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.ActionRecallRecordMapper;
 import com.workflow.persistence.mapper.NodeDesignationMapper;
+import com.workflow.persistence.mapper.FormDataMapper;
+import com.workflow.persistence.mapper.FormDefinitionMapper;
+import com.workflow.persistence.mapper.DefinitionUpgradeJobMapper;
+import com.workflow.definition.upgrade.DefinitionUpgradeService;
+import com.workflow.definition.upgrade.DefinitionVersionDiffService;
+import com.workflow.form.FormDataService;
+import com.workflow.form.FormDefinitionService;
 import com.workflow.persistence.mapper.ReturnRouteStateMapper;
 import com.workflow.runtime.recall.RecallRecordStore;
 import com.workflow.runtime.recall.RecallService;
@@ -85,7 +92,10 @@ import com.workflow.runtime.kernel.WorkflowKernel;
 import com.workflow.runtime.metrics.EngineMetrics;
 import com.workflow.runtime.metrics.EngineMetricsReporter;
 import com.workflow.runtime.node.ApprovalNodeExecutor;
+import com.workflow.runtime.node.AutomaticHandlerRegistry;
 import com.workflow.runtime.node.AutomaticNodeExecutor;
+import com.workflow.runtime.node.AutomaticNodeHandler;
+import com.workflow.runtime.node.JavaTaskHandler;
 import com.workflow.runtime.node.DefinitionScopedNodeExecutorRouter;
 import com.workflow.runtime.node.EndNodeExecutor;
 import com.workflow.runtime.node.NodeDefinitionProvider;
@@ -129,6 +139,7 @@ import org.springframework.context.annotation.Configuration;
 import org.apache.ibatis.plugin.Interceptor;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.nio.file.Path;
 
@@ -161,7 +172,28 @@ import com.workflow.runtime.kernel.AsyncContinuationRecovery;
 public class WorkflowEngineConfiguration {
 
     @Bean
-    /** 方法说明：创建默认空自动节点处理器白名单，未配置业务处理器时 fail-closed。 */
+    /** 方法说明：创建自动节点 Java 处理器注册中心，自动汇聚 Spring Bean、Java ServiceLoader SPI 与 CLASS 包白名单。 */
+    public AutomaticHandlerRegistry automaticHandlerRegistry(
+            Map<String, AutomaticNodeHandler> lowLevelBeans,
+            Map<String, JavaTaskHandler> javaTaskBeans,
+            @Value("${workflow.automatic.allowed-class-packages:}") String allowedClassPackagesRaw) {
+        List<String> allowedPackages = (allowedClassPackagesRaw == null || allowedClassPackagesRaw.isBlank())
+                ? List.of()
+                : List.of(allowedClassPackagesRaw.split(","));
+        return AutomaticHandlerRegistry.createWithDiscovery(
+                lowLevelBeans,
+                javaTaskBeans,
+                allowedPackages,
+                Thread.currentThread().getContextClassLoader());
+    }
+
+    @Bean
+    /** 方法说明：创建自动节点执行器，由 AutomaticHandlerRegistry 统一解析 Bean / SPI / 白名单 Class 处理器。 */
+    public AutomaticNodeExecutor automaticNodeExecutor(AutomaticHandlerRegistry automaticHandlerRegistry) {
+        return new AutomaticNodeExecutor(automaticHandlerRegistry);
+    }
+
+    /** 方法说明：兼容无参构造调用路径（默认空注册表，未注册处理器时 fail-closed）。 */
     public AutomaticNodeExecutor automaticNodeExecutor() {
         return new AutomaticNodeExecutor(Map.of());
     }
@@ -626,6 +658,7 @@ public class WorkflowEngineConfiguration {
             ActionRecallRecordMapper actionRecallRecordMapper,
             NodeDesignationMapper nodeDesignationMapper,
             ReturnRouteStateMapper returnRouteStateMapper,
+            FormDataMapper formDataMapper,
             EngineMetrics metrics) {
         MyBatisStorageSink sink = new MyBatisStorageSink(transactionTemplate, taskMapper, nodeMapper, auditMapper,
                 variableMapper, pendingMapper, offsetMapper, deadLetterMapper, instanceFlagMapper,
@@ -642,7 +675,30 @@ public class WorkflowEngineConfiguration {
         // 动态指派与退回路由状态随业务变更同批落库
         sink.setNodeDesignationMapper(nodeDesignationMapper);
         sink.setReturnRouteStateMapper(returnRouteStateMapper);
+        // 温层表单数据修订随同一事务批量提交并按单调 LSN 推进 head 指针
+        sink.setFormDataMapper(formDataMapper);
         return sink;
+    }
+
+    @Bean
+    /** 方法说明：创建表单定义建模服务（版本化、发布不可变、编译期校验）。 */
+    public FormDefinitionService formDefinitionService(
+            FormDefinitionMapper formDefinitionMapper,
+            SnowflakeGenerator snowflakeGenerator,
+            ObjectMapper objectMapper,
+            @Value("${workflow.node-id:0}") int nodeId) {
+        return new FormDefinitionService(formDefinitionMapper, () -> snowflakeGenerator.next(nodeId), objectMapper);
+    }
+
+    @Bean
+    /** 方法说明：创建表单数据温层修订服务（Stage-then-WAL + PendingChangeStore 叠加）。 */
+    public FormDataService formDataService(
+            FormDataMapper formDataMapper,
+            PendingChangeStore pendingChangeStore,
+            SnowflakeGenerator snowflakeGenerator,
+            ObjectMapper objectMapper,
+            @Value("${workflow.node-id:0}") int nodeId) {
+        return new FormDataService(formDataMapper, pendingChangeStore, () -> snowflakeGenerator.next(nodeId), objectMapper);
     }
 
     @Bean(destroyMethod = "close")
@@ -874,7 +930,8 @@ public class WorkflowEngineConfiguration {
             TaskInstanceMapper taskInstanceMapper,
             SnowflakeGenerator snowflakeGenerator,
             @Value("${workflow.delegation.strict-task-ownership:false}") boolean strictTaskOwnership,
-            @Value("${workflow.node-id:0}") int nodeId) {
+            @Value("${workflow.node-id:0}") int nodeId,
+            com.workflow.form.FormSubmissionCoordinator formSubmissionCoordinator) {
         KernelCommandSubmitter submitter = new KernelCommandSubmitter(kernel, executionTokenRepository, executionTokenCache,
                 walDispatcher, writeBuffer, pendingChangeStore,
                 processDefinitionRegistry, workflowInstanceRepository, serialShardExecutor, permissionPolicy,
@@ -896,6 +953,7 @@ public class WorkflowEngineConfiguration {
         submitter.setRuntimeOverrideLoader(runtimeOverrideLoader);
         submitter.setDelegationResolver(delegationResolver, taskInstanceMapper);
         submitter.setStrictTaskOwnership(strictTaskOwnership);
+        submitter.setFormSubmissionCoordinator(formSubmissionCoordinator);
         return submitter;
     }
 
@@ -910,6 +968,7 @@ public class WorkflowEngineConfiguration {
             JoinArrivalMapper joinArrivalMapper,
             PendingChangeStore pendingChangeStore,
             WorkflowKernel workflowKernel,
+            FormDataService formDataService,
             SnowflakeGenerator snowflakeGenerator,
             @Value("${workflow.node-id:0}") int nodeId) {
         subProcessCoordinator.setRecallRecordStore(recallRecordStore);
@@ -919,6 +978,7 @@ public class WorkflowEngineConfiguration {
                 () -> snowflakeGenerator.next(nodeId));
         service.setJoinArrivalMapper(joinArrivalMapper);
         service.setPendingChangeStore(pendingChangeStore);
+        service.setFormDataService(formDataService);
         return service;
     }
 
@@ -953,6 +1013,14 @@ public class WorkflowEngineConfiguration {
     }
 
     @Bean
+    /** 方法说明：创建表单提交协调器（连接表单定义、温层修订、变量投影与三方合并）。 */
+    public com.workflow.form.FormSubmissionCoordinator formSubmissionCoordinator(
+            FormDefinitionService formDefinitionService,
+            FormDataService formDataService) {
+        return new com.workflow.form.FormSubmissionCoordinator(formDefinitionService, formDataService);
+    }
+
+    @Bean
     /** 方法说明：创建流程定义管理服务（定义 ID 由本节点 nodeId 生成，多节点部署避免碰撞）。 */
     public ProcessDefinitionService processDefinitionService(
             ProcessDefinitionRepository repository,
@@ -960,6 +1028,7 @@ public class WorkflowEngineConfiguration {
             JsonDefinitionCompiler compiler,
             SnowflakeGenerator snowflakeGenerator,
             PendingChangeStore pendingChangeStore,
+            FormDefinitionService formDefinitionService,
             @Value("${workflow.node-id:0}") int nodeId) {
         ProcessDefinitionService service = new ProcessDefinitionService(
                 repository,
@@ -967,6 +1036,52 @@ public class WorkflowEngineConfiguration {
                 compiler,
                 () -> snowflakeGenerator.next(nodeId));
         service.setPendingChangeStore(pendingChangeStore);
+        service.setFormDefinitionService(formDefinitionService);
+        return service;
+    }
+
+    @Bean
+    /** 方法说明：创建流程定义版本差异对比服务。 */
+    public DefinitionVersionDiffService definitionVersionDiffService(
+            ProcessDefinitionRepository repository,
+            JsonDefinitionCompiler compiler) {
+        return new DefinitionVersionDiffService(repository, compiler);
+    }
+
+    @Bean
+    /** 方法说明：创建在途实例版本升级与变量回填服务（使用 ObjectProvider 注入控制器避免循环依赖）。 */
+    public DefinitionUpgradeService definitionUpgradeService(
+            DefinitionUpgradeJobMapper jobMapper,
+            WorkflowInstanceMapper instanceMapper,
+            ProcessDefinitionRepository definitionRepository,
+            ProcessDefinitionRegistry definitionRegistry,
+            JsonDefinitionCompiler compiler,
+            KernelCommandSubmitter submitter,
+            FormDefinitionService formDefinitionService,
+            FormDataService formDataService,
+            SnowflakeGenerator snowflakeGenerator,
+            ObjectMapper objectMapper,
+            ObjectProvider<ForkGroupMapper> forkGroupMapper,
+            ObjectProvider<JoinArrivalMapper> joinArrivalMapper,
+            ObjectProvider<SubProcessRelationMapper> subProcessRelationMapper,
+            ObjectProvider<ActivationIntentMapper> activationIntentMapper,
+            ObjectProvider<ReturnRouteStateMapper> returnRouteStateMapper,
+            ObjectProvider<NodeDesignationMapper> nodeDesignationMapper,
+            PendingChangeStore pendingChangeStore,
+            ObjectProvider<com.workflow.api.controller.TaskQueryController> taskQueryController,
+            @Value("${workflow.node-id:0}") int nodeId) {
+        DefinitionUpgradeService service = new DefinitionUpgradeService(
+                jobMapper, instanceMapper, definitionRepository, definitionRegistry,
+                compiler, submitter, formDefinitionService, formDataService,
+                () -> snowflakeGenerator.next(nodeId), objectMapper);
+        forkGroupMapper.ifAvailable(service::setForkGroupMapper);
+        joinArrivalMapper.ifAvailable(service::setJoinArrivalMapper);
+        subProcessRelationMapper.ifAvailable(service::setSubProcessRelationMapper);
+        activationIntentMapper.ifAvailable(service::setActivationIntentMapper);
+        returnRouteStateMapper.ifAvailable(service::setReturnRouteStateMapper);
+        nodeDesignationMapper.ifAvailable(service::setNodeDesignationMapper);
+        service.setPendingChangeStore(pendingChangeStore);
+        taskQueryController.ifAvailable(service::setTaskQueryController);
         return service;
     }
 
@@ -994,6 +1109,7 @@ public class WorkflowEngineConfiguration {
             PendingTaskFeed pendingTaskFeed,
             CommandSubmitter commandSubmitter,
             ProcessDefinitionRepository processDefinitionRepository,
+            com.workflow.form.FormSubmissionCoordinator formSubmissionCoordinator,
             ObjectProvider<IdempotencyStore> idempotencyStoreProvider,
             @Value("${workflow.node-id:0}") int nodeId,
             @Value("${workflow.node-count:1}") int nodeCount,
@@ -1021,6 +1137,7 @@ public class WorkflowEngineConfiguration {
         service.setPendingTaskFeed(pendingTaskFeed);
         service.setEngineMetrics(metrics);
         service.setProcessDefinitionRepository(processDefinitionRepository);
+        service.setFormSubmissionCoordinator(formSubmissionCoordinator);
         // 子流程协调器与实例服务互相引用：实例服务持有协调器（启动即终态事件钩子），
         // 协调器持有实例服务（启动子流程实例）与命令解析器（恢复命令投递）。
         service.setSubProcessCoordinator(subProcessCoordinator);

@@ -221,4 +221,19 @@ public record ExecutionToken(
                 processDefId,
                 definitionVersion);
     }
+
+    /** 方法说明：返回重绑定流程定义版本后的不可变 Token 快照，用于 v1→v2 在途实例原子升级。 */
+    public ExecutionToken withDefinitionBinding(Long newProcessDefId, int newVersion) {
+        return new ExecutionToken(
+                tokenId,
+                parentTokenId,
+                childTokenIds,
+                currentNodeKey,
+                tokenState,
+                scopeType,
+                joinCounter,
+                loopCounter,
+                newProcessDefId,
+                newVersion);
+    }
 }

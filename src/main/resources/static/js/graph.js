@@ -84,6 +84,22 @@ export function normalizeDefinition(doc = {}) {
       cancelRemainingOnComplete: n.cancelRemainingOnComplete !== false,
       writebackVariables: Array.isArray(n.writebackVariables) ? [...n.writebackVariables] : [],
       multiInstanceTargets: Array.isArray(n.multiInstanceTargets) ? [...n.multiInstanceTargets] : [],
+      automatic: n.automatic ? {
+        mode: String(n.automatic.mode || 'AUTO').toUpperCase(),
+        handler: n.automatic.handler ? String(n.automatic.handler) : '',
+        params: n.automatic.params && typeof n.automatic.params === 'object' && !Array.isArray(n.automatic.params)
+          ? { ...n.automatic.params } : {},
+        reads: Array.isArray(n.automatic.reads) ? [...n.automatic.reads] : [],
+        writes: Array.isArray(n.automatic.writes) ? [...n.automatic.writes] : [],
+      } : null,
+      form: n.form ? {
+        formKey: n.form.formKey || '',
+        formVersion: n.form.formVersion ?? null,
+        defaultAccess: n.form.defaultAccess || 'READONLY',
+        validateOnReject: Boolean(n.form.validateOnReject),
+        fieldPermissions: (n.form.fieldPermissions && typeof n.form.fieldPermissions === 'object' && !Array.isArray(n.form.fieldPermissions))
+          ? { ...n.form.fieldPermissions } : {},
+      } : null,
       edges: [],
       timeout: n.timeout ? { ...n.timeout } : null,
     };
@@ -151,6 +167,14 @@ export function normalizeDefinition(doc = {}) {
     transitionMode: doc.transitionMode === 'ASYNC' ? 'ASYNC' : 'SYNC',
     allowImplicitPassEnd: Boolean(doc.allowImplicitPassEnd),
     allowRecallAfterComplete: Boolean(doc.allowRecallAfterComplete),
+    variableMode: doc.variableMode === 'USED_ONLY' ? 'USED_ONLY' : 'LENIENT',
+    declaredVariables: Array.isArray(doc.declaredVariables) ? [...doc.declaredVariables] : [],
+    variableDefaults: (doc.variableDefaults && typeof doc.variableDefaults === 'object' && !Array.isArray(doc.variableDefaults))
+      ? { ...doc.variableDefaults } : {},
+    startFormKey: doc.startFormKey || doc.form?.startFormKey || '',
+    startFormVersion: doc.startFormVersion ?? doc.form?.startFormVersion ?? null,
+    titleTemplate: doc.titleTemplate || doc.form?.titleTemplate || '',
+    approvalLayout: (doc.approvalLayout || doc.form?.approvalLayout) === 'STACK' ? 'STACK' : 'SPLIT',
     nodes,
     edges,
   };

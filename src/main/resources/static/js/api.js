@@ -5,6 +5,12 @@
  * 字符串外的 16 位以上数字字面量转成字符串，保证按 ID 操作不丢精度。
  */
 import { state } from './store.js';
+import {
+  getCurrentUserId,
+  setCurrentUserId,
+  getCurrentTenantId,
+  setCurrentTenantId,
+} from './identity.js';
 
 const API_BASE = '';
 const DEFAULT_TIMEOUT = 30000;
@@ -47,18 +53,19 @@ export function losslessParse(text) {
 }
 
 export function getOperatorId() {
-  const value = localStorage.getItem('flow.operatorId') || state.operatorId || '88';
-  return value === '' ? null : Number(value);
+  const value = getCurrentUserId();
+  if (value !== null && value !== undefined) return value;
+  return state.operatorId ? Number(state.operatorId) : null;
 }
 
 export function setOperatorId(value) {
   const clean = String(value ?? '').trim();
   if (!clean) {
-    localStorage.removeItem('flow.operatorId');
+    setCurrentUserId('');
     state.operatorId = '';
     return;
   }
-  localStorage.setItem('flow.operatorId', clean);
+  setCurrentUserId(clean);
   state.operatorId = clean;
 }
 
@@ -67,16 +74,12 @@ export function setOperatorId(value) {
  * 已接入认证网关的部署可在登录完成后调用 setTenantId 覆盖该值。
  */
 export function getTenantId() {
-  return localStorage.getItem('flow.tenantId') || 'legacy';
+  return getCurrentTenantId();
 }
 
 /** 方法说明：保存用户已选择或登录网关注入的租户，后续所有 API 请求统一携带该租户头。 */
 export function setTenantId(value) {
-  const clean = String(value ?? '').trim();
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(clean)) {
-    throw new Error('租户标识仅支持字母、数字、下划线和连字符，长度不超过 64');
-  }
-  localStorage.setItem('flow.tenantId', clean);
+  setCurrentTenantId(value);
 }
 
 /** 统一请求：成功返回 data；失败抛带 errorCode 的 Error。 */
@@ -171,3 +174,20 @@ export const getTaskActionContext = (taskId) => safeGet(`/api/v1/tasks/${taskId}
 export const resubmitTask = (taskId, body) => post(`/api/v1/tasks/${taskId}/resubmit`, body);
 export const batchApproveTasks = (body) => post('/api/v1/tasks/batch-approve', body);
 export const batchRejectTasks = (body) => post('/api/v1/tasks/batch-reject', body);
+export const getMySummary = () => get('/api/v1/my/summary');
+export const getMyTasks = (params = {}) => {
+  const q = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+  });
+  return get('/api/v1/my/tasks?' + q.toString());
+};
+export const getMyWorkItems = (params = {}) => {
+  const q = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+  });
+  return get('/api/v1/my/work-items?' + q.toString());
+};
+export const markMyTaskRead = (taskId) => post(`/api/v1/my/tasks/${taskId}/read`, {});
+export const markAllMyTasksRead = (taskIds) => post('/api/v1/my/tasks/read-all', taskIds ? { taskIds } : {});

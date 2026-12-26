@@ -144,6 +144,8 @@ public class WorkflowInstanceService {
     private IdempotencyStore idempotencyStore;
     /** 流程定义仓库（可选）：发起前校验启用状态，停用或已删除版本禁止创建新实例。 */
     private ProcessDefinitionRepository processDefinitionRepository;
+    /** 表单提交协调器（可选）：绑定发起表单时执行校验、重算、暂存、标题渲染与变量裁剪投影。 */
+    private volatile com.workflow.form.FormSubmissionCoordinator formSubmissionCoordinator;
     /** 业务幂等键本地热点缓存：同节点重复按相同 businessKey 发起时毫秒级返回已创建实例。 */
     private final Cache<String, WorkflowInstanceView> businessKeyInstanceCache = Caffeine.newBuilder()
             .maximumSize(100_000)
@@ -377,6 +379,11 @@ public class WorkflowInstanceService {
      */
     public void setProcessDefinitionRepository(ProcessDefinitionRepository processDefinitionRepository) {
         this.processDefinitionRepository = processDefinitionRepository;
+    }
+
+    /** 方法说明：注入表单提交协调器（可选），启用发起表单校验与变量投影。 */
+    public void setFormSubmissionCoordinator(com.workflow.form.FormSubmissionCoordinator coordinator) {
+        this.formSubmissionCoordinator = coordinator;
     }
 
     /**
@@ -798,6 +805,31 @@ public class WorkflowInstanceService {
         // ==================== 阶段 1：查图纸（解析不可变流程定义） ====================
         CompiledDefinition compiled = resolveCompiledDefinition(request);
         String startNodeKey = compiled.startNodeKey();
+        // B4: 若流程绑定发起表单，先校验/重算/暂存 form_data 修订并渲染摘要标题与投影变量
+        com.workflow.form.FormSubmissionCoordinator.StagedSubmission stagedForm = null;
+        String summaryTitle = null;
+        Map<String, Object> effectiveVars = request.variables();
+        List<String> formIgnoredKeys = List.of();
+        if (formSubmissionCoordinator != null && compiled.formBinding().isBound()) {
+            stagedForm = formSubmissionCoordinator.prepareStartSubmission(
+                    TenantContext.currentOrLegacy(), instanceId, compiled,
+                    request.formData(), request.variables(), request.startedBy());
+            if (stagedForm != null) {
+                summaryTitle = stagedForm.summaryTitle();
+                effectiveVars = stagedForm.projectedVariables();
+                formIgnoredKeys = stagedForm.ignoredVariableKeys();
+            }
+        }
+        // B2 统一边界 1：按 variableMode 过滤启动变量（USED_ONLY 裁剪未引用字段并返回 ignoredVariableKeys）
+        var varFilter = com.workflow.runtime.variable.VariableScopeFilter.filter(
+                compiled, effectiveVars, "start:" + request.processDefId());
+        java.util.Set<String> mergedIgnored = new java.util.LinkedHashSet<>(formIgnoredKeys);
+        mergedIgnored.addAll(varFilter.ignoredKeys());
+        StartWorkflowRequest effectiveRequest = varFilter.ignoredKeys().isEmpty()
+                && varFilter.kept().equals(request.variables())
+                ? request
+                : new StartWorkflowRequest(request.processDefId(), request.definitionVersion(),
+                        request.startedBy(), varFilter.kept(), request.businessKey(), request.formData());
         log.info("发起流程实例 instanceId={} processDefId={} startNodeKey={}",
                 instanceId, request.processDefId(), startNodeKey);
 
@@ -805,11 +837,12 @@ public class WorkflowInstanceService {
         long rootTokenId = tokenIdGenerator.getAsLong();
         ExecutionToken rootToken = ExecutionToken.root(
                 rootTokenId, startNodeKey, request.processDefId(), request.definitionVersion());
-        KernelResult kernelResult = runInitialKernelSchedule(instanceId, rootToken, request, compiled);
+        KernelResult kernelResult = runInitialKernelSchedule(instanceId, rootToken, effectiveRequest, compiled);
 
         // ==================== 阶段 3：装信封（汇总控制面变更、启动事件与子流程准备） ====================
         StartupPlan plan = buildStartupPlan(
-                instanceId, rootToken, request, subProcess, compiled, kernelResult, now);
+                instanceId, rootToken, effectiveRequest, subProcess, compiled, kernelResult, now,
+                summaryTitle, stagedForm);
 
         // ==================== 阶段 4：记账本（WAL/持久化确认 + 安全拉起子流程） ====================
         final long beforeWalNanos = System.nanoTime();
@@ -836,7 +869,9 @@ public class WorkflowInstanceService {
         runNonFatalPostWal("triggerAsyncContinuation", instanceId,
                 () -> triggerAsyncContinuationIfPresent(instanceId, plan.changeSet()));
 
-        return plan.instanceView();
+        return mergedIgnored.isEmpty()
+                ? plan.instanceView()
+                : plan.instanceView().withIgnoredVariableKeys(List.copyOf(mergedIgnored));
     }
 
     /**
@@ -947,7 +982,9 @@ public class WorkflowInstanceService {
     private StartupPlan buildStartupPlan(long instanceId, ExecutionToken rootToken,
                                          StartWorkflowRequest request, StartSubProcessRequest subProcess,
                                          CompiledDefinition compiled, KernelResult kernelResult,
-                                         LocalDateTime now) {
+                                         LocalDateTime now,
+                                         String summaryTitle,
+                                         com.workflow.form.FormSubmissionCoordinator.StagedSubmission stagedForm) {
         long rootTokenId = rootToken.tokenId();
         // 如果有 Kernel 调度结果，取推进后的最新 Token 和 ChangeSet；否则（无 Kernel 测试）退回根 Token
         ExecutionToken currentToken = (kernelResult != null) ? kernelResult.token() : rootToken;
@@ -962,7 +999,8 @@ public class WorkflowInstanceService {
         WorkflowInstanceView instanceView = new WorkflowInstanceView(
                 instanceId, request.processDefId(), request.definitionVersion(),
                 rootTokenId, "RUNNING", request.startedBy(), request.variables(),
-                now, null, parentInstanceId, parentActivityId, subProcessDepth, request.businessKey());
+                now, null, parentInstanceId, parentActivityId, subProcessDepth, request.businessKey(),
+                summaryTitle);
 
         // 2. 向 ChangeSet 信封中塞入控制面三件套 + PROCESS_STARTED 事件
         if (startupChangeSet != null) {
@@ -970,7 +1008,13 @@ public class WorkflowInstanceService {
             startupChangeSet.setInstanceStartChange(new InstanceStartChange(
                     instanceId, request.processDefId(), request.definitionVersion(), request.startedBy(),
                     "RUNNING", request.variables(), now, rootTokenId,
-                    parentInstanceId, parentActivityId, subProcessDepth, request.businessKey(), TenantContext.currentOrLegacy()));
+                    parentInstanceId, parentActivityId, subProcessDepth, request.businessKey(),
+                    TenantContext.currentOrLegacy(), summaryTitle));
+            if (stagedForm != null) {
+                startupChangeSet.setFormRevisionChange(new com.workflow.changeset.FormRevisionChange(
+                        instanceId, TenantContext.currentOrLegacy(),
+                        stagedForm.formKey(), stagedForm.formVersion(), stagedForm.revisionId(), null));
+            }
             // (b) 当前停留的活动节点记录 (对应 current_nodes 表)
             startupChangeSet.setCurrentNodeChange(new CurrentNodeChange(
                     instanceId, rootTokenId, currentToken.currentNodeKey(), "ACTIVE", now));

@@ -168,3 +168,7 @@ workflow:
   delegation:
     # 严格任务归属校验：false 时未命中委托规则仍兼容既有白名单操作人；生产建议开启 true。
     strict-task-ownership: ${WORKFLOW_DELEGATION_STRICT_TASK_OWNERSHIP:false}
+  automatic:
+    # 自动节点（SCRIPT/SERVICE_TASK/TIMER）CLASS 模式允许反射实例化的 Java 包前缀白名单（逗号分隔）；
+    # 默认为空（fail-closed 禁止任意类反射加载），启用后仍强制校验实现 JavaTaskHandler/AutomaticNodeHandler 与 public 无参构造。
+    allowed-class-packages: ${WORKFLOW_AUTOMATIC_ALLOWED_CLASS_PACKAGES:}

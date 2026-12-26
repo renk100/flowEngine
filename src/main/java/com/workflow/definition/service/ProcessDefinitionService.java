@@ -34,6 +34,8 @@ public class ProcessDefinitionService {
     private final ObjectMapper objectMapper = tools.jackson.databind.json.JsonMapper.builder().findAndAddModules().build();
     /** 待刷盘变更缓存：删除校验叠加 WAL 已确认但尚未落库的实例启动变更，避免刷盘窗口误删。 */
     private volatile PendingChangeStore pendingChangeStore;
+    /** 表单定义服务（可选注入）：部署时校验绑定表单已发布、锁定版本号并检测变量名冲突。 */
+    private volatile com.workflow.form.FormDefinitionService formDefinitionService;
     /** 定义列表快照缓存：deploy/delete/status 已主动失效缓存，60 秒 TTL 避免控制台切页反复回源。 */
     private final Cache<String, List<ProcessDefinitionView>> listCache = Caffeine.newBuilder()
             .maximumSize(1)
@@ -43,6 +45,11 @@ public class ProcessDefinitionService {
     /** 方法说明：注入待落库缓存，供删除流程定义时校验尚未落库的实例启动变更。 */
     public void setPendingChangeStore(PendingChangeStore pendingChangeStore) {
         this.pendingChangeStore = pendingChangeStore;
+    }
+
+    /** 方法说明：注入表单定义服务（可选），部署时校验绑定表单版本与变量命名唯一性。 */
+    public void setFormDefinitionService(com.workflow.form.FormDefinitionService formDefinitionService) {
+        this.formDefinitionService = formDefinitionService;
     }
 
     /** 方法说明：注入仓库、注册中心、编译器与 ID 生成器，并校验依赖非空。 */
@@ -106,6 +113,35 @@ public class ProcessDefinitionService {
             // 每次重试都按最新版本号重写定义身份并重新编译，保证 JSON、版本与编译制品一致
             String definitionJson = normalizeIdentity(request.definitionJson(), id, version);
             CompiledDefinition compiled = compiler.compileArtifacts(definitionJson);
+            if (compiled.formBinding().isBound() && formDefinitionService != null) {
+                var boundForm = formDefinitionService.getByKey(
+                        compiled.formBinding().startFormKey(), compiled.formBinding().startFormVersion());
+                if (boundForm.status() != 1) {
+                    throw new IllegalArgumentException(
+                            "流程绑定的发起表单尚未发布: " + boundForm.formKey() + " v" + boundForm.version());
+                }
+                // 校验表单字段 key 不与自动节点 writes 或子流程回写变量重名
+                java.util.Set<String> otherWriters = new java.util.LinkedHashSet<>();
+                for (var node : compiled.graph().nodes().values()) {
+                    if (node.automaticConfig() != null) {
+                        otherWriters.addAll(node.automaticConfig().writes());
+                    }
+                    if (node.subProcessConfig() != null && node.subProcessConfig().writebackVariables() != null) {
+                        otherWriters.addAll(node.subProcessConfig().writebackVariables());
+                    }
+                }
+                for (var field : boundForm.schema().fields()) {
+                    if (field.type() != com.workflow.form.FormFieldType.VARIABLE_VIEW && otherWriters.contains(field.key())) {
+                        throw new IllegalArgumentException(
+                                "表单字段与自动节点/子流程回写变量重名: " + field.key());
+                    }
+                }
+                // 若未显式指定 startFormVersion，发布时自动锁定为当前最新已发布版本
+                if (compiled.formBinding().startFormVersion() == null) {
+                    definitionJson = pinStartFormVersion(definitionJson, boundForm.version());
+                    compiled = compiler.compileArtifacts(definitionJson);
+                }
+            }
             ProcessDefinitionEntity entity = new ProcessDefinitionEntity(
                     id,
                     request.keyName(),
@@ -144,6 +180,21 @@ public class ProcessDefinitionService {
             return objectMapper.writeValueAsString(root);
         } catch (Exception error) {
             throw new IllegalArgumentException("definitionJson must be a JSON object", error);
+        }
+    }
+
+    /** 方法说明：发布时将未显式指定版本的 startFormVersion 锁定到最新已发布表单版本。 */
+    private String pinStartFormVersion(String definitionJson, int formVersion) {
+        try {
+            ObjectNode root = (ObjectNode) objectMapper.readTree(definitionJson);
+            if (root.has("form") && root.get("form").isObject()) {
+                ((ObjectNode) root.get("form")).put("startFormVersion", formVersion);
+            } else {
+                root.put("startFormVersion", formVersion);
+            }
+            return objectMapper.writeValueAsString(root);
+        } catch (Exception error) {
+            throw new IllegalArgumentException("无法锁定 startFormVersion", error);
         }
     }
 

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f766e'/%3E%3Cpath d='M18 32h12m0 0 8-9m-8 9 8 9' stroke='white' stroke-width='5' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
+  <title>Flow Portal · 个人待办中心</title>
+  <link rel="stylesheet" href="css/app.css?v=20261223b">
+</head>
+<body class="portal-body">
+  <div class="portal-shell">
+    <header class="portal-header">
+      <div class="portal-brand">
+        <div class="brand-mark portal-mark">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M8 16h7m0 0 5-5m-5 5 5 5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+            <circle cx="6" cy="16" r="3" fill="currentColor"/>
+            <circle cx="24" cy="9" r="3" fill="currentColor"/>
+            <circle cx="24" cy="23" r="3" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <strong>Flow Portal</strong>
+          <span>个人工作台 · 待办与申请中心</span>
+        </div>
+      </div>
+
+      <nav class="portal-tabs" id="portal-tabs" aria-label="个人工作台导航">
+        <button class="portal-tab active" data-tab="TODO">
+          <span>我的待办</span>
+          <span class="portal-badge" id="badge-todo">0/0</span>
+        </button>
+        <button class="portal-tab" data-tab="DONE">
+          <span>我的已办</span>
+        </button>
+        <button class="portal-tab" data-tab="INITIATED">
+          <span>我发起的</span>
+          <span class="portal-badge soft" id="badge-initiated">0</span>
+        </button>
+        <button class="portal-tab" data-tab="CC">
+          <span>抄送我的</span>
+          <span class="portal-soon">二期预留</span>
+        </button>
+      </nav>
+
+      <div class="portal-actions">
+        <button class="btn primary small" id="btn-start-app">+ 发起申请</button>
+        <label class="portal-user-box" title="切换当前登录用户（开发联调接缝，后续接入 SSO 替换 identity.js）">
+          <span>用户</span>
+          <input id="portal-user-id" inputmode="numeric" autocomplete="off" value="88">
+        </label>
+        <span class="portal-tenant-pill" id="portal-tenant-pill">legacy</span>
+        <button class="icon-btn" id="btn-portal-refresh" title="手动刷新" aria-label="刷新">↻</button>
+        <button class="icon-btn" id="btn-portal-theme" title="切换主题" aria-label="切换主题">◐</button>
+        <a class="btn ghost small" href="index.html" title="返回流程设计与管理控制台">管理端</a>
+      </div>
+    </header>
+
+    <main class="portal-main" id="portal-main">
+      <div class="loading"><span class="spinner"></span>正在加载个人工作台…</div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <div id="modal-root"></div>
+  <div id="drawer-root"></div>
+  <script type="module" src="js/portal.js?v=20261223b"></script>
+</body>
+</html>

@@ -33,6 +33,8 @@ public class NormalizeStage implements CompilerStage<DefinitionAst, NormalizedDe
             startNodeKey = input.nodes().getFirst().key();
         }
         return new NormalizedDefinition(input.processDefId(), input.version(), startNodeKey, input.nodes(),
-                input.allowImplicitPassEnd(), input.transitionMode(), input.allowRecallAfterComplete());
+                input.allowImplicitPassEnd(), input.transitionMode(), input.allowRecallAfterComplete(),
+                input.variableMode(), input.declaredVariables(), input.variableDefaults(),
+                input.formBinding());
     }
 }

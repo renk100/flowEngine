@@ -1267,10 +1267,405 @@ public class TaskQueryController {
                 definitionVersion);
     }
 
-    /** 方法说明：解析实例所属流程定义引用（优先走批量预热缓存，未命中回源 DB 或未落库启动变更，不负缓存）。 */
+    /** 个人工作台待办汇总精确计数（不受列表 LIMIT 截断）。 */
+    public record PersonalPendingSummary(int todoTotal, int todoUnread, int todoRead, int delegatedTodoCount) {
+    }
+
+    /** 方法说明：精确统计当前用户的待办总数、未读数、已读数与代理待办数（DB 索引精确 COUNT + WAL 增量修正 + 生效中虚拟委托补差，不受 500 条列表上限截断）。 */
+    public PersonalPendingSummary countPersonalPendingSummary(
+            long operatorId,
+            String tenantId,
+            com.workflow.persistence.mapper.TaskReadStateMapper taskReadStateMapper) {
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
+        long total = mapper.countPendingByAssignee(operatorId);
+        long delegated = mapper.countDelegatedPendingByAssignee(operatorId);
+        long read = taskReadStateMapper == null ? 0L : taskReadStateMapper.countReadPendingByUser(tenantId, operatorId);
+
+        // ① 叠加 PendingChangeStore 中尚未落库的本人任务增量（新建/审批/驳回/撤回/节点或实例终态作废）
+        Set<Long> deltaAddedTaskIds = new HashSet<>();
+        Set<Long> deltaRemovedTaskIds = new HashSet<>();
+        if (pendingChangeStore != null) {
+            Set<Long> candidateInstanceIds = new LinkedHashSet<>(prePending.keySet());
+            Map<Long, List<ChangeSet>> postPending = pendingChangeStore.snapshotAll();
+            candidateInstanceIds.addAll(postPending.keySet());
+            for (Long instId : candidateInstanceIds) {
+                List<ChangeSet> preList = prePending.getOrDefault(instId, List.of());
+                List<ChangeSet> postList = postPending.getOrDefault(instId, List.of());
+                // 跳过明确属于其他租户的新启实例，避免跨租户 WAL 污染
+                boolean foreignTenant = false;
+                for (ChangeSet cs : preList) {
+                    var start = cs.getInstanceStartChange();
+                    if (start != null && start.tenantId() != null && !Objects.equals(tenantId, start.tenantId())) {
+                        foreignTenant = true;
+                        break;
+                    }
+                }
+                if (!foreignTenant) {
+                    for (ChangeSet cs : postList) {
+                        var start = cs.getInstanceStartChange();
+                        if (start != null && start.tenantId() != null && !Objects.equals(tenantId, start.tenantId())) {
+                            foreignTenant = true;
+                            break;
+                        }
+                    }
+                }
+                if (foreignTenant) {
+                    continue;
+                }
+                // 跳过不含任何任务/节点/终态变更的实例，避免无效回查 DB
+                boolean touchesTaskState = false;
+                for (ChangeSet cs : preList) {
+                    if (!cs.getNewTasks().isEmpty() || !cs.getTaskChanges().isEmpty()
+                            || !cs.getNodeStatusChanges().isEmpty() || cs.getInstanceStatusChange() != null) {
+                        touchesTaskState = true;
+                        break;
+                    }
+                }
+                if (!touchesTaskState) {
+                    for (ChangeSet cs : postList) {
+                        if (!cs.getNewTasks().isEmpty() || !cs.getTaskChanges().isEmpty()
+                                || !cs.getNodeStatusChanges().isEmpty() || cs.getInstanceStatusChange() != null) {
+                            touchesTaskState = true;
+                            break;
+                        }
+                    }
+                }
+                if (!touchesTaskState) {
+                    continue;
+                }
+                Map<Long, TaskInstanceEntity> dbById = new LinkedHashMap<>();
+                Map<Long, TaskInstanceEntity> dbPendingById = new HashMap<>();
+                List<TaskInstanceEntity> dbInstTasks = mapper.selectByInstanceId(instId);
+                if (dbInstTasks != null) {
+                    for (TaskInstanceEntity t : dbInstTasks) {
+                        if (t != null && t.getId() != null && Objects.equals(operatorId, t.getAssigneeId())) {
+                            dbById.put(t.getId(), t);
+                            if (Objects.equals(0, t.getStatus())) {
+                                dbPendingById.put(t.getId(), t);
+                            }
+                        }
+                    }
+                }
+                Map<Long, TaskInstanceEntity> mergedById = new LinkedHashMap<>(dbById);
+                for (ChangeSet cs : preList) {
+                    for (NewTask nt : cs.getNewTasks()) {
+                        if (Objects.equals(operatorId, nt.assigneeId())) {
+                            mergedById.computeIfAbsent(nt.id(), ignored -> newTaskEntity(instId, nt));
+                        }
+                    }
+                }
+                for (ChangeSet cs : postList) {
+                    for (NewTask nt : cs.getNewTasks()) {
+                        if (Objects.equals(operatorId, nt.assigneeId())) {
+                            mergedById.computeIfAbsent(nt.id(), ignored -> newTaskEntity(instId, nt));
+                        }
+                    }
+                }
+                if (mergedById.isEmpty()) {
+                    continue;
+                }
+                List<TaskInstanceEntity> overlaid = overlayPendingStatuses(
+                        new ArrayList<>(mergedById.values()), prePending);
+                for (TaskInstanceEntity t : overlaid) {
+                    if (t == null || t.getId() == null) {
+                        continue;
+                    }
+                    boolean wasDbPending = dbPendingById.containsKey(t.getId());
+                    boolean nowPending = Objects.equals(0, t.getStatus());
+                    if (!wasDbPending && nowPending) {
+                        total++;
+                        if (t.getDelegatorId() != null) {
+                            delegated++;
+                        }
+                        deltaAddedTaskIds.add(t.getId());
+                    } else if (wasDbPending && !nowPending) {
+                        total--;
+                        if (dbPendingById.get(t.getId()).getDelegatorId() != null) {
+                            delegated--;
+                        }
+                        deltaRemovedTaskIds.add(t.getId());
+                    }
+                }
+            }
+        }
+        if (taskReadStateMapper != null && (!deltaAddedTaskIds.isEmpty() || !deltaRemovedTaskIds.isEmpty())) {
+            List<Long> checkIds = new ArrayList<>(deltaAddedTaskIds.size() + deltaRemovedTaskIds.size());
+            checkIds.addAll(deltaAddedTaskIds);
+            checkIds.addAll(deltaRemovedTaskIds);
+            var readRows = taskReadStateMapper.selectReadStates(tenantId, operatorId, checkIds);
+            if (readRows != null) {
+                for (var row : readRows) {
+                    if (row == null || row.taskId() == null) {
+                        continue;
+                    }
+                    if (deltaAddedTaskIds.contains(row.taskId())) {
+                        read++;
+                    }
+                    if (deltaRemovedTaskIds.contains(row.taskId())) {
+                        read--;
+                    }
+                }
+            }
+        }
+
+        // ② 虚拟委托补差：仅当当前用户作为代理人存在生效中的委托规则时，补充原审批人侧无活跃配对任务的待办
+        if (delegationResolver != null) {
+            List<DelegationRule> activeRules = delegationResolver.findActiveRulesForDelegate(tenantId, operatorId);
+            if (!activeRules.isEmpty()) {
+                Map<Long, List<DelegationRule>> rulesByPrincipal = new LinkedHashMap<>();
+                for (DelegationRule rule : activeRules) {
+                    rulesByPrincipal.computeIfAbsent(rule.principalUserId(), k -> new ArrayList<>()).add(rule);
+                }
+                List<Long> virtualDelegatedTaskIds = new ArrayList<>();
+                Set<Long> peerCheckIds = new HashSet<>();
+                List<TaskInstanceEntity> candidatePrincipalTasks = new ArrayList<>();
+                for (Map.Entry<Long, List<DelegationRule>> entry : rulesByPrincipal.entrySet()) {
+                    long principalId = entry.getKey();
+                    List<TaskInstanceEntity> principalTasks = new ArrayList<>(
+                            mapper.selectByAssignee(principalId, 0, null, 500));
+                    mergePendingFeed(principalTasks, principalId, 0, null, 500);
+                    principalTasks = new ArrayList<>(overlayPendingStatuses(principalTasks, prePending));
+                    for (TaskInstanceEntity pt : principalTasks) {
+                        if (pt == null || pt.getId() == null || !Objects.equals(pt.getStatus(), 0)) {
+                            continue;
+                        }
+                        Long ptDefId = pt.getProcessDefId();
+                        if (ptDefId == null && pt.getInstanceId() != null) {
+                            InstanceDefRef ref = resolveInstanceDef(pt.getInstanceId());
+                            ptDefId = ref == null ? null : ref.processDefId();
+                        }
+                        if (findMatchingDelegationRule(entry.getValue(), ptDefId) == null) {
+                            continue;
+                        }
+                        candidatePrincipalTasks.add(pt);
+                        if (pt.getDelegationPeerTaskId() != null) {
+                            peerCheckIds.add(pt.getDelegationPeerTaskId());
+                        }
+                    }
+                }
+                Set<Long> activeOwnPeerIds = new HashSet<>();
+                if (!peerCheckIds.isEmpty()) {
+                    List<TaskInstanceEntity> peerRows = mapper.selectByIds(new ArrayList<>(peerCheckIds));
+                    if (peerRows != null && !peerRows.isEmpty()) {
+                        for (TaskInstanceEntity peer : overlayPendingStatuses(peerRows, prePending)) {
+                            if (peer != null && peer.getId() != null
+                                    && Objects.equals(operatorId, peer.getAssigneeId())
+                                    && Objects.equals(0, peer.getStatus())) {
+                                activeOwnPeerIds.add(peer.getId());
+                            }
+                        }
+                    }
+                    // 检查仅在 WAL 中尚未落库的配对任务
+                    for (Long pid : peerCheckIds) {
+                        if (!activeOwnPeerIds.contains(pid)) {
+                            TaskInstanceEntity pendingPeer = findPendingTaskById(pid, prePending);
+                            if (pendingPeer != null
+                                    && Objects.equals(operatorId, pendingPeer.getAssigneeId())
+                                    && Objects.equals(0, overlayPendingStatuses(List.of(pendingPeer), prePending).getFirst().getStatus())) {
+                                activeOwnPeerIds.add(pid);
+                            }
+                        }
+                    }
+                }
+                for (TaskInstanceEntity pt : candidatePrincipalTasks) {
+                    if (pt.getDelegationPeerTaskId() != null && activeOwnPeerIds.contains(pt.getDelegationPeerTaskId())) {
+                        continue;
+                    }
+                    virtualDelegatedTaskIds.add(pt.getId());
+                }
+                if (!virtualDelegatedTaskIds.isEmpty()) {
+                    total += virtualDelegatedTaskIds.size();
+                    delegated += virtualDelegatedTaskIds.size();
+                    if (taskReadStateMapper != null) {
+                        var vReadRows = taskReadStateMapper.selectReadStates(tenantId, operatorId, virtualDelegatedTaskIds);
+                        if (vReadRows != null) {
+                            read += vReadRows.size();
+                        }
+                    }
+                }
+            }
+        }
+
+        int safeTotal = (int) Math.max(0L, total);
+        int safeRead = (int) Math.max(0L, Math.min(safeTotal, read));
+        int safeUnread = Math.max(0, safeTotal - safeRead);
+        int safeDelegated = (int) Math.max(0L, Math.min(safeTotal, delegated));
+        return new PersonalPendingSummary(safeTotal, safeUnread, safeRead, safeDelegated);
+    }
+
+    /** 方法说明：供用户端个人工作台复用同一套 WAL 覆盖 + PendingTaskFeed + 单跳委托合并管线查询当前用户待办。 */
+    public List<TaskView> queryPersonalPendingTasks(long operatorId, Long processDefId, Long beforeId, int limit) {
+        ApiResponse<List<TaskView>> resp = listByAssignee(operatorId, 0, beforeId, processDefId, null, true, limit);
+        return resp != null && resp.data() != null ? resp.data() : List.of();
+    }
+
+    /** 方法说明：供用户端个人工作台查询当前用户已办任务（含虚拟委托代办完成的任务，叠加 WAL 撤回状态回退）。 */
+    public List<TaskView> queryPersonalDoneTasks(long operatorId,
+                                                 Long processDefId,
+                                                 Long beforeId,
+                                                 int limit,
+                                                 com.workflow.persistence.mapper.AuditLogMapper auditLogMapper) {
+        int safeLimit = Math.max(1, Math.min(limit, 500));
+        Map<Long, List<ChangeSet>> prePending = pendingChangeStore == null ? Map.of() : pendingChangeStore.snapshotAll();
+        Map<Long, TaskInstanceEntity> candidates = new LinkedHashMap<>();
+        // ① DB 基线：直接分配给当前用户且状态为已处理的任务（1=通过,2=驳回,3=转办,5=超时处理）
+        List<TaskInstanceEntity> owned = mapper.selectHandledByAssignee(operatorId, processDefId, beforeId, safeLimit);
+        if (owned != null) {
+            for (TaskInstanceEntity t : owned) {
+                if (t != null && t.getId() != null) {
+                    candidates.put(t.getId(), t);
+                }
+            }
+        }
+        // ② 虚拟委托场景：任务 assignee 仍为原审批人，但 audit_log 记录了当前用户为实际操作人
+        if (auditLogMapper != null) {
+            List<Long> actedIds = auditLogMapper.findHandledTaskIdsByOperator(
+                    TenantContext.currentOrLegacy(), operatorId, beforeId, safeLimit);
+            List<Long> missingIds = new ArrayList<>();
+            if (actedIds != null) {
+                for (Long id : actedIds) {
+                    if (id != null && !candidates.containsKey(id)) {
+                        missingIds.add(id);
+                    }
+                }
+            }
+            if (!missingIds.isEmpty()) {
+                List<TaskInstanceEntity> actedTasks = mapper.selectByIds(missingIds);
+                if (actedTasks != null) {
+                    for (TaskInstanceEntity t : actedTasks) {
+                        if (t != null && t.getId() != null) {
+                            candidates.putIfAbsent(t.getId(), t);
+                        }
+                    }
+                }
+            }
+        }
+        // ③ WAL 未落库窗口：刚被当前用户审批/驳回/转办但尚未刷盘的任务，可能 DB 里仍为 0 或还不存在
+        if (!prePending.isEmpty()) {
+            Set<Long> fetchFromDb = new HashSet<>();
+            for (var entry : prePending.entrySet()) {
+                Long instId = entry.getKey();
+                for (ChangeSet cs : entry.getValue()) {
+                    for (NewTask nt : cs.getNewTasks()) {
+                        if (Objects.equals(nt.assigneeId(), operatorId)) {
+                            candidates.putIfAbsent(nt.id(), newTaskEntity(instId, nt));
+                        }
+                    }
+                    for (var audit : cs.getAuditEntries()) {
+                        if (Objects.equals(audit.operatorId(), operatorId) && audit.taskId() != null
+                                && !candidates.containsKey(audit.taskId())) {
+                            fetchFromDb.add(audit.taskId());
+                        }
+                    }
+                }
+            }
+            if (!fetchFromDb.isEmpty()) {
+                List<TaskInstanceEntity> dbFetched = mapper.selectByIds(new ArrayList<>(fetchFromDb));
+                if (dbFetched != null) {
+                    for (TaskInstanceEntity t : dbFetched) {
+                        if (t != null && t.getId() != null) {
+                            candidates.putIfAbsent(t.getId(), t);
+                        }
+                    }
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        // ④ 叠加 pre/post WAL 状态变更：撤回后状态回到 0 的任务会立即从已办中移除
+        List<TaskInstanceEntity> overlaid = overlayPendingStatuses(new ArrayList<>(candidates.values()), prePending);
+        List<TaskInstanceEntity> filtered = new ArrayList<>();
+        for (TaskInstanceEntity t : overlaid) {
+            int st = t.getStatus() == null ? -1 : t.getStatus();
+            if (st != 1 && st != 2 && st != 3 && st != 5) {
+                continue;
+            }
+            if (beforeId != null && t.getId() != null && t.getId() >= beforeId) {
+                continue;
+            }
+            if (processDefId != null) {
+                Long defId = t.getProcessDefId();
+                if (defId == null && t.getInstanceId() != null) {
+                    InstanceDefRef ref = resolveInstanceDef(t.getInstanceId());
+                    defId = ref == null ? null : ref.processDefId();
+                }
+                if (!Objects.equals(defId, processDefId)) {
+                    continue;
+                }
+            }
+            filtered.add(t);
+        }
+        List<TaskInstanceEntity> ordered = filtered.stream()
+                .sorted(Comparator.comparing(TaskInstanceEntity::getId).reversed())
+                .limit(safeLimit)
+                .toList();
+        warmNodeKeyCache(ordered);
+        List<TaskView> views = new ArrayList<>(ordered.size());
+        for (TaskInstanceEntity t : ordered) {
+            TaskView view = toView(t, nodeKeyFor(t.getInstanceId(), t.getNodeId()));
+            if (t.getDelegatorId() != null) {
+                view = view.withDelegation(t.getDelegatorId(), t.getDelegationRuleId());
+            } else if (t.getAssigneeId() != null && !Objects.equals(t.getAssigneeId(), operatorId)) {
+                view = view.withDelegation(t.getAssigneeId(), t.getDelegationRuleId());
+            }
+            views.add(view);
+        }
+        return views;
+    }
+
+    /** 方法说明：供内部控制器复用实例定义元数据缓存解析流程名、版本与节点名表。 */
+    public Map<String, String> resolveNodeNames(long processDefId) {
+        DefinitionMeta meta = resolveDefinitionMeta(processDefId);
+        return meta == null ? Map.of() : meta.nodeNames();
+    }
+
+    /** 方法说明：供内部控制器复用定义缓存读取流程定义 Key/名称。 */
+    public String resolveProcessDefName(long processDefId) {
+        DefinitionMeta meta = resolveDefinitionMeta(processDefId);
+        return meta == null ? null : meta.name();
+    }
+
+    /** 方法说明：供内部控制器复用定义缓存读取流程定义 Key。 */
+    public String resolveProcessDefKey(long processDefId) {
+        DefinitionMeta meta = resolveDefinitionMeta(processDefId);
+        return meta == null ? null : meta.keyName();
+    }
+
+    /** 方法说明：流程定义升级后失效指定实例的定义引用与节点 key 映射缓存。 */
+    public void invalidateInstanceDefinitionCache(Long instanceId) {
+        if (instanceId == null) {
+            return;
+        }
+        instanceDefCache.invalidate(instanceId);
+        nodeKeyCache.invalidate(instanceId);
+    }
+
+    /** 方法说明：校验任务是否存在且在当前租户下属于该用户（本人/有效单跳代理人/历史处理人）。 */
+    public TaskView findAccessibleTaskForUser(long taskId, long operatorId) {
+        ApiResponse<TaskView> resp = getTask(taskId, operatorId);
+        if (resp == null || !resp.success() || resp.data() == null) {
+            return null;
+        }
+        return resp.data();
+    }
+
+    /** 方法说明：解析实例所属流程定义引用（优先叠加未落库重绑定变更，再走缓存与 DB 基线）。 */
     private InstanceDefRef resolveInstanceDef(Long instanceId) {
         if (instanceId == null) {
             return null;
+        }
+        if (pendingChangeStore != null) {
+            InstanceDefRef pendingRebind = pendingChangeStore.getAll(instanceId).reversed().stream()
+                    .map(com.workflow.changeset.ChangeSet::getDefinitionRebindChange)
+                    .filter(Objects::nonNull)
+                    .filter(r -> r.newProcessDefId() != null)
+                    .map(r -> new InstanceDefRef(r.newProcessDefId(), r.newVersion()))
+                    .findFirst()
+                    .orElse(null);
+            if (pendingRebind != null) {
+                return pendingRebind;
+            }
         }
         InstanceDefRef cached = instanceDefCache.getIfPresent(instanceId);
         if (cached != null) {

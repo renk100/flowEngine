@@ -41,7 +41,9 @@ python3 scripts/run_suite.py --list
 
 # 插件化测试套件：按组/标签并行运行并导出报告
 python3 scripts/run_suite.py --group M --workers 4 --report-md perf/results/suite.md
+python3 scripts/run_suite.py --group W --tenant-id legacy --base-url http://127.0.0.1:8080
 python3 scripts/run_suite.py --tag recall,composite --base-url http://127.0.0.1:8080
+python3 scripts/run_suite.py --tag portal,form,upgrade --tenant-id legacy --base-url http://127.0.0.1:8080
 
 # 全接口功能测试
 python3 scripts/api_functional_test.py --base-url http://127.0.0.1:8080

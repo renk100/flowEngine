@@ -6,6 +6,7 @@ import com.workflow.common.enums.NodeType;
 import com.workflow.common.enums.RecallStrategy;
 import com.workflow.definition.compiler.DefinitionCompileException;
 import com.workflow.definition.compiler.ExpressionParser;
+import com.workflow.definition.compiler.VariableUsageAnalyzer;
 import com.workflow.definition.compiler.ast.DefinitionAst;
 import com.workflow.definition.model.CapabilityTable;
 import com.workflow.definition.model.CompiledDefinition;
@@ -80,9 +81,11 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
             }
         }
 
-        // 冻结节点映射、路由表与能力表，输出不可变编译制品
+        // 冻结节点映射、路由表与能力表，执行编译期变量路径静态分析，输出不可变编译制品
         Map<String, List<Edge>> immutableEdges = new HashMap<>();
         edgesByNode.forEach((key, list) -> immutableEdges.put(key, List.copyOf(list)));
+        VariableUsageAnalyzer.UsageReport usage = VariableUsageAnalyzer.analyze(
+                graphNodes, immutableEdges, input.declaredVariables(), input.variableDefaults());
         return new CompiledDefinition(
                 new ExecutionGraph(input.processDefId(), input.version(), Map.copyOf(graphNodes)),
                 input.startNodeKey(),
@@ -94,7 +97,13 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
                 new CapabilityTable(Map.copyOf(capabilities)),
                 implicitEndKey,
                 input.transitionMode(),
-                input.allowRecallAfterComplete());
+                input.allowRecallAfterComplete(),
+                input.variableMode(),
+                input.declaredVariables(),
+                input.variableDefaults(),
+                usage.usedPaths(),
+                usage.usedRoots(),
+                input.formBinding());
     }
 
     /** 方法说明：将连线 AST 编译为 Edge，条件表达式解析为 ExpressionIR。 */
@@ -194,11 +203,16 @@ public class GraphOptimizeStage implements CompilerStage<SemanticDefinition, Com
                     node.percentageThreshold(), node.defaultChainDepth(), null,
                     List.of(), node.assigneeIds(), node.loopGuard(), node.timeoutPolicy(),
                     null, node.routeStrategy(), node.recallStrategy(),
-                    node.returnPolicy(), node.designationTriggerMode(), node.designations());
-            case EXCLUSIVE_GATEWAY, INCLUSIVE_GATEWAY, PARALLEL_GATEWAY, JOIN_GATEWAY,
-                 SERVICE_TASK, SCRIPT, TIMER -> new ExecutionGraphNode(node.key(), node.nodeType(), null, 1.0,
+                    node.returnPolicy(), node.designationTriggerMode(), node.designations(),
+                    node.automaticConfig(), node.formConfig());
+            case EXCLUSIVE_GATEWAY, INCLUSIVE_GATEWAY, PARALLEL_GATEWAY, JOIN_GATEWAY ->
+                    new ExecutionGraphNode(node.key(), node.nodeType(), null, 1.0,
+                            node.defaultChainDepth(), null, List.of(), List.of(), node.loopGuard(), node.timeoutPolicy(),
+                            null, node.routeStrategy());
+            case SERVICE_TASK, SCRIPT, TIMER -> new ExecutionGraphNode(node.key(), node.nodeType(), null, 1.0,
                     node.defaultChainDepth(), null, List.of(), List.of(), node.loopGuard(), node.timeoutPolicy(),
-                    null, node.routeStrategy());
+                    null, node.routeStrategy(), node.recallStrategy(), node.returnPolicy(),
+                    node.designationTriggerMode(), node.designations(), node.automaticConfig());
             case SUBPROCESS -> new ExecutionGraphNode(node.key(), NodeType.SUBPROCESS, null, 1.0,
                     node.defaultChainDepth(), node.subProcessStartNodeKey(), List.of(), List.of(),
                     node.loopGuard(), node.timeoutPolicy(), node.subProcessConfig(), node.routeStrategy());

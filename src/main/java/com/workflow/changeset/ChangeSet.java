@@ -340,6 +340,12 @@ public class ChangeSet {
     /** 退回路由状态变更（直送栈推入/消费、顺序退回清栈、退回至开始节点状态）。 */
     private List<ReturnRouteChange> returnRouteChanges = new ArrayList<>();
 
+    /** 温层表单数据修订指针变更（WAL 只携带 revisionId，不携带大体积 JSON 正文）。 */
+    private FormRevisionChange formRevisionChange;
+
+    /** 流程定义版本重绑定与待补充升级变量变更（随 WAL 原子提交）。 */
+    private InstanceDefinitionRebindChange definitionRebindChange;
+
     // ────────────────────────────────────────────────────────────────
     // freeze 机制
     // ────────────────────────────────────────────────────────────────
@@ -492,6 +498,15 @@ public class ChangeSet {
     public void addFormVariableChange(FormVariableChange change) {
         assertMutable();
         formVarChanges.put(change.key(), change);
+    }
+
+    /** 方法说明：按 USED_ONLY 白名单与裁剪结果原地替换待写入的流程变量变更集合（必须在 freeze 前调用）。 */
+    public void replaceFormVariableChanges(Map<String, FormVariableChange> updated) {
+        assertMutable();
+        formVarChanges.clear();
+        if (updated != null && !updated.isEmpty()) {
+            formVarChanges.putAll(updated);
+        }
     }
 
     /** 读取审计日志条目。 */
@@ -647,6 +662,37 @@ public class ChangeSet {
     public void addReturnRouteChange(ReturnRouteChange change) {
         assertMutable();
         if (change != null) returnRouteChanges.add(change);
+    }
+
+    /** 读取本变更集对应的表单修订指针变更。 */
+    public FormRevisionChange getFormRevisionChange() { return formRevisionChange; }
+
+    /** 设置本变更集的表单修订指针变更（必须在 freeze 前调用）。 */
+    public void setFormRevisionChange(FormRevisionChange change) {
+        assertMutable();
+        if (change == null) return;
+        if (this.formRevisionChange == null) {
+            this.formRevisionChange = change;
+        } else {
+            this.formRevisionChange = new FormRevisionChange(
+                    change.instanceId() != null ? change.instanceId() : this.formRevisionChange.instanceId(),
+                    change.tenantId() != null ? change.tenantId() : this.formRevisionChange.tenantId(),
+                    change.formKey() != null ? change.formKey() : this.formRevisionChange.formKey(),
+                    change.formVersion() > 0 ? change.formVersion() : this.formRevisionChange.formVersion(),
+                    change.revisionId(),
+                    this.formRevisionChange.previousRevisionId());
+        }
+    }
+
+    /** 读取本变更集对应的实例定义重绑定变更。 */
+    public InstanceDefinitionRebindChange getDefinitionRebindChange() { return definitionRebindChange; }
+
+    /** 设置本变更集的实例定义重绑定变更（必须在 freeze 前调用）。 */
+    public void setDefinitionRebindChange(InstanceDefinitionRebindChange change) {
+        assertMutable();
+        if (change != null) {
+            this.definitionRebindChange = change;
+        }
     }
 
     /** 读取跨节点激活命令列表（Kernel applySignals 消费）。 */
@@ -805,6 +851,12 @@ public class ChangeSet {
         reactivatedRecordIds.addAll(other.getReactivatedRecordIds());
         nodeDesignationChanges.addAll(other.getNodeDesignationChanges());
         returnRouteChanges.addAll(other.getReturnRouteChanges());
+        if (other.getFormRevisionChange() != null) {
+            setFormRevisionChange(other.getFormRevisionChange());
+        }
+        if (other.getDefinitionRebindChange() != null) {
+            setDefinitionRebindChange(other.getDefinitionRebindChange());
+        }
         if (instanceId == null) instanceId = other.getInstanceId();
         if (nodeId == null) nodeId = other.getNodeId();
         if (traceId == null) traceId = other.getTraceId();

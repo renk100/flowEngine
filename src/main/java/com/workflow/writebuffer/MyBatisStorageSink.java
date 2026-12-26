@@ -38,6 +38,9 @@ import com.workflow.persistence.mapper.ExecutionTokenMapper;
 import com.workflow.persistence.mapper.SubProcessRelationMapper;
 import com.workflow.persistence.mapper.ActionRecallRecordMapper;
 import com.workflow.persistence.mapper.NodeDesignationMapper;
+import com.workflow.persistence.mapper.FormDataMapper;
+import com.workflow.persistence.entity.FormDataHeadEntity;
+import com.workflow.changeset.FormRevisionChange;
 import com.workflow.persistence.mapper.ReturnRouteStateMapper;
 import com.workflow.persistence.entity.SubProcessRelationEntity;
 import com.workflow.persistence.entity.ActionRecallRecordEntity;
@@ -121,6 +124,8 @@ public class MyBatisStorageSink implements StorageSink {
     private volatile NodeDesignationMapper nodeDesignationMapper;
     /** 退回路由状态 Mapper：可选注入，随同批次维护直送栈与退回开始节点状态。 */
     private volatile ReturnRouteStateMapper returnRouteStateMapper;
+    /** 温层表单数据 Mapper：可选注入，批量提交 STAGED 修订并推进 form_data_head 指针。 */
+    private volatile FormDataMapper formDataMapper;
     /** 统一运行时指标；保持可选，兼容独立单元测试和扩展方构造器。 */
     private volatile EngineMetrics metrics;
     /** 显式事务管理器：注入后 writeBatches 走显式 BEGIN/COMMIT 路径，
@@ -251,6 +256,11 @@ public class MyBatisStorageSink implements StorageSink {
     /** 方法说明：注入退回路由状态 Mapper（随同事务维护直送栈与退回开始节点状态）。 */
     public void setReturnRouteStateMapper(ReturnRouteStateMapper mapper) {
         this.returnRouteStateMapper = mapper;
+    }
+
+    /** 方法说明：注入温层表单数据 Mapper（随同事务提交 STAGED 修订并按单调 LSN 推进 head 指针）。 */
+    public void setFormDataMapper(FormDataMapper mapper) {
+        this.formDataMapper = mapper;
     }
 
     /**
@@ -407,6 +417,8 @@ public class MyBatisStorageSink implements StorageSink {
         timed("actionRecallRecords", () -> applyActionRecallRecords(flattened));
         timed("nodeDesignations", () -> applyNodeDesignations(flattened));
         timed("returnRouteStates", () -> applyReturnRouteStates(flattened));
+        timed("formRevisions", () -> applyFormRevisions(flattened));
+        timed("definitionRebinds", () -> applyDefinitionRebinds(flattened));
 
         List<ShardFlushOffsetEntity> offsets = new ArrayList<>(batches.size());
         for (Map.Entry<Integer, List<ChangeSet>> entry : batches.entrySet()) {
@@ -536,6 +548,7 @@ public class MyBatisStorageSink implements StorageSink {
                         statusCode(start.status()), start.startedBy(), serializeVariables(start.variables()),
                         start.startedAt(), null);
                 entity.setBusinessKey(start.businessKey());
+                entity.setSummaryTitle(start.summaryTitle());
                 entity.setTenantId(start.tenantId() == null ? com.workflow.tenant.TenantContext.LEGACY_TENANT : start.tenantId());
                 entity.setParentProcessInstanceId(start.parentProcessInstanceId());
                 entity.setParentActivityId(start.parentActivityId());
@@ -1498,6 +1511,66 @@ public class MyBatisStorageSink implements StorageSink {
         /** 方法说明：返回因冲突被拒绝的幻影实例 ID。 */
         public Long rejectedInstanceId() {
             return rejectedInstanceId;
+        }
+    }
+
+    /** 方法说明：批量将 WAL 已确认的表单修订提升为 COMMITTED，并按单调 LSN 推进 form_data_head 指针。 */
+    private void applyFormRevisions(List<ChangeSet> changeSets) {
+        FormDataMapper mapper = this.formDataMapper;
+        if (mapper == null) {
+            return;
+        }
+        Set<Long> revisionIds = new LinkedHashSet<>();
+        Map<Long, FormDataHeadEntity> headByInstance = new LinkedHashMap<>();
+        for (ChangeSet cs : changeSets) {
+            FormRevisionChange rev = cs.getFormRevisionChange();
+            if (rev == null || rev.revisionId() == null) {
+                continue;
+            }
+            Long instId = rev.instanceId() != null ? rev.instanceId() : cs.getInstanceId();
+            if (instId == null) {
+                continue;
+            }
+            revisionIds.add(rev.revisionId());
+            long lsn = cs.getLsn() == null ? 0L : cs.getLsn();
+            String tenant = (rev.tenantId() == null || rev.tenantId().isBlank())
+                    ? com.workflow.tenant.TenantContext.LEGACY_TENANT : rev.tenantId();
+            FormDataHeadEntity existing = headByInstance.get(instId);
+            if (existing == null || lsn >= existing.getUpdatedLsn()) {
+                headByInstance.put(instId, new FormDataHeadEntity(
+                        instId, tenant, rev.formKey(), rev.formVersion(), rev.revisionId(), lsn));
+            }
+        }
+        if (!revisionIds.isEmpty()) {
+            mapper.batchCommitRevisions(new ArrayList<>(revisionIds));
+        }
+        if (!headByInstance.isEmpty()) {
+            mapper.batchUpsertHeads(new ArrayList<>(headByInstance.values()));
+        }
+    }
+
+    /** 方法说明：批量更新已升级实例的定义绑定与 pending_backfill_vars 清单。 */
+    private void applyDefinitionRebinds(List<ChangeSet> changeSets) {
+        if (workflowInstanceMapper == null) {
+            return;
+        }
+        Map<Long, WorkflowInstanceMapper.RebindRow> latestByInstance = new LinkedHashMap<>();
+        for (ChangeSet cs : changeSets) {
+            com.workflow.changeset.InstanceDefinitionRebindChange rebind = cs.getDefinitionRebindChange();
+            if (rebind == null) {
+                continue;
+            }
+            Long instId = rebind.instanceId() != null ? rebind.instanceId() : cs.getInstanceId();
+            if (instId == null || rebind.newProcessDefId() == null) {
+                continue;
+            }
+            String pendingJson = rebind.pendingBackfillVars().isEmpty()
+                    ? null : objectMapper.writeValueAsString(rebind.pendingBackfillVars());
+            latestByInstance.put(instId, new WorkflowInstanceMapper.RebindRow(
+                    instId, rebind.newProcessDefId(), rebind.newVersion(), pendingJson));
+        }
+        if (!latestByInstance.isEmpty()) {
+            workflowInstanceMapper.batchRebindDefinitions(new ArrayList<>(latestByInstance.values()));
         }
     }
 }

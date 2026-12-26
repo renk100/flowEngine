@@ -25,6 +25,11 @@ class DynamicSqlSyntaxTest {
         configuration.addMapper(ActivationIntentMapper.class);
         configuration.addMapper(DelegationRuleMapper.class);
         configuration.addMapper(AuditLogMapper.class);
+        configuration.addMapper(TaskReadStateMapper.class);
+        configuration.addMapper(WorkflowInstanceMapper.class);
+        configuration.addMapper(FormDefinitionMapper.class);
+        configuration.addMapper(FormDataMapper.class);
+        configuration.addMapper(DefinitionUpgradeJobMapper.class);
     }
 
     /** 方法说明：同时传入 status 与 beforeId 时，selectAll 不得拼出 ?AND。 */
@@ -163,6 +168,135 @@ class DynamicSqlSyntaxTest {
         assertTrue(batchPeerSql.contains("process_instance"), "batchUpdateDelegationPeerTaskIds 必须通过实例表校验租户: " + batchPeerSql);
         assertFalse(batchPeerSql.contains("?AND"), "batchUpdateDelegationPeerTaskIds 存在缺空格黏连: " + batchPeerSql);
         assertFalse(batchPeerSql.contains(")AND"), "batchUpdateDelegationPeerTaskIds 存在缺空格黏连: " + batchPeerSql);
+    }
+
+    /** 方法说明：B1 个人工作台新增 Mapper（TaskReadStateMapper、已办查询、我发起的实例查询）必须标注 @Mapper 且携带 tenant_id 与合法空白。 */
+    @Test
+    void portalMappersHaveAnnotationTenantScopeAndValidSpacing() {
+        assertTrue(TaskReadStateMapper.class.isAnnotationPresent(Mapper.class),
+                "TaskReadStateMapper 必须标记 @Mapper");
+
+        String markSql = boundSql(TaskReadStateMapper.class.getName() + ".markRead", Map.of(
+                "tenantId", "tenant-a", "userId", 88L, "taskId", 1001L));
+        assertTrue(markSql.contains("task_read_state"), "markRead 应写入 task_read_state: " + markSql);
+        assertTrue(markSql.contains("ON DUPLICATE KEY UPDATE"), "markRead 应幂等写入: " + markSql);
+
+        String batchMarkSql = boundSql(TaskReadStateMapper.class.getName() + ".batchMarkRead", Map.of(
+                "tenantId", "tenant-a", "userId", 88L, "taskIds", java.util.List.of(1001L, 1002L)));
+        assertTrue(batchMarkSql.contains("ON DUPLICATE KEY UPDATE"), "batchMarkRead 应幂等批量写入: " + batchMarkSql);
+
+        String selectReadSql = boundSql(TaskReadStateMapper.class.getName() + ".selectReadStates", Map.of(
+                "tenantId", "tenant-a", "userId", 88L, "taskIds", java.util.List.of(1001L, 1002L)));
+        assertTrue(selectReadSql.contains("tenant_id = ?"), "selectReadStates 缺少 tenant_id 约束: " + selectReadSql);
+        assertFalse(selectReadSql.contains("?AND"), "selectReadStates 存在缺空格黏连: " + selectReadSql);
+
+        Map<String, Object> handledParams = new HashMap<>();
+        handledParams.put("assigneeId", 88L);
+        handledParams.put("processDefId", 10L);
+        handledParams.put("beforeId", 9999L);
+        handledParams.put("limit", 50);
+        String handledSql = boundSql(TaskInstanceMapper.class.getName() + ".selectHandledByAssignee", handledParams);
+        assertTrue(handledSql.contains("tenant_id="), "selectHandledByAssignee 缺少 tenant_id 约束: " + handledSql);
+        assertTrue(handledSql.contains("status IN (1, 2, 3, 5)"), "selectHandledByAssignee 应只查已办状态: " + handledSql);
+        assertFalse(handledSql.contains("?AND"), "selectHandledByAssignee 存在缺空格黏连: " + handledSql);
+
+        Map<String, Object> auditHandledParams = new HashMap<>();
+        auditHandledParams.put("tenantId", "tenant-a");
+        auditHandledParams.put("operatorId", 88L);
+        auditHandledParams.put("beforeTaskId", 9999L);
+        auditHandledParams.put("limit", 50);
+        String auditHandledSql = boundSql(AuditLogMapper.class.getName() + ".findHandledTaskIdsByOperator", auditHandledParams);
+        assertTrue(auditHandledSql.contains("p.tenant_id = ?"), "findHandledTaskIdsByOperator 缺少 tenant_id 约束: " + auditHandledSql);
+        assertFalse(auditHandledSql.contains("?AND"), "findHandledTaskIdsByOperator 存在缺空格黏连: " + auditHandledSql);
+
+        Map<String, Object> startedByParams = new HashMap<>();
+        startedByParams.put("startedBy", 88L);
+        startedByParams.put("status", 0);
+        startedByParams.put("beforeId", 9999L);
+        startedByParams.put("limit", 50);
+        String startedBySql = boundSql(WorkflowInstanceMapper.class.getName() + ".findInstancesByStartedBy", startedByParams);
+        assertTrue(startedBySql.contains("FORCE INDEX (idx_instance_tenant_starter_status_id)"), "findInstancesByStartedBy 应命中状态覆盖索引: " + startedBySql);
+        assertTrue(startedBySql.contains("tenant_id ="), "findInstancesByStartedBy 缺少 tenant_id 约束: " + startedBySql);
+        assertTrue(startedBySql.contains("AND status = ?"), "findInstancesByStartedBy 缺少带空格 status 条件: " + startedBySql);
+        assertTrue(startedBySql.contains("AND id < ?"), "findInstancesByStartedBy 缺少带空格 beforeId 条件: " + startedBySql);
+        assertFalse(startedBySql.contains(")WHERE"), "findInstancesByStartedBy FORCE INDEX 与 WHERE 之间缺空格: " + startedBySql);
+        assertFalse(startedBySql.contains("?AND"), "findInstancesByStartedBy 存在缺空格黏连: " + startedBySql);
+
+        String countStartedSql = boundSql(WorkflowInstanceMapper.class.getName() + ".countByStartedByAndStatus",
+                Map.of("startedBy", 88L, "status", 0));
+        assertTrue(countStartedSql.contains("FORCE INDEX (idx_instance_tenant_starter_status_id)"), "countByStartedByAndStatus 应命中覆盖索引: " + countStartedSql);
+        assertFalse(countStartedSql.contains(")WHERE"), "countByStartedByAndStatus FORCE INDEX 与 WHERE 之间缺空格: " + countStartedSql);
+        assertFalse(countStartedSql.contains("?AND"), "countByStartedByAndStatus 存在缺空格黏连: " + countStartedSql);
+
+        String countPendingSql = boundSql(TaskInstanceMapper.class.getName() + ".countPendingByAssignee", Map.of("assigneeId", 88L));
+        assertTrue(countPendingSql.contains("FORCE INDEX (idx_task_tenant_assignee_status_delegator)"), countPendingSql);
+        String countDelegatedSql = boundSql(TaskInstanceMapper.class.getName() + ".countDelegatedPendingByAssignee", Map.of("assigneeId", 88L));
+        assertTrue(countDelegatedSql.contains("FORCE INDEX (idx_task_tenant_assignee_status_delegator)"), countDelegatedSql);
+        String countReadSql = boundSql(TaskReadStateMapper.class.getName() + ".countReadPendingByUser",
+                Map.of("tenantId", "tenant-a", "userId", 88L));
+        assertTrue(countReadSql.contains("STRAIGHT_JOIN"), countReadSql);
+    }
+
+    /** 方法说明：B3 表单定义与温层修订 Mapper 必须标记 @Mapper 且携带 tenant_id 与合法空白。 */
+    @Test
+    void formMappersHaveAnnotationTenantScopeAndValidSpacing() {
+        assertTrue(FormDefinitionMapper.class.isAnnotationPresent(Mapper.class));
+        assertTrue(FormDataMapper.class.isAnnotationPresent(Mapper.class));
+
+        String defByKeySql = boundSql(FormDefinitionMapper.class.getName() + ".selectByKeyAndVersion", Map.of(
+                "tenantId", "tenant-a", "formKey", "expense", "version", 1));
+        assertTrue(defByKeySql.contains("tenant_id = ?"), "selectByKeyAndVersion 缺少 tenant_id: " + defByKeySql);
+
+        String headSql = boundSql(FormDataMapper.class.getName() + ".selectHead", Map.of(
+                "tenantId", "tenant-a", "instanceId", 100L));
+        assertTrue(headSql.contains("tenant_id = ?"), "selectHead 缺少 tenant_id: " + headSql);
+
+        String commitSql = boundSql(FormDataMapper.class.getName() + ".batchCommitRevisions", Map.of(
+                "revisionIds", java.util.List.of(1L, 2L)));
+        assertTrue(commitSql.contains("COMMITTED"), commitSql);
+
+        com.workflow.persistence.entity.FormDataHeadEntity h =
+                new com.workflow.persistence.entity.FormDataHeadEntity(100L, "tenant-a", "expense", 1, 200L, 10L);
+        String upsertHeadSql = boundSql(FormDataMapper.class.getName() + ".batchUpsertHeads", Map.of(
+                "heads", java.util.List.of(h)));
+        assertTrue(upsertHeadSql.contains("ON DUPLICATE KEY UPDATE"), upsertHeadSql);
+        assertTrue(upsertHeadSql.contains("updated_lsn"), upsertHeadSql);
+
+        String delOrphanSql = boundSql(FormDataMapper.class.getName() + ".deleteOrphanStagedRevisions", Map.of(
+                "revisionIds", java.util.List.of(1L, 2L)));
+        assertTrue(delOrphanSql.contains("NOT EXISTS"), "deleteOrphanStagedRevisions 必须排除被 head 引用的行: " + delOrphanSql);
+        assertFalse(delOrphanSql.contains(")AND"), "deleteOrphanStagedRevisions 存在缺空格黏连: " + delOrphanSql);
+
+        String claimStaleSql = boundSql(FormDataMapper.class.getName() + ".claimStaleStagedRevisions", Map.of(
+                "createdBefore", java.time.LocalDateTime.now().minusMinutes(30),
+                "leaseExpiredBefore", java.time.LocalDateTime.now().minusMinutes(5),
+                "claimNow", java.time.LocalDateTime.now(),
+                "limit", 50));
+        assertFalse(claimStaleSql.contains("&lt;"), "claimStaleStagedRevisions 不得包含未转义的 &lt;: " + claimStaleSql);
+        assertTrue(claimStaleSql.contains("created_at < ?"), "claimStaleStagedRevisions 应使用 < 比较: " + claimStaleSql);
+    }
+
+    /** 方法说明：校验 DefinitionUpgradeJobMapper 的 @Mapper 注解、tenant_id 隔离与动态 batchRebindDefinitions SQL。 */
+    @Test
+    void definitionUpgradeJobMapperAndRebindSqlAreValidAndTenantScoped() {
+        assertTrue(DefinitionUpgradeJobMapper.class.isAnnotationPresent(Mapper.class),
+                "DefinitionUpgradeJobMapper 必须标记 @Mapper");
+        String findSql = boundSql(DefinitionUpgradeJobMapper.class.getName() + ".findByJobKey",
+                Map.of("tenantId", "tenant-a", "jobKey", "job-1"));
+        assertTrue(findSql.contains("tenant_id = ?"), "findByJobKey 缺少 tenant_id 约束: " + findSql);
+        String claimSql = boundSql(DefinitionUpgradeJobMapper.class.getName() + ".claimOrReclaimExpiredLease",
+                Map.of("tenantId", "tenant-a", "id", 1L,
+                        "claimNow", java.time.LocalDateTime.now(),
+                        "expiredBefore", java.time.LocalDateTime.now().minusMinutes(5)));
+        assertTrue(claimSql.contains("tenant_id = ?"), "claimOrReclaimExpiredLease 缺少 tenant_id 约束: " + claimSql);
+        assertTrue(claimSql.contains("claimed_at < ?"), "claimOrReclaimExpiredLease 缺少过期租约回收: " + claimSql);
+
+        String rebindSql = boundSql(WorkflowInstanceMapper.class.getName() + ".batchRebindDefinitions",
+                Map.of("items", java.util.List.of(
+                        new WorkflowInstanceMapper.RebindRow(100L, 200L, 2, "[\"complianceCode\"]"))));
+        assertTrue(rebindSql.contains("pending_backfill_vars"), "batchRebindDefinitions 缺少 pending_backfill_vars: " + rebindSql);
+        assertTrue(rebindSql.contains("tenant_id="), "batchRebindDefinitions 缺少 tenant_id 隔离: " + rebindSql);
+        assertFalse(rebindSql.contains("?AND"), "batchRebindDefinitions 存在缺空格黏连: " + rebindSql);
     }
 
     /** 方法说明：获取指定 MappedStatement 的动态 SQL，规范化空白后返回。 */

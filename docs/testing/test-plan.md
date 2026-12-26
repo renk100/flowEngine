@@ -1,10 +1,12 @@
-# 统一测试说明与测试方案（Unified Test Plan）
+# 统一测试计划与用例编号矩阵（Unified Test Plan · 随需求演进）
 
-> 本文件是 flowEngine 全部功能测试、接口测试、复合叠加测试与性能测试的**唯一基准**。所有测试场景
-> 必须按本矩阵编号、执行与追溯；新增或扩展测试用例请先阅读 [`extending-tests.md`](extending-tests.md)。
+> **定位（随需求演进层）**：本文件是 flowEngine 全部功能测试、接口测试、复合叠加测试与性能测试的**唯一用例编号矩阵与执行基线**。
+> - 测试目录总入口与**需求迭代 5 步联动契约**：[`README.md`](README.md)
+> - **固定约定层**（L1–L4 分层、有效组合原则、请求头/幂等、17 项标准错误码、五项不变量与模板）：[`extending-tests.md`](extending-tests.md)
+> - **复杂功能叠加规范库（`C-01` ~ `C-21`，持续追加）**与 L1–L4 资产地图：[`comprehensive-test-playbook.md`](comprehensive-test-playbook.md)
 >
-> 版本：v2.0（2026-12-20）
-> 适用范围：全部 API、节点运行时、嵌套网关、签核策略、可逆撤回、退回直送、动态指派、子流程同步/异步、运行图预览、批量审批、安全 FEEL、Disruptor 4.0 分片调度、委托规则、崩溃恢复与性能压测
+> 版本：v2.1（2026-12-24，随需求迭代持续演进）
+> 适用范围：全部 API、节点运行时、嵌套网关、签核策略、可逆撤回、退回直送、动态指派、子流程同步/异步、运行图预览、批量审批、总览精确统计、安全 FEEL、Disruptor 4.0 分片调度、委托规则、个人工作台/分层表单/版本升级、崩溃恢复与性能压测
 
 ---
 
@@ -22,7 +24,7 @@
 
 | 领域 | 位置 |
 |---|---|
-| REST API 接口 | `src/main/java/com/workflow/api/controller/`（Approval、ProcessDefinition、WorkflowInstance、TaskQuery、AuditLog、Cluster、ActivationIntentAdmin） |
+| REST API 接口 | `src/main/java/com/workflow/api/controller/`（Approval、ProcessDefinition、WorkflowInstance、TaskQuery、Overview、MyWorkspace、Form、Delegation、AuditLog、Cluster、ActivationIntentAdmin） |
 | 命令入口与并发调度 | `runtime/worker/SerialShardExecutor.java`（LMAX Disruptor `4.0.0` RingBuffer + 每分片单写者 CAS）、`resolver/DefaultCommandResolver.java`、`runtime/kernel/KernelCommandSubmitter.java` |
 | 内核与 Token 树 | `runtime/kernel/DefaultWorkflowKernel.java`、`ExecutionToken.java` |
 | 签核策略与安全表达式 | `runtime/planner/strategy/`（`COUNTERSIGN`/`OR_SIGN`/`PERCENTAGE`）、`ExpressionParser.java`（安全 FEEL 子集、`BigDecimal` 精度、白名单函数） |
@@ -30,7 +32,7 @@
 | 任务级可逆撤回 | `runtime/recall/RecallService.java`（`SELF_ONLY` / `ALL_NODE_TASKS`、未收敛 Join 到达撤回、跨子流程、终态复活） |
 | 退回与动态指派 | `runtime/node/ApprovalNodeExecutor.java`、`StartNodeExecutor.java`、动态指派规则持久化与路由优先级 |
 | 子流程同步/异步协调 | `runtime/subprocess/SubProcessCoordinator.java`（`ALL`/`ANY`/`M_OF_N`、`cancelRemainingOnComplete`、`waitForCompletion`） |
-| 运行图预览与批量审批 | `runtime/query/InstanceGraphPreviewService.java`、`resolver/BatchTaskApprovalService.java` |
+| 运行图、批量审批与总览统计 | `runtime/query/InstanceGraphPreviewService.java`、`resolver/BatchTaskApprovalService.java`、`api/controller/OverviewController.java`（Flyway V31 租户联合索引 + Caffeine 异步刷新缓存） |
 | 委托规则 | `delegation/`（单跳委托、双方均可/独占配置、有效期/动作作用域、禁链式/自代理/跨租户）、`DelegationController.java`、`DelegationRuleMapper.java` |
 | 流程定义 DSL | `definition/compiler/ast/DefinitionAst.java`、`JsonDefinitionCompiler.java` |
 | 错误码与幂等 | `api/controller/WorkflowExceptionHandler.java`、`infra/idempotent/IdempotencyGuard.java` |
@@ -243,7 +245,7 @@
 | F-05 | 异步不阻塞子流程（`waitForCompletion=false`） | `SubProcessNodeExecutor` / `SubProcessCoordinator` | 父节点发起子流程后立即放行；父先终态后异步子流程仍能正常完成并收敛关系终态 | L1/L2/L3 |
 | F-06 | `M_OF_N` 与 `cancelRemainingOnComplete=false` | `SubProcessCoordinator` | 达阈值放行且保留未完成子流程继续独立运行 | L1/L3 |
 
-### G 组（新增）：运行图预览、批量审批与友好交互
+### G 组（新增）：运行图预览、批量审批、总览统计与友好交互
 
 | ID | 场景 | 依据 | 预期与校验 | 层级 |
 |---|---|---|---|---|
@@ -251,6 +253,7 @@
 | G-02 | 批量同意/驳回与或签冲突显式上报 | `BatchTaskApprovalService` | 同实例串行、跨实例并行；同或签节点两条任务 1 成功 + 1 明确返回 `WF-3203`（不静默跳过） | L1/L2/L3 |
 | G-03 | 按 `taskId` 精确搜索任务 | `TaskQueryController` | `GET /api/v1/tasks?taskId=<id>` 精确返回单条任务 | L2/L3 |
 | G-04 | 资源不存在友好 404 | `WorkflowExceptionHandler` | 不存在的实例/运行图返回 HTTP `404 / WF-1404`，不输出 `WF-3301` 堆栈 | L2/L3 |
+| G-05 | 总览精确统计 `/api/v1/overview/stats` 与跨实例批量审批 | `OverviewController` / `BatchTaskApprovalService` / V31 索引 | 全量口径（在途/完成/异常实例、待办/已完成任务）不受 200 条列表截断；缓存与索引保障毫秒级响应；跨实例批量审批正确透传 `X-Tenant-Id` | L2/L3 |
 
 ### Q 组（新增）：内核升级、安全表达式、委托与崩溃恢复
 
@@ -272,6 +275,8 @@
 | M-04 | 退回直达 + FEEL + 动态指派 + 退回后重走 | `DIRECT_RETURN` + `START/RESUBMIT` + 动态指派 + 运行图预测 | 退回直送跳过中间节点；退回重审重新指派以最新为准 | L2/L3 |
 | M-05 | 会签/比例签 + 加签 + 批量审批 + 撤回 | `COUNTERSIGN`/`OR_SIGN` + 加签 + 批量并发 + 任务撤回 | 批量不乱序、冲突显式报 `WF-3203`、撤回边界正确 | L1/L3 |
 | M-06 | 比例签 + 双发/独占委托 + 未刷盘查询 + 全员撤回 | `PERCENTAGE(0.66)` + 双发/独占运行时派发 + 独占在途自动转办 + `/tasks` 未刷盘叠加 + 跨节点 `ALL_NODE_TASKS` 撤回 | 3 逻辑槽位生成 4 条物理待办不膨胀分母；未刷盘窗口 `/tasks` 保留 `delegated` 元数据；`1/3` 不放行、`2/3` 放行；撤回恢复已审任务且不复活双发竞争失败对端 | L2 |
+| M-07 | 双发委托 + 前加签（`BEFORE`/`HANDOFF_TO_ADDER`）+ 转交 + 防链式 + 最终决定（对应 `C-01`） | 双发委托 + 前加签门控 + `TRANSFER` + 防链式 `WF-3403` + 驳回回流最终决定 | 门控拦截 `WF-3203`；转交继承 `delegatorId` 且原任务作废；链式二跳返回 `WF-3403`；加签人驳回回流最终决定给发起人并闭环 `COMPLETED` | L3 |
+| M-08 | 前加签 + 转交 + 动态指派覆盖 FEEL + 退回直送 + 运行图（对应 `C-16`） | `BEFORE` 加签 + `TRANSFER` + `GATEWAY_BRANCH`/`ASSIGNEE` 指派 + `DIRECT_RETURN` + `/graph-preview` | 前加签转交解除门控；指派覆盖 FEEL 激活目标分支；退回直送跳过网关回归目标节点直至 `COMPLETED` | L3 |
 
 ### Z 组（新增）：企业级演进扩展预留槽
 
@@ -296,6 +301,19 @@
 | P-08 | 同实例连续审批与竞态 | `SerialShardExecutor` | 串行/乱序/并发竞态 | L2/L3/L4 |
 | P-09 | Worker 并发度 A/B | `WORKFLOW_WORKER_COUNT=16/32/64` | 吞吐与 P99 权衡 | L4 |
 | P-10 | L1 ExecutionToken 缓存维护基准 | `L1ExecutionTokenCacheTest` | 100000 次 put / 容量 50000 | L1 |
+
+---
+
+### W 组：用户端个人工作台、分层表单建模、审批字段权限与版本升级回填
+
+| ID | 场景 | 依据 | 预期 | 校验 | 层级 |
+|---|---|---|---|---|---|
+| W-01 | 个人工作台 `/api/v1/my/**` 身份隔离与委托独立已读 | `MyWorkspaceController`、`TaskReadStateMapper` | 非法 `X-Operator-Id`（`<=0`）拒绝；代理人与原审批人已读状态彼此独立；抄送预留返回空列表 | `MyWorkspaceControllerTest` | L1 |
+| W-02 | FEEL 算术/向量聚合与 `USED_ONLY` 路径裁剪 | `ExpressionParser`、`VariableUsageAnalyzer` | `sum(items.price * items.qty)` 精确求值；未引用字段与子表列不进入热层变量 | `VariableUsageAnalyzerTest` | L1 |
+| W-03 | 分层表单 Schema 校验、不可变发布与孤儿 `STAGED` 回收 | `FormDefinitionService`、`FormDataService` | 子表 `<=20` 行、附件 URL/路径 `<=5MB`、计算字段服务端重算、发布后不可改、租约回收孤儿修订 | `FormModelingAndRevisionTest` | L1 |
+| W-04 | 流程/节点表单绑定、`HIDDEN` 剥离、三方合并与退回开始重提 | `FormSubmissionCoordinator`、`StartNodeExecutor` | 部署校验重名与锁版、`HIDDEN` 服务端剥离、驳回默认跳过必填、会签不重叠合并/重叠 409、退回 `START` 可编辑重提 | `FormBindingAndApprovalTest` | L1 |
+| W-05 | `v1 → v2` 在途版本升级、5 步回填与模拟宕机恢复 | `DefinitionVersionDiffService`、`DefinitionUpgradeService` | Dry-Run 预检、`job_key` 幂等、未收敛 Fork-Join 拒绝、5 步优先级回填、`FileWalRepository` + `RecoveryOrchestrator` 恢复 | `DefinitionUpgradeAndBackfillTest` | L1 |
+| W-06 | 门户+委托+`USED_ONLY` 表单+撤回回滚+退回直送+批量必填隔离+升级恢复复合回归 | `PortalFormAndUpgradeCompositeTest` | 全链路无串扰、批量单条 `WF-1001` 隔离、WAL 恢复不丢版本绑定与待补录清单 | `PortalFormAndUpgradeCompositeTest` | L1/L2 |
 
 ---
 
@@ -326,7 +344,14 @@ python3 scripts/sustained_pressure_test.py --mode start --duration-s 60
 
 ## 六、执行结果基线
 
-### 6.1 2026-12-20 基线验证
+### 6.1 2026-12-24 基线验证（B1–B6 个人工作台、分层表单建模与版本升级回填）
+
+- **L1 + L2 离线全量（JDK 27.0.1.1 / release 21）**：`mvn -o test` 通过（**641** 用例，0 failures，0 errors，87 个环境门控用例按预期跳过）；`mvn -o package -DskipTests` 构建成功。
+- **前端 JS 语法自检**：`node --check` 全部通过（`identity.js`、`api.js`、`portal.js`、`forms.js`、`form-renderer.js`、`main.js`、`ui.js`、`graph.js`、`tasks.js`、`designer.js`、`definitions.js`）。
+- **新增专项与复合回归**：`MyWorkspaceControllerTest`（4/4）、`VariableUsageAnalyzerTest`、`FormModelingAndRevisionTest`（3/3）、`FormBindingAndApprovalTest`（3/3）、`DefinitionUpgradeAndBackfillTest`（3/3，含 `FileWalRepository` + `RecoveryOrchestrator` 模拟宕机恢复）、`PortalFormAndUpgradeCompositeTest`（2/2）与 `DynamicSqlSyntaxTest`（含 `DefinitionUpgradeJobMapper`、`FormDataMapper.claimStaleStagedRevisions` 非 `<script>` 比较符防 `&lt;` 回归与 `WorkflowInstanceMapper.batchRebindDefinitions` 校验）全部通过。
+- **未执行项说明**：本轮未启动本地 MariaDB 与 `http://localhost:8080` 服务，因此 L3 Python 真实 HTTP 端到端套件（`scripts/run_suite.py` / `scripts/api_functional_test.py`）与 L4 压测未在本次离线环境中运行。
+
+### 6.2 2026-12-20 基线验证
 
 - **L1 + L2 离线全量（JDK 27.0.1.1 / release 21）**：`mvn -o test` 通过（**611** 用例，0 failures，0 errors，87 个环境门控用例按预期跳过），**零 `sun.misc.Unsafe` 弃用告警**；`mvn -o package -DskipTests` 构建成功。
 - **前端与脚本框架自检**：`node --check` 通过（`delegations.js`、`tasks.js`、`main.js`、`ui.js`）；`python3 -m py_compile` 通过；`python3 -m unittest discover -s scripts/test_suite/tests -v` 通过（**5/5**）；`scripts/run_suite.py --list` 自动发现 **26** 条用例（含 `Z-02`、`Z-03`）。

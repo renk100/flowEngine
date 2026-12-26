@@ -23,9 +23,9 @@ import java.time.LocalDateTime;
 public interface WorkflowInstanceMapper {
 
     @Insert("""
-            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, variables,
+            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, summary_title, variables,
                                          parent_process_instance_id, parent_activity_id, sub_process_depth, started_at, finished_at)
-            VALUES(#{id}, #{tenantId}, #{processDefId}, #{processDefVersion}, #{status}, #{startedBy}, #{businessKey}, #{variablesJson},
+            VALUES(#{id}, #{tenantId}, #{processDefId}, #{processDefVersion}, #{status}, #{startedBy}, #{businessKey}, #{summaryTitle}, #{variablesJson},
                    #{parentProcessInstanceId}, #{parentActivityId}, #{subProcessDepth}, #{startedAt}, #{finishedAt})
             ON DUPLICATE KEY UPDATE id = id
             """)
@@ -34,11 +34,11 @@ public interface WorkflowInstanceMapper {
 
     @Insert("""
             <script>
-            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, variables,
+            INSERT INTO process_instance(id, tenant_id, process_def_id, process_def_version, status, started_by, business_key, summary_title, variables,
                                          parent_process_instance_id, parent_activity_id, sub_process_depth, started_at, finished_at)
             VALUES
             <foreach collection='list' item='item' separator=','>
-            (#{item.id}, #{item.tenantId}, #{item.processDefId}, #{item.processDefVersion}, #{item.status}, #{item.startedBy}, #{item.businessKey}, #{item.variablesJson},
+            (#{item.id}, #{item.tenantId}, #{item.processDefId}, #{item.processDefVersion}, #{item.status}, #{item.startedBy}, #{item.businessKey}, #{item.summaryTitle}, #{item.variablesJson},
              #{item.parentProcessInstanceId}, #{item.parentActivityId}, #{item.subProcessDepth}, #{item.startedAt}, #{item.finishedAt})
             </foreach>
             ON DUPLICATE KEY UPDATE id = id
@@ -91,7 +91,8 @@ public interface WorkflowInstanceMapper {
 
     @Select("""
             SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
-                   status, started_by AS startedBy, business_key AS businessKey, variables AS variablesJson,
+                   status, started_by AS startedBy, business_key AS businessKey, summary_title AS summaryTitle,
+                   pending_backfill_vars AS pendingBackfillVars, variables AS variablesJson,
                    parent_process_instance_id AS parentProcessInstanceId,
                    parent_activity_id AS parentActivityId,
                    sub_process_depth AS subProcessDepth,
@@ -104,7 +105,8 @@ public interface WorkflowInstanceMapper {
 
     @Select("""
             SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
-                   status, started_by AS startedBy, business_key AS businessKey, variables AS variablesJson,
+                   status, started_by AS startedBy, business_key AS businessKey, summary_title AS summaryTitle,
+                   pending_backfill_vars AS pendingBackfillVars, variables AS variablesJson,
                    parent_process_instance_id AS parentProcessInstanceId,
                    parent_activity_id AS parentActivityId,
                    sub_process_depth AS subProcessDepth,
@@ -131,16 +133,57 @@ public interface WorkflowInstanceMapper {
     @Select("""
             <script>
             SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
-                   status, started_by AS startedBy, started_at AS startedAt, finished_at AS finishedAt
+                   status, started_by AS startedBy, summary_title AS summaryTitle,
+                   pending_backfill_vars AS pendingBackfillVars, started_at AS startedAt, finished_at AS finishedAt
             FROM process_instance WHERE tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND id IN
             <foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>
             </script>
             """)
     List<ProcessInstanceEntity> findInstancesByIds(@Param("ids") List<Long> ids);
 
+    /** 方法说明：按发起人查询轻量流程实例列表（不拉取 variables 大字段），供用户端“我发起的”分页展示。 */
+    @Select("""
+            <script>
+            SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
+                   status, started_by AS startedBy, business_key AS businessKey, summary_title AS summaryTitle,
+                   pending_backfill_vars AS pendingBackfillVars, started_at AS startedAt, finished_at AS finishedAt
+            FROM process_instance
+            <choose>
+            <when test='status != null'>FORCE INDEX (idx_instance_tenant_starter_status_id)</when>
+            <otherwise>FORCE INDEX (idx_instance_tenant_starter_id)</otherwise>
+            </choose>
+            WHERE tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
+              AND started_by = #{startedBy}
+            <if test='status != null'> AND status = #{status}</if>
+            <if test='beforeId != null'> AND id &lt; #{beforeId}</if>
+            ORDER BY id DESC LIMIT #{limit}
+            </script>
+            """)
+    List<ProcessInstanceEntity> findInstancesByStartedBy(@Param("startedBy") Long startedBy,
+                                                         @Param("status") Integer status,
+                                                         @Param("beforeId") Long beforeId,
+                                                         @Param("limit") int limit);
+
+    /** 方法说明：按租户、发起人及可选状态精确统计流程实例数（强制命中覆盖索引，零回表，不受列表 LIMIT 截断）。 */
+    @Select("""
+            <script>
+            SELECT COUNT(*) FROM process_instance
+            <choose>
+            <when test='status != null'>FORCE INDEX (idx_instance_tenant_starter_status_id)</when>
+            <otherwise>FORCE INDEX (idx_instance_tenant_starter_id)</otherwise>
+            </choose>
+            WHERE tenant_id = '${@com.workflow.tenant.TenantContext@currentOrLegacy()}'
+              AND started_by = #{startedBy}
+            <if test='status != null'> AND status = #{status}</if>
+            </script>
+            """)
+    long countByStartedByAndStatus(@Param("startedBy") Long startedBy,
+                                   @Param("status") Integer status);
+
     @Select("""
             SELECT id, process_def_id AS processDefId, process_def_version AS processDefVersion,
-                   status, started_by AS startedBy, business_key AS businessKey, variables AS variablesJson,
+                   status, started_by AS startedBy, business_key AS businessKey, summary_title AS summaryTitle,
+                   pending_backfill_vars AS pendingBackfillVars, variables AS variablesJson,
                    parent_process_instance_id AS parentProcessInstanceId,
                    parent_activity_id AS parentActivityId,
                    sub_process_depth AS subProcessDepth,
@@ -238,6 +281,25 @@ public interface WorkflowInstanceMapper {
             + "</foreach>"
             + ")</script>")
     int batchUpdateStatusesIfCurrent(@Param("items") List<?> items);
+
+    /** 方法说明：批量将已升级的实例重绑定至新流程定义版本并更新 pending_backfill_vars。 */
+    @Update("<script>UPDATE process_instance SET "
+            + "process_def_id = CASE id "
+            + "<foreach collection='items' item='it'>WHEN #{it.instanceId} THEN #{it.newProcessDefId}</foreach>"
+            + " ELSE process_def_id END, "
+            + "process_def_version = CASE id "
+            + "<foreach collection='items' item='it'>WHEN #{it.instanceId} THEN #{it.newVersion}</foreach>"
+            + " ELSE process_def_version END, "
+            + "pending_backfill_vars = CASE id "
+            + "<foreach collection='items' item='it'>WHEN #{it.instanceId} THEN #{it.pendingJson}</foreach>"
+            + " ELSE pending_backfill_vars END "
+            + "WHERE tenant_id='${@com.workflow.tenant.TenantContext@currentOrLegacy()}' AND id IN "
+            + "<foreach collection='items' item='it' open='(' separator=',' close=')'>#{it.instanceId}</foreach>"
+            + "</script>")
+    int batchRebindDefinitions(@Param("items") List<?> items);
+
+    /** 方法说明：批量重绑定入参视图（供 MyBatisStorageSink 与 SQL 语法校验共用）。 */
+    record RebindRow(Long instanceId, Long newProcessDefId, int newVersion, String pendingJson) { }
 
     /** 流程实例按状态分组计数行。 */
     record StatusCountRow(Integer status, long count) { }

@@ -72,4 +72,21 @@ public interface AuditLogMapper {
                                               @Param("operatorId") Long operatorId,
                                               @Param("delegationRuleId") Long delegationRuleId,
                                               @Param("limit") int limit);
+
+    /** 方法说明：按租户查询指定操作人实际处理过的历史任务 ID（覆盖虚拟代理模式下任务 assignee 仍为原审批人的已办场景）。 */
+    @Select("<script>"
+            + "SELECT DISTINCT a.task_id "
+            + "FROM audit_log a "
+            + "INNER JOIN process_instance p ON p.id = a.instance_id "
+            + "WHERE p.tenant_id = #{tenantId} "
+            + "AND a.operator_id = #{operatorId} "
+            + "AND a.task_id IS NOT NULL "
+            + "AND a.effective = 1 "
+            + "<if test='beforeTaskId != null'>AND a.task_id &lt; #{beforeTaskId} </if>"
+            + "ORDER BY a.task_id DESC LIMIT #{limit}"
+            + "</script>")
+    List<Long> findHandledTaskIdsByOperator(@Param("tenantId") String tenantId,
+                                            @Param("operatorId") Long operatorId,
+                                            @Param("beforeTaskId") Long beforeTaskId,
+                                            @Param("limit") int limit);
 }
